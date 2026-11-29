@@ -1212,6 +1212,7 @@ mod tests {
                         schema: "public".into(),
                         table: "t".into(),
                         pk_columns: vec!["id".into()],
+                        ..Default::default()
                     });
                     tab.edit_cols = vec![Some("id".into())];
                 }

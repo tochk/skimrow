@@ -1,5 +1,5 @@
-//! Result export: CSV/JSON/SQL-INSERTs via the native save dialog, TSV to
-//! the clipboard.
+//! Result export: CSV/JSON/SQL INSERTs/COPY via the native save dialog, TSV
+//! to the clipboard.
 
 use super::*;
 
@@ -11,7 +11,7 @@ fn export_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Qualified `"schema"."table"` target for exported INSERTs: the Table tab's
+/// Qualified `"schema"."table"` target for exported SQL: the Table tab's
 /// relation, else the described edit target, else the literal `result`.
 fn export_table_name(tab: &Tab) -> String {
     let q = |s: &str| s.replace('"', "\"\"");
@@ -53,6 +53,7 @@ pub(super) fn export_format(fmt: skimrow_config::ExportFormat) -> ExportFormat {
         skimrow_config::ExportFormat::Csv => ExportFormat::Csv,
         skimrow_config::ExportFormat::Json => ExportFormat::Json,
         skimrow_config::ExportFormat::Inserts => ExportFormat::Inserts,
+        skimrow_config::ExportFormat::Copy => ExportFormat::Copy,
     }
 }
 
@@ -62,15 +63,47 @@ pub(super) fn export_label(fmt: skimrow_config::ExportFormat) -> &'static str {
         skimrow_config::ExportFormat::Csv => "CSV",
         skimrow_config::ExportFormat::Json => "JSON",
         skimrow_config::ExportFormat::Inserts => "SQL INSERTs",
+        skimrow_config::ExportFormat::Copy => "SQL COPY (psql)",
     }
 }
 
 /// Every export format, in menu order.
-pub(super) const EXPORT_FORMATS: [skimrow_config::ExportFormat; 3] = [
+pub(super) const EXPORT_FORMATS: [skimrow_config::ExportFormat; 4] = [
     skimrow_config::ExportFormat::Csv,
     skimrow_config::ExportFormat::Json,
     skimrow_config::ExportFormat::Inserts,
+    skimrow_config::ExportFormat::Copy,
 ];
+
+/// The result columns an SQL export writes: all of them, except the
+/// table's computed (`GENERATED ALWAYS AS`) columns — the server rejects a
+/// value for those, so a dump that names them can't be loaded back.
+fn sql_export_columns(tab: &Tab) -> Vec<usize> {
+    let generated = |i: usize| {
+        tab.edit_target.as_ref().is_some_and(|t| {
+            tab.edit_cols
+                .get(i)
+                .and_then(|c| c.as_deref())
+                .is_some_and(|c| t.generated.iter().any(|g| g == c))
+        })
+    };
+    (0..tab.headers.len()).filter(|&i| !generated(i)).collect()
+}
+
+/// `headers` / `rows` cut down to the columns `keep`.
+fn pick_columns(tab: &Tab, keep: &[usize]) -> (Vec<String>, Vec<Vec<CellValue>>) {
+    let headers = keep.iter().map(|&i| tab.headers[i].clone()).collect();
+    let rows = tab
+        .rows
+        .iter()
+        .map(|r| {
+            keep.iter()
+                .map(|&i| r.get(i).cloned().unwrap_or(CellValue::Null))
+                .collect()
+        })
+        .collect();
+    (headers, rows)
+}
 
 impl Workspace {
     // ---- export ----------------------------------------------------------
@@ -93,8 +126,14 @@ impl Workspace {
                 let data = match fmt {
                     ExportFormat::Csv => skimrow_db::to_csv(&tab.headers, &tab.rows),
                     ExportFormat::Json => skimrow_db::to_json(&tab.headers, &tab.rows),
-                    ExportFormat::Inserts => {
-                        skimrow_db::to_inserts(&export_table_name(tab), &tab.headers, &tab.rows)
+                    ExportFormat::Inserts | ExportFormat::Copy => {
+                        let (headers, rows) = pick_columns(tab, &sql_export_columns(tab));
+                        let table = export_table_name(tab);
+                        if fmt == ExportFormat::Copy {
+                            skimrow_db::to_copy(&table, &headers, &rows)
+                        } else {
+                            skimrow_db::to_inserts(&table, &headers, &rows)
+                        }
                     }
                 };
                 (data, export_basename(tab))
@@ -146,5 +185,37 @@ impl Workspace {
             None => self.status = "No result to copy".into(),
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::test_support::*;
+    use gpui::TestAppContext;
+
+    /// SQL exports leave the table's computed columns out (a dump naming them
+    /// can't be loaded back); CSV / JSON keep every column.
+    #[gpui::test]
+    fn sql_exports_skip_generated_columns(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "total", "name"], 1, cx);
+                editable_tab(ws, id, vec!["id", "total", "name"]);
+                let tab = ws.tab_mut(id).unwrap();
+                tab.edit_target.as_mut().unwrap().generated = vec!["total".into()];
+                let tab = ws.tab(id).unwrap();
+                let keep = sql_export_columns(tab);
+                assert_eq!(keep, [0, 2]);
+                let (headers, rows) = pick_columns(tab, &keep);
+                assert_eq!(headers, ["id", "name"]);
+                assert_eq!(
+                    skimrow_db::to_copy(&export_table_name(tab), &headers, &rows),
+                    "COPY \"public\".\"widget\" (\"id\", \"name\") FROM stdin;\nr0c0\tr0c2\n\\.\n"
+                );
+            })
+            .unwrap();
     }
 }

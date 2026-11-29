@@ -5,12 +5,13 @@
 use gpui::{
     div, prelude::FluentBuilder as _, px, rgba, App, AppContext, ClickEvent, Context,
     DragMoveEvent, Entity, EntityId, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
-    Window,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{EditorState, Input, InputEvent},
+    menu::{PopupMenu, PopupMenuItem},
     table::{Column, TableDelegate, TableState},
     Icon, Sizable as _,
 };
@@ -302,6 +303,70 @@ impl TableDelegate for ResultDelegate {
             .child(resize_handle(col_ix, cx))
     }
 
+    /// The right-click menu of a row: remove / duplicate the whole row, copy /
+    /// paste the value of the cell under the pointer (which the press already
+    /// put the cursor on — `right_click_cursor`). Every item names its cell,
+    /// so it acts on that one whatever happens to the cursor meanwhile.
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let tab_id = self.tab_id;
+        let Some(ws) = self.ws.upgrade() else {
+            return menu;
+        };
+        let can_paste = cx.read_from_clipboard().is_some_and(|c| c.text().is_some());
+        let ws = ws.read(cx);
+        let Some(tab) = ws.tab(tab_id).filter(|t| row_ix < t.rows.len()) else {
+            return menu;
+        };
+        let col = tab
+            .cursor
+            .filter(|(r, _)| *r == row_ix)
+            .map_or(0, |(_, c)| c);
+        let row_ok = tab.edit_target.is_some() && !tab.running;
+        type Run = fn(&mut Workspace, u64, usize, usize, &mut Context<Workspace>);
+        let item = |label: &'static str, run: Run| {
+            let weak = self.ws.clone();
+            PopupMenuItem::new(label).on_click(move |_, _, app| {
+                weak.update(app, |w, cx| {
+                    w.set_cursor(tab_id, row_ix, col, cx);
+                    run(w, tab_id, row_ix, col, cx);
+                })
+                .ok();
+            })
+        };
+        menu.action_context(tab.grid_focus.clone())
+            .item(
+                item(super::edit::remove_label(tab, row_ix), |w, id, _, _, cx| {
+                    w.delete_current_row(id, cx)
+                })
+                .disabled(!row_ok),
+            )
+            .item(
+                item("Duplicate row", |w, id, _, _, cx| w.duplicate_row(id, cx))
+                    .action(Box::new(super::keynav::GridDuplicateRow))
+                    .disabled(!row_ok),
+            )
+            .separator()
+            .item(
+                item("Copy value", |w, id, row, col, cx| {
+                    w.copy_cell(id, row, col, cx)
+                })
+                .action(Box::new(super::keynav::GridCopyCell)),
+            )
+            .item(
+                item("Paste value", |w, id, row, col, cx| {
+                    w.paste_cell(id, row, col, cx)
+                })
+                .action(Box::new(super::keynav::GridPasteCell))
+                .disabled(!can_paste || !super::edit::cell_writable(tab, row_ix, col)),
+            )
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -336,6 +401,10 @@ impl TableDelegate for ResultDelegate {
                 .text_color(c.fg_dim)
                 .cursor_pointer()
                 .child((first + row_ix + 1).to_string())
+                .on_mouse_down(
+                    MouseButton::Right,
+                    right_click_cursor(&weak, tab_id, row_ix, None),
+                )
                 .on_click(move |_: &ClickEvent, _window, app| {
                     weak.update(app, |w, cx| w.set_cursor_row(tab_id, row_ix, cx))
                         .ok();
@@ -360,6 +429,16 @@ impl TableDelegate for ResultDelegate {
         let editable = tab.edit_cols.get(col_ix).is_some_and(|o| o.is_some());
         let edited = tab.edited_cells.contains(&(row_ix, col_ix));
         let tint = row_tint(tab, row_ix);
+        // An empty cell of an added row is left out of its INSERT: where the
+        // server fills that column in, the cell says so instead of "NULL".
+        let default_hint = matches!(cell, Some(CellValue::Null))
+            && row_ix >= tab.orig_rows.len()
+            && tab
+                .edit_cols
+                .get(col_ix)
+                .and_then(|c| c.as_deref())
+                .zip(tab.edit_target.as_ref())
+                .is_some_and(|(name, target)| target.has_default(name));
         let cell_input = ws.cell_input.clone();
         // The keyboard cursor: an outline, and only while the grid itself holds
         // focus (the row highlight is what stays when focus moves elsewhere).
@@ -402,7 +481,20 @@ impl TableDelegate for ResultDelegate {
                 .into_any_element();
         }
 
-        let base = td_text(cell, c);
+        // The NULL grey all but vanishes on a tinted row: darker there.
+        let text = if tint.is_some() {
+            Colors {
+                fg_null: c.fg_dim,
+                ..c
+            }
+        } else {
+            c
+        };
+        let base = if default_hint {
+            td_box().text_color(text.fg_null).child("DEFAULT")
+        } else {
+            td_text(cell, text)
+        };
         if editable {
             let weak = self.ws.clone();
             div()
@@ -440,6 +532,10 @@ impl TableDelegate for ResultDelegate {
                 .cursor_pointer()
                 .child(base)
                 .children(cursor)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    right_click_cursor(&weak, tab_id, row_ix, Some(col_ix)),
+                )
                 .on_click(move |ev: &ClickEvent, window, app| {
                     let double = ev.click_count() >= 2;
                     weak.update(app, |w, cx| {
@@ -461,6 +557,10 @@ impl TableDelegate for ResultDelegate {
                 .relative()
                 .child(sep_line(c))
                 .children(cursor)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    right_click_cursor(&weak, tab_id, row_ix, Some(col_ix)),
+                )
                 .on_click(move |_: &ClickEvent, _window, app| {
                     weak.update(app, |w, cx| w.set_cursor(tab_id, row_ix, col_ix, cx))
                         .ok();
@@ -493,6 +593,25 @@ pub(crate) fn row_tint(tab: &Tab, row: usize) -> Option<(u32, u32)> {
 /// right-edge rule would not line up between the two.
 fn col_sep(col_ix: usize, c: Colors) -> Option<gpui::Div> {
     (col_ix > 0).then(|| sep_line(c))
+}
+
+/// A right press on a cell (or the row-number gutter: `col` = None, the column
+/// stays) puts the cursor there before the row menu opens, so the menu's copy
+/// / paste act on the cell under the pointer.
+fn right_click_cursor(
+    ws: &WeakEntity<Workspace>,
+    tab_id: u64,
+    row: usize,
+    col: Option<usize>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let ws = ws.clone();
+    move |_, _, app| {
+        ws.update(app, |w, cx| match col {
+            Some(col) => w.set_cursor(tab_id, row, col, cx),
+            None => w.set_cursor_row(tab_id, row, cx),
+        })
+        .ok();
+    }
 }
 
 /// In the inline cell editor: moves the edit to the value pane.
@@ -531,13 +650,22 @@ fn cursor_ring() -> gpui::Div {
 }
 
 fn td_text(cell: Option<CellValue>, c: Colors) -> gpui::Div {
-    // Fills the cell (columns are `p_0()`) and carries the padding the widget used
-    // to add, so highlights cover the full cell while the text stays put. Vertically
-    // centered, matching the inline edit input. `whitespace_nowrap` + clipping keep
-    // a multi-line value one row tall: without them the text WRAPS inside the fixed
-    // 32px row, so a 3-line value shows only its middle line and a tall one bleeds
-    // over its neighbours.
-    let base = div()
+    let base = td_box();
+    match cell {
+        Some(CellValue::Text(s)) => base.text_color(c.fg).child(display_text(&s)),
+        Some(CellValue::Null) => base.text_color(c.fg_null).child("NULL"),
+        None => base.child(""),
+    }
+}
+
+/// The box a cell's text sits in. Fills the cell (columns are `p_0()`) and
+/// carries the padding the widget used to add, so highlights cover the full
+/// cell while the text stays put. Vertically centered, matching the inline edit
+/// input. `whitespace_nowrap` + clipping keep a multi-line value one row tall:
+/// without them the text WRAPS inside the fixed 32px row, so a 3-line value
+/// shows only its middle line and a tall one bleeds over its neighbours.
+fn td_box() -> gpui::Div {
+    div()
         .size_full()
         .flex()
         .items_center()
@@ -545,12 +673,7 @@ fn td_text(cell: Option<CellValue>, c: Colors) -> gpui::Div {
         .text_sm()
         .whitespace_nowrap()
         .overflow_hidden()
-        .text_ellipsis();
-    match cell {
-        Some(CellValue::Text(s)) => base.text_color(c.fg).child(display_text(&s)),
-        Some(CellValue::Null) => base.text_color(c.fg_null).child("NULL"),
-        None => base.child(""),
-    }
+        .text_ellipsis()
 }
 
 /// How many characters of a cell value the grid draws. Past this the text is far

@@ -102,6 +102,7 @@ enum PaletteCmd {
     PrevTab,
     CloseTab,
     ApplyEdits,
+    DuplicateRow,
     Export,
     CopyTsv,
     Format,
@@ -133,6 +134,7 @@ const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
     ("Previous tab", PaletteCmd::PrevTab),
     ("Close tab", PaletteCmd::CloseTab),
     ("Apply staged changes", PaletteCmd::ApplyEdits),
+    ("Duplicate row", PaletteCmd::DuplicateRow),
     ("Check for updates", PaletteCmd::CheckUpdates),
     ("Restart to update", PaletteCmd::RestartToUpdate),
 ];
@@ -606,6 +608,11 @@ impl Workspace {
             PaletteCmd::PrevTab => self.cycle_tab(false, window, cx),
             PaletteCmd::CloseTab => self.close_active_tab(window, cx),
             PaletteCmd::ApplyEdits => self.apply_active(cx),
+            PaletteCmd::DuplicateRow => {
+                if let Some(id) = self.active_id() {
+                    self.duplicate_row(id, cx)
+                }
+            }
             PaletteCmd::QueryLog => self.toggle_query_log(cx),
             PaletteCmd::Messages => self.toggle_messages(cx),
             PaletteCmd::CheckUpdates => self.check_for_updates(true, cx),

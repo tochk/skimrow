@@ -1,7 +1,7 @@
 //! Serialize a result set (`headers` + `rows`) to CSV / JSON / SQL `INSERT`s /
-//! TSV. Pure string functions, no I/O — the app decides where the bytes go
-//! (file or clipboard). `NULL` renders as empty (CSV/TSV), `null` (JSON), or
-//! `NULL` (SQL).
+//! `COPY` / TSV. Pure string functions, no I/O — the app decides where the
+//! bytes go (file or clipboard). `NULL` renders as empty (CSV/TSV), `null`
+//! (JSON), `NULL` (INSERT) or `\N` (COPY).
 
 use crate::CellValue;
 
@@ -11,6 +11,8 @@ pub enum ExportFormat {
     Csv,
     Json,
     Inserts,
+    /// `COPY … FROM stdin` with the rows inline, as `pg_dump` writes them.
+    Copy,
 }
 
 impl ExportFormat {
@@ -19,7 +21,7 @@ impl ExportFormat {
         match self {
             ExportFormat::Csv => "csv",
             ExportFormat::Json => "json",
-            ExportFormat::Inserts => "sql",
+            ExportFormat::Inserts | ExportFormat::Copy => "sql",
         }
     }
 }
@@ -116,6 +118,48 @@ pub fn to_inserts(table: &str, headers: &[String], rows: &[Vec<CellValue>]) -> S
     out
 }
 
+/// A `COPY <table> (...) FROM stdin;` followed by the rows in COPY's text
+/// format and the `\.` end marker — what `pg_dump` writes, for `psql -f`
+/// (the rows are data, not SQL: only psql's own COPY handling reads them).
+/// `table` is the already-qualified/quoted target. Columns are tab-separated,
+/// `NULL` is `\N`, and backslash, tab, newline and carriage return in a value
+/// are backslash-escaped (so no value can end the data early).
+pub fn to_copy(table: &str, headers: &[String], rows: &[Vec<CellValue>]) -> String {
+    let cols = headers
+        .iter()
+        .map(|h| quote_ident(h))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!("COPY {table} ({cols}) FROM stdin;\n");
+    for row in rows {
+        for i in 0..headers.len() {
+            if i > 0 {
+                out.push('\t');
+            }
+            match row.get(i) {
+                Some(CellValue::Text(s)) => copy_field(s, &mut out),
+                _ => out.push_str("\\N"),
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str("\\.\n");
+    out
+}
+
+/// Append `s` escaped for COPY's text format.
+fn copy_field(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+}
+
 /// Tab-separated values for clipboard paste into spreadsheets: header row + data
 /// rows, tabs/newlines inside values flattened to spaces. `NULL` → empty.
 pub fn to_tsv(headers: &[String], rows: &[Vec<CellValue>]) -> String {
@@ -209,6 +253,39 @@ mod tests {
         assert!(sql.contains(r#"INSERT INTO "public"."t" ("id", "name") VALUES ('1', 'a,b');"#));
         assert!(sql.contains(r#"VALUES ('2', NULL);"#));
         assert!(sql.contains(r#"VALUES ('3', 'o''brien');"#));
+    }
+
+    #[test]
+    fn copy_rows_nulls_and_end_marker() {
+        let (h, r) = sample();
+        assert_eq!(
+            to_copy("\"public\".\"t\"", &h, &r),
+            "COPY \"public\".\"t\" (\"id\", \"name\") FROM stdin;\n\
+             1\ta,b\n\
+             2\t\\N\n\
+             3\to'brien\n\
+             \\.\n"
+        );
+    }
+
+    #[test]
+    fn copy_escapes_specials() {
+        let h = vec!["v".into(), "w".into()];
+        // A value that is itself the end marker, or holds the delimiter or a
+        // line break, must stay inside its field; empty is not NULL.
+        let r = vec![
+            vec![text("\\."), text("")],
+            vec![text("a\tb\nc\rd\\N"), CellValue::Null],
+        ];
+        let copy = to_copy("t", &h, &r);
+        let data: Vec<&str> = copy.lines().skip(1).collect();
+        assert_eq!(data, ["\\\\.\t", "a\\tb\\nc\\rd\\\\N\t\\N", "\\."]);
+    }
+
+    #[test]
+    fn copy_quotes_column_names() {
+        let h = vec!["we\"ird".into()];
+        assert!(to_copy("t", &h, &[]).starts_with("COPY t (\"we\"\"ird\") FROM stdin;\n\\.\n"));
     }
 
     #[test]
