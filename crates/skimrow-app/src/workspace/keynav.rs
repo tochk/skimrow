@@ -58,6 +58,8 @@ actions!(
         GridEdit,
         GridEditPane,
         GridCopyCell,
+        GridDuplicateRow,
+        GridPasteCell,
         TreeUp,
         TreeDown,
         TreeLeft,
@@ -139,8 +141,6 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("f2", GridEdit, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID_EDIT),
-        KeyBinding::new("ctrl-c", GridCopyCell, GRID),
-        KeyBinding::new("cmd-c", GridCopyCell, GRID),
         // While the inline input is open: it declines `tab` (single-line), so
         // the key lands here and stages the edit before moving on.
         KeyBinding::new("tab", GridNextCell, GRID_EDIT),
@@ -159,6 +159,7 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("ctrl-u", GridHalfPageUp, GRID_VIM),
         KeyBinding::new("i", GridEdit, GRID_VIM),
         KeyBinding::new("y", GridCopyCell, GRID_VIM),
+        KeyBinding::new("p", GridPasteCell, GRID_VIM),
         // Schema tree, extras that only our wrapper knows.
         KeyBinding::new("home", TreeFirst, TREE),
         KeyBinding::new("end", TreeLast, TREE),
@@ -176,6 +177,22 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("/", TreeFocusFilter, TREE_VIM),
         KeyBinding::new("down", FilterToTree, Some("TreeFilter")),
     ];
+    // Grid cell clipboard + duplicate row (DataGrip's clone-row chord), per OS:
+    // the row menu shows each action's LAST-bound keys, and `cmd` off macOS is
+    // the Windows / Super key. Off macOS Ctrl+D stays vim's half page down.
+    if cfg!(target_os = "macos") {
+        keys.extend([
+            KeyBinding::new("cmd-c", GridCopyCell, GRID),
+            KeyBinding::new("cmd-v", GridPasteCell, GRID),
+            KeyBinding::new("cmd-d", GridDuplicateRow, GRID),
+        ]);
+    } else {
+        keys.extend([
+            KeyBinding::new("ctrl-c", GridCopyCell, GRID),
+            KeyBinding::new("ctrl-v", GridPasteCell, GRID),
+            KeyBinding::new("ctrl-d", GridDuplicateRow, Some("Grid && !vim")),
+        ]);
+    }
     // Clipboard keys in the terminal, per OS because a menu shows an action's
     // last-bound keys. Off macOS Ctrl+C copies when there's a selection and is
     // the shell's interrupt otherwise (Windows Terminal's rule), Ctrl+V pastes;
@@ -268,6 +285,9 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("First / last cell", "Ctrl+Home / Ctrl+End"),
             ("Page up / down", "PgUp / PgDn"),
             ("Copy cell", "Ctrl+C"),
+            ("Paste into cell (staged)", "Ctrl+V"),
+            ("Duplicate row (staged)", "Ctrl+D"),
+            ("Row menu: remove, duplicate, copy, paste", "Right click"),
         ],
     ),
     (
@@ -303,6 +323,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Half page down / up (grid)", "Ctrl+D / Ctrl+U"),
             ("Edit cell", "i"),
             ("Copy cell", "y"),
+            ("Paste into cell", "p"),
             ("Tree filter", "/"),
         ],
     ),
@@ -798,18 +819,16 @@ impl Workspace {
 
     /// Copy the cursor cell's raw value (never the truncated display text).
     pub(super) fn grid_copy_cell(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.active_tab().and_then(|t| {
-            let (row, col) = t.cursor?;
-            Some(match t.rows.get(row)?.get(col)? {
-                CellValue::Text(s) => s.clone(),
-                CellValue::Null => String::new(),
-            })
-        }) else {
-            return;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.status = "Cell copied".into();
-        cx.notify();
+        if let Some((id, (row, col))) = self.active_tab().and_then(|t| Some((t.id, t.cursor?))) {
+            self.copy_cell(id, row, col, cx);
+        }
+    }
+
+    /// Ctrl+V on the grid: the clipboard's text into the cursor's cell.
+    pub(super) fn grid_paste_cell(&mut self, cx: &mut Context<Self>) {
+        if let Some((id, (row, col))) = self.active_tab().and_then(|t| Some((t.id, t.cursor?))) {
+            self.paste_cell(id, row, col, cx);
+        }
     }
 
     /// Type-to-edit: a printable key on the cursor cell opens the editor with

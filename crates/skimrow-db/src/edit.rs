@@ -9,12 +9,21 @@
 use crate::{CellValue, DbError};
 
 /// A single-table, known-PK target that result rows can be edited against.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EditTarget {
     pub schema: String,
     pub table: String,
     /// Primary-key column names (non-empty for an editable target).
     pub pk_columns: Vec<String>,
+    /// Columns the server fills in when an `INSERT` leaves them out: a
+    /// `DEFAULT`, an identity, a domain's default, or a generated column.
+    pub defaulted: Vec<String>,
+    /// Computed columns (`GENERATED ALWAYS AS (…)`): never written, and left
+    /// out of an exported `COPY` / `INSERT` too.
+    pub generated: Vec<String>,
+    /// `GENERATED ALWAYS AS IDENTITY` columns: an `INSERT` / `UPDATE` may not
+    /// set them (short of `OVERRIDING SYSTEM VALUE`).
+    pub identity_always: Vec<String>,
 }
 
 /// Editability of an executed query: the single source table + PK, plus the
@@ -32,6 +41,16 @@ impl EditTarget {
     fn qualified(&self) -> String {
         format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.table))
     }
+
+    /// Whether the server fills `col` in when an `INSERT` leaves it out.
+    pub fn has_default(&self, col: &str) -> bool {
+        self.defaulted.iter().any(|c| c == col)
+    }
+
+    /// Whether an edit may set `col`: not computed, not an always-identity.
+    pub fn writable(&self, col: &str) -> bool {
+        !self.generated.iter().any(|c| c == col) && !self.identity_always.iter().any(|c| c == col)
+    }
 }
 
 /// One staged row change.
@@ -42,7 +61,8 @@ pub enum RowEdit {
         pk: Vec<(String, CellValue)>,
         set: Vec<(String, CellValue)>,
     },
-    /// Insert a new row with the given column values.
+    /// Insert a new row with the given column values (none = every column
+    /// gets its default).
     Insert { values: Vec<(String, CellValue)> },
     /// Delete the row identified by `pk`.
     Delete { pk: Vec<(String, CellValue)> },
@@ -72,7 +92,7 @@ impl RowEdit {
             }
             RowEdit::Insert { values } => {
                 if values.is_empty() {
-                    return Err(DbError::Query("insert has no values".into()));
+                    return Ok(format!("INSERT INTO {tbl} DEFAULT VALUES"));
                 }
                 let cols = values
                     .iter()
@@ -151,6 +171,7 @@ mod tests {
             schema: "public".into(),
             table: "widget".into(),
             pk_columns: vec!["id".into()],
+            ..Default::default()
         }
     }
 
@@ -185,6 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn insert_without_values_takes_every_default() {
+        let e = RowEdit::Insert { values: vec![] };
+        assert_eq!(
+            e.to_sql(&target()).unwrap(),
+            r#"INSERT INTO "public"."widget" DEFAULT VALUES"#
+        );
+    }
+
+    #[test]
+    fn writable_leaves_out_generated_and_always_identity() {
+        let t = EditTarget {
+            generated: vec!["total".into()],
+            identity_always: vec!["id".into()],
+            ..target()
+        };
+        assert!(t.writable("name"));
+        assert!(!t.writable("total"));
+        assert!(!t.writable("id"));
+    }
+
+    #[test]
     fn delete_sql() {
         let e = RowEdit::Delete {
             pk: vec![("id".into(), text("5"))],
@@ -201,6 +243,7 @@ mod tests {
             schema: "s".into(),
             table: "weird\"name".into(),
             pk_columns: vec!["a".into(), "b".into()],
+            ..Default::default()
         };
         let e = RowEdit::Delete {
             pk: vec![("a".into(), text("1")), ("b".into(), text("2"))],

@@ -67,6 +67,7 @@ async fn apply_insert_update_delete() {
         schema: "skimrow_edit".into(),
         table: "widget".into(),
         pk_columns: vec!["id".into()],
+        ..Default::default()
     };
 
     // Insert two rows.
@@ -172,6 +173,7 @@ async fn failed_batch_rolls_back_atomically() {
         schema: "skimrow_edit_tx".into(),
         table: "t".into(),
         pk_columns: vec!["id".into()],
+        ..Default::default()
     };
 
     // Valid update followed by a PK-violating insert: the whole batch must roll back.
@@ -205,4 +207,59 @@ async fn failed_batch_rolls_back_atomically() {
     exec(&db, conn, "SELECT 1").await;
 
     exec(&db, conn, "DROP SCHEMA skimrow_edit_tx CASCADE").await;
+}
+
+/// What a duplicated row stages: an INSERT that leaves the key and the
+/// computed column to the server — or sets nothing at all (`DEFAULT VALUES`).
+#[tokio::test]
+async fn inserts_leave_generated_columns_to_the_server() {
+    let Some(cfg) = test_config() else {
+        eprintln!("skipping: SKIMROW_TEST_* not set");
+        return;
+    };
+    let db = DbHandle::spawn();
+    let conn = db.connect(cfg).await.expect("connect");
+
+    exec(&db, conn, "DROP SCHEMA IF EXISTS skimrow_edit_dup CASCADE").await;
+    exec(&db, conn, "CREATE SCHEMA skimrow_edit_dup").await;
+    exec(
+        &db,
+        conn,
+        "CREATE TABLE skimrow_edit_dup.t (\
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+            qty int DEFAULT 1, \
+            twice int GENERATED ALWAYS AS (qty * 2) STORED)",
+    )
+    .await;
+    let d = db
+        .describe(conn, "SELECT * FROM skimrow_edit_dup.t")
+        .await
+        .expect("describe ok")
+        .expect("editable");
+
+    db.apply_edits(
+        conn,
+        &d.target,
+        &[
+            RowEdit::Insert {
+                values: vec![("qty".into(), text("5"))],
+            },
+            RowEdit::Insert { values: vec![] },
+        ],
+    )
+    .await
+    .expect("apply");
+    assert_eq!(
+        scalar(
+            &db,
+            conn,
+            "SELECT string_agg(id || ':' || qty || ':' || twice, ' ' ORDER BY id) \
+             FROM skimrow_edit_dup.t"
+        )
+        .await
+        .as_deref(),
+        Some("1:5:10 2:1:2")
+    );
+
+    exec(&db, conn, "DROP SCHEMA skimrow_edit_dup CASCADE").await;
 }

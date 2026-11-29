@@ -22,7 +22,7 @@ pub use actor::{
 pub use config::{ConnSetup, ConnectionConfig, SslMode, DEFAULT_CONNECT_TIMEOUT};
 pub use edit::{build_batch, edit_statements, DescribedResult, EditTarget, RowEdit};
 pub use error::DbError;
-pub use export::{to_csv, to_inserts, to_json, to_tsv, ExportFormat};
+pub use export::{to_copy, to_csv, to_inserts, to_json, to_tsv, ExportFormat};
 pub use introspect::{
     ColumnInfo, ConstraintInfo, IndexInfo, RelationDetail, RelationInfo, RelationKind, SchemaInfo,
     SchemaObjects,

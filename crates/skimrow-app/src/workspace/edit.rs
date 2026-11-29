@@ -9,6 +9,115 @@ fn wants_value_pane(text: &str) -> bool {
     text.contains('\n') || text.len() > super::grid::CELL_MAX_CHARS
 }
 
+/// Which entry of the tab's `pending` is the staged INSERT drawn as grid row
+/// `row`. The rows past the loaded ones are the staged INSERTs, in the order
+/// they were staged — then, last, the unsaved new row if one is open.
+pub(super) fn insert_slot(tab: &Tab, row: usize) -> Option<usize> {
+    let mut k = row.checked_sub(tab.orig_rows.len())?;
+    if row >= tab.rows.len() || tab.new_row_idx == Some(row) {
+        return None;
+    }
+    if tab.new_row_idx.is_some_and(|n| n < row) {
+        k -= 1;
+    }
+    tab.pending
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, RowEdit::Insert { .. }))
+        .nth(k)
+        .map(|(i, _)| i)
+}
+
+/// What an INSERT of the grid row `row` sets: every column backed by a table
+/// column an edit may write, once, except the empty ones — those are left out,
+/// so the server's default (or NULL) applies.
+fn insert_values(tab: &Tab, row: &[CellValue], target: &EditTarget) -> Vec<(String, CellValue)> {
+    let mut values: Vec<(String, CellValue)> = Vec::new();
+    for (i, real) in tab.edit_cols.iter().enumerate() {
+        let (Some(name), Some(CellValue::Text(s))) = (real, row.get(i)) else {
+            continue;
+        };
+        if target.writable(name) && !values.iter().any(|(c, _)| c == name) {
+            values.push((name.clone(), CellValue::Text(s.clone())));
+        }
+    }
+    values
+}
+
+/// A key column the INSERT of added row `row` leaves out although the server
+/// can't fill it in: (result column, column name).
+fn missing_key_at(tab: &Tab, row: usize) -> Option<(usize, String)> {
+    let target = tab.edit_target.as_ref()?;
+    let RowEdit::Insert { values } = tab.pending.get(insert_slot(tab, row)?)? else {
+        return None;
+    };
+    let pk = target
+        .pk_columns
+        .iter()
+        .find(|pk| !target.has_default(pk) && !values.iter().any(|(c, _)| c == *pk))?;
+    let col = tab
+        .edit_cols
+        .iter()
+        .position(|c| c.as_deref() == Some(pk.as_str()))?;
+    Some((col, pk.clone()))
+}
+
+/// The first added row missing such a key: (grid row, result column, name).
+pub(super) fn missing_key(tab: &Tab) -> Option<(usize, usize, String)> {
+    (tab.orig_rows.len()..tab.rows.len())
+        .find_map(|row| missing_key_at(tab, row).map(|(col, key)| (row, col, key)))
+}
+
+/// Whether cell `(row, col)` can take a value from an edit or a paste: a row
+/// of an editable result, a column backed by a table column edits may write,
+/// and no run on the tab.
+pub(super) fn cell_writable(tab: &Tab, row: usize, col: usize) -> bool {
+    !tab.running
+        && row < tab.rows.len()
+        && tab.edit_target.as_ref().is_some_and(|target| {
+            tab.edit_cols
+                .get(col)
+                .and_then(|c| c.as_deref())
+                .is_some_and(|name| target.writable(name))
+        })
+}
+
+/// The clipboard's text as one cell value: a spreadsheet ends one copied cell
+/// with a line break, which isn't part of the value. Text of several lines
+/// is kept as it is.
+fn pasted_value(text: String) -> CellValue {
+    let one_line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .filter(|t| !t.contains('\n'));
+    let text = one_line.map_or(text.clone(), str::to_string);
+    if text.is_empty() {
+        CellValue::Null
+    } else {
+        CellValue::Text(text)
+    }
+}
+
+/// What removing grid row `row` does, as a menu / tooltip label: discard the
+/// unsaved new row, drop an added row's INSERT, undo a staged DELETE, or
+/// stage one.
+pub(super) fn remove_label(tab: &Tab, row: usize) -> &'static str {
+    if tab.new_row_idx == Some(row) {
+        "Discard new row"
+    } else if insert_slot(tab, row).is_some() {
+        "Remove added row"
+    } else if tab.deleted_rows.contains(&row) {
+        "Undo remove"
+    } else {
+        "Remove row"
+    }
+}
+
+/// "1 change" / "3 changes".
+fn changes(n: usize) -> String {
+    format!("{n} change{}", if n == 1 { "" } else { "s" })
+}
+
 impl Workspace {
     /// Put the cell cursor on `(row, col)` (result-column space, clamped to the
     /// result). The one place the cursor moves: it keeps `current_row` and the
@@ -101,6 +210,19 @@ impl Workspace {
             .tab(tab_id)
             .is_none_or(|t| t.edit_cols.get(col).is_none_or(|o| o.is_none()) || row >= t.rows.len())
         {
+            return;
+        }
+        // Computed and always-identity columns take no value from an edit:
+        // the server refuses it at Apply.
+        let computed = self.tab(tab_id).and_then(|t| {
+            let name = t.edit_cols.get(col)?.as_deref()?;
+            let target = t.edit_target.as_ref()?;
+            (!target.writable(name)).then(|| name.to_string())
+        });
+        if let Some(name) = computed {
+            self.set_cursor(tab_id, row, col, cx);
+            self.status = format!("\"{name}\" is filled in by the database");
+            cx.notify();
             return;
         }
         self.set_cursor(tab_id, row, col, cx);
@@ -202,7 +324,20 @@ impl Workspace {
         } else {
             CellValue::Text(text)
         };
+        self.set_cell_value(tab_id, row, col, value, cx);
+    }
 
+    /// Put `value` into cell `(row, col)` the way a finished edit does: the
+    /// unsaved new row keeps it in memory, an added row's INSERT is rewritten,
+    /// a loaded row stages an UPDATE (or drops it, back at the original).
+    pub(super) fn set_cell_value(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        value: CellValue,
+        cx: &mut Context<Self>,
+    ) {
         // The unsaved new row accumulates in memory until "Save row".
         if Some(row) == self.tab(tab_id).and_then(|t| t.new_row_idx) {
             if let Some(tab) = self.tab_mut(tab_id) {
@@ -218,6 +353,19 @@ impl Workspace {
         let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
             return;
         };
+        // An added row (Save row / duplicate): the edit rewrites its INSERT.
+        if let Some(tab) = self.tab_mut(tab_id) {
+            if let Some(slot) = insert_slot(tab, row) {
+                if let Some(c) = tab.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
+                    *c = value;
+                }
+                let values = insert_values(tab, &tab.rows[row], &target);
+                tab.pending[slot] = RowEdit::Insert { values };
+                self.refresh_table(tab_id, cx);
+                cx.notify();
+                return;
+            }
+        }
         let Some(real_col) = self
             .tab(tab_id)
             .and_then(|t| t.edit_cols.get(col).and_then(|o| o.clone()))
@@ -289,8 +437,14 @@ impl Workspace {
         });
     }
 
-    /// Append a blank editable row; cells are filled by double-clicking.
+    /// Append a blank editable row; cells are filled by double-clicking. One at
+    /// a time: with a new row still open, this goes back to it.
     pub(super) fn add_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tab(tab_id).and_then(|t| t.new_row_idx) {
+            self.status = "Fill the new row, then Save row (or discard it with −)".into();
+            self.set_cursor_row(tab_id, idx, cx);
+            return;
+        }
         {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
@@ -318,29 +472,136 @@ impl Workspace {
             let (Some(idx), Some(target)) = (tab.new_row_idx, tab.edit_target.clone()) else {
                 return;
             };
-            let Some(row) = tab.rows.get(idx).cloned() else {
+            let Some(row) = tab.rows.get(idx) else {
                 return;
             };
-            let values: Vec<(String, CellValue)> = tab
-                .edit_cols
-                .iter()
-                .enumerate()
-                .filter_map(|(i, real)| {
-                    let name = real.clone()?;
-                    match row.get(i) {
-                        Some(CellValue::Text(s)) => Some((name, CellValue::Text(s.clone()))),
-                        _ => None, // skip nulls so DB defaults apply
-                    }
-                })
-                .collect();
-            (target, values)
+            (target.clone(), insert_values(tab, row, &target))
         };
         if values.is_empty() {
             self.status = "Fill at least one column".into();
             cx.notify();
             return;
         }
-        self.stage(tab_id, RowEdit::Insert { values }, &target, cx);
+        // Staged, it's an added row like a duplicate: editing it rewrites its
+        // INSERT, − unstages it — and Save row can't stage it twice.
+        if self.stage(tab_id, RowEdit::Insert { values }, &target, cx) {
+            if let Some(tab) = self.tab_mut(tab_id) {
+                tab.new_row_idx = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Duplicate the cursor's row as a staged INSERT, drawn at once as an
+    /// added row after the loaded ones (Ctrl+D). The copy leaves its key to the
+    /// database: key columns — and the ones no edit may set — start empty, so
+    /// a default / identity fills them in; a key with no default has to be
+    /// typed before Apply. Every other value is copied as shown, staged edits
+    /// included.
+    pub(super) fn duplicate_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.refuse_if_running(tab_id, cx) {
+            return;
+        }
+        if self.active_id() == Some(tab_id) {
+            self.commit_cell_edit(cx);
+        }
+        let prepared = self.tab(tab_id).and_then(|tab| {
+            let target = tab.edit_target.clone()?;
+            let (row, col) = tab.cursor?;
+            let copy: Vec<CellValue> = tab
+                .rows
+                .get(row)?
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, v)| match tab.edit_cols.get(i).and_then(|c| c.as_deref()) {
+                        Some(name) if target.pk_columns.iter().any(|p| p == name) => {
+                            CellValue::Null
+                        }
+                        Some(name) if !target.writable(name) => CellValue::Null,
+                        _ => v.clone(),
+                    },
+                )
+                .collect();
+            let values = insert_values(tab, &copy, &target);
+            // Before the unsaved new row, which stays last.
+            let at = tab.new_row_idx.unwrap_or(tab.rows.len());
+            Some((target, copy, values, at, col))
+        });
+        let Some((target, copy, values, at, col)) = prepared else {
+            self.status = "Select a row of an editable result to duplicate".into();
+            cx.notify();
+            return;
+        };
+        if !self.stage(tab_id, RowEdit::Insert { values }, &target, cx) {
+            return;
+        }
+        let n = {
+            let Some(tab) = self.tab_mut(tab_id) else {
+                return;
+            };
+            tab.rows.insert(at, copy);
+            if let Some(idx) = tab.new_row_idx.as_mut() {
+                *idx += 1;
+            }
+            tab.pending.len()
+        };
+        self.refresh_table(tab_id, cx);
+        self.set_cursor(tab_id, at, col, cx);
+        let unfilled = self.tab(tab_id).and_then(|t| missing_key_at(t, at));
+        self.status = match unfilled {
+            Some((_, key)) => format!("Row duplicated — fill \"{key}\" before Apply (no default)"),
+            None => format!("Row duplicated — {} staged", changes(n)),
+        };
+        cx.notify();
+    }
+
+    /// Copy the value of cell `(row, col)` to the clipboard (NULL = empty).
+    pub(super) fn copy_cell(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.tab(tab_id).and_then(|t| {
+            Some(match t.rows.get(row)?.get(col)? {
+                CellValue::Text(s) => s.clone(),
+                CellValue::Null => String::new(),
+            })
+        }) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "Cell copied".into();
+        cx.notify();
+    }
+
+    /// Paste the clipboard's text into cell `(row, col)`, staged like a typed
+    /// edit (empty = NULL). The cursor goes to the cell first, which stages an
+    /// edit still open elsewhere.
+    pub(super) fn paste_cell(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_if_running(tab_id, cx) {
+            return;
+        }
+        self.set_cursor(tab_id, row, col, cx);
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            self.status = "Nothing to paste — the clipboard holds no text".into();
+            cx.notify();
+            return;
+        };
+        if !self.tab(tab_id).is_some_and(|t| cell_writable(t, row, col)) {
+            self.status = "This cell can't be edited".into();
+            cx.notify();
+            return;
+        }
+        self.set_cell_value(tab_id, row, col, pasted_value(text), cx);
     }
 
     /// Stage a DELETE for the selected row, or discard the unsaved new row. On a
@@ -367,6 +628,27 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // An added row: drop its INSERT and the row with it.
+        let removed = self.tab_mut(tab_id).and_then(|tab| {
+            let slot = insert_slot(tab, row)?;
+            tab.pending.remove(slot);
+            tab.rows.remove(row);
+            if let Some(idx) = tab.new_row_idx.as_mut().filter(|idx| **idx > row) {
+                *idx -= 1;
+            }
+            Some((tab.pending.len(), tab.cursor.map_or(0, |(_, c)| c)))
+        });
+        if let Some((n, col)) = removed {
+            self.refresh_table(tab_id, cx);
+            // The row that took its place (or the one above, at the end).
+            self.set_cursor(tab_id, row, col, cx);
+            self.status = match n {
+                0 => "Added row removed — nothing staged".into(),
+                n => format!("Added row removed — {} staged", changes(n)),
+            };
+            cx.notify();
+            return;
+        }
         let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
             return;
         };
@@ -388,10 +670,7 @@ impl Workspace {
             };
             self.status = match n {
                 0 => "Deletion undone — nothing staged".into(),
-                n => format!(
-                    "Deletion undone — {n} change{} staged",
-                    if n == 1 { "" } else { "s" }
-                ),
+                n => format!("Deletion undone — {} staged", changes(n)),
             };
             self.refresh_table(tab_id, cx);
             cx.notify();
@@ -440,10 +719,7 @@ impl Workspace {
             tab.pending.push(edit);
             tab.pending.len()
         };
-        self.status = format!(
-            "{n} change{} staged — review, then Apply.",
-            if n == 1 { "" } else { "s" }
-        );
+        self.status = format!("{} staged — review, then Apply.", changes(n));
         cx.notify();
         true
     }
@@ -475,6 +751,13 @@ impl Workspace {
         }
         if tab.pending.is_empty() {
             self.status = "No changes to apply".into();
+            cx.notify();
+            return;
+        }
+        // An added row without its key would only fail at the server.
+        if let Some((row, col, key)) = missing_key(tab) {
+            self.set_cursor(tab_id, row, col, cx);
+            self.status = format!("Fill \"{key}\" of the added row first — it has no default");
             cx.notify();
             return;
         }
@@ -744,6 +1027,358 @@ mod tests {
                 assert!(tint(tab, 2).is_some(), "the new row");
                 assert!(tint(tab, 1).is_none(), "a loaded row");
                 assert_ne!(tint(tab, 2), tint(tab, 0), "added ≠ deleted color");
+            })
+            .unwrap();
+    }
+
+    /// A 3-row editable `widget(id, name)` with the cursor on row 1; `id_default`
+    /// = the key has a default (serial / identity / DEFAULT).
+    fn dup_tab(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+        id_default: bool,
+    ) -> u64 {
+        let id = seed_query_tab(ws, window, cx);
+        seed_rows(ws, id, vec!["id", "name"], 3, cx);
+        editable_tab(ws, id, vec!["id", "name"]);
+        if id_default {
+            ws.tab_mut(id)
+                .unwrap()
+                .edit_target
+                .as_mut()
+                .unwrap()
+                .defaulted = vec!["id".into()];
+        }
+        ws.set_cursor(id, 1, 1, cx);
+        id
+    }
+
+    fn insert_sql(ws: &Workspace, id: u64, ix: usize) -> String {
+        let tab = ws.tab(id).unwrap();
+        tab.pending[ix]
+            .to_sql(tab.edit_target.as_ref().unwrap())
+            .unwrap()
+    }
+
+    /// Duplicate = a staged INSERT at once, drawn as an added row after the
+    /// loaded ones; the key is left to its default, the rest copied.
+    #[gpui::test]
+    fn duplicate_stages_an_insert_without_the_key(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.duplicate_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.rows.len(), 4);
+                assert_eq!(
+                    tab.rows[3],
+                    [CellValue::Null, CellValue::Text("r1c1".into())]
+                );
+                assert_eq!(tab.cursor, Some((3, 1)), "the cursor goes to the copy");
+                assert!(crate::workspace::grid::row_tint(tab, 3).is_some());
+                assert_eq!(
+                    insert_sql(ws, id, 0),
+                    r#"INSERT INTO "public"."widget" ("name") VALUES ('r1c1')"#
+                );
+                assert!(ws.status.starts_with("Row duplicated"), "{}", ws.status);
+
+                // Apply goes ahead: the server fills the key in.
+                ws.request_apply(id, cx);
+                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
+            })
+            .unwrap();
+    }
+
+    /// A key with no default starts empty too, and Apply refuses (pointing at
+    /// the cell) until it's typed; typing it rewrites the staged INSERT.
+    #[gpui::test]
+    fn duplicate_key_without_default_must_be_filled(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, false);
+                ws.duplicate_row(id, cx);
+                assert!(ws.status.contains(r#"fill "id""#), "{}", ws.status);
+                ws.set_cursor(id, 0, 1, cx);
+
+                ws.request_apply(id, cx);
+                assert_ne!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(ws.status.starts_with(r#"Fill "id""#), "{}", ws.status);
+                assert_eq!(ws.tab(id).unwrap().cursor, Some((3, 0)));
+
+                ws.begin_edit(id, 3, 0, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("9", window, cx));
+                ws.commit_cell_edit(cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.pending.len(), 1, "rewritten, not a second change");
+                assert!(tab.edited_cells.is_empty());
+                assert_eq!(
+                    insert_sql(ws, id, 0),
+                    r#"INSERT INTO "public"."widget" ("id", "name") VALUES ('9', 'r1c1')"#
+                );
+                ws.request_apply(id, cx);
+                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
+            })
+            .unwrap();
+    }
+
+    /// Emptying a cell of an added row leaves that column out of its INSERT.
+    #[gpui::test]
+    fn emptying_a_cell_of_an_added_row_leaves_it_out(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.duplicate_row(id, cx);
+                ws.begin_edit(id, 3, 1, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                ws.commit_cell_edit(cx);
+                assert_eq!(ws.tab(id).unwrap().rows[3][1], CellValue::Null);
+                assert_eq!(
+                    insert_sql(ws, id, 0),
+                    r#"INSERT INTO "public"."widget" DEFAULT VALUES"#
+                );
+            })
+            .unwrap();
+    }
+
+    /// − on an added row drops it and its INSERT — and only those: the other
+    /// added rows still map to their own INSERTs.
+    #[gpui::test]
+    fn minus_on_an_added_row_unstages_it(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.duplicate_row(id, cx); // row 3, copy of row 1
+                ws.set_cursor(id, 2, 1, cx);
+                ws.duplicate_row(id, cx); // row 4, copy of row 2
+                ws.begin_edit(id, 0, 1, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("x", window, cx));
+                ws.commit_cell_edit(cx); // an UPDATE of row 0
+                assert_eq!(ws.tab(id).unwrap().pending.len(), 3);
+
+                ws.set_cursor(id, 3, 1, cx);
+                ws.delete_current_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.rows.len(), 4);
+                assert_eq!(tab.pending.len(), 2);
+                assert!(tab.deleted_rows.is_empty(), "no DELETE for an added row");
+                assert_eq!(tab.cursor, Some((3, 1)), "on the row that moved up");
+                let slot = insert_slot(tab, 3).expect("the second copy");
+                assert_eq!(
+                    insert_sql(ws, id, slot),
+                    r#"INSERT INTO "public"."widget" ("name") VALUES ('r2c1')"#
+                );
+                assert!(ws.status.starts_with("Added row removed"), "{}", ws.status);
+            })
+            .unwrap();
+    }
+
+    /// Save row stages the new row once and turns it into an added row.
+    #[gpui::test]
+    fn save_row_stages_once(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.add_row(id, cx);
+                ws.add_row(id, cx); // goes back to the open one
+                assert_eq!(ws.tab(id).unwrap().rows.len(), 4);
+                ws.begin_edit(id, 3, 1, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("n", window, cx));
+                ws.commit_cell_edit(cx);
+                ws.save_new_row(id, cx);
+                ws.save_new_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.pending.len(), 1);
+                assert_eq!(tab.new_row_idx, None);
+                assert_eq!(insert_slot(tab, 3), Some(0));
+            })
+            .unwrap();
+    }
+
+    /// With a new row open, a copy goes in before it (the new row stays last),
+    /// so each added row still maps to its own INSERT once that is saved.
+    #[gpui::test]
+    fn duplicate_goes_before_an_open_new_row(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.add_row(id, cx); // row 3
+                ws.set_cursor(id, 0, 1, cx);
+                ws.duplicate_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.new_row_idx, Some(4));
+                assert_eq!(tab.rows[3][1], CellValue::Text("r0c1".into()));
+                assert_eq!(insert_slot(tab, 3), Some(0));
+                assert_eq!(insert_slot(tab, 4), None, "the new row isn't staged");
+
+                ws.begin_edit(id, 4, 1, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("n", window, cx));
+                ws.commit_cell_edit(cx);
+                ws.save_new_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(insert_slot(tab, 4), Some(1));
+                assert_eq!(
+                    insert_sql(ws, id, 1),
+                    r#"INSERT INTO "public"."widget" ("name") VALUES ('n')"#
+                );
+            })
+            .unwrap();
+    }
+
+    /// Computed and always-identity columns are never written: a copy leaves
+    /// them out, and they can't be edited.
+    #[gpui::test]
+    fn generated_columns_are_left_to_the_database(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name", "total"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name", "total"]);
+                {
+                    let t = ws.tab_mut(id).unwrap().edit_target.as_mut().unwrap();
+                    t.defaulted = vec!["id".into(), "total".into()];
+                    t.generated = vec!["total".into()];
+                    t.identity_always = vec!["id".into()];
+                }
+                ws.set_cursor(id, 0, 0, cx);
+                ws.duplicate_row(id, cx);
+                assert_eq!(
+                    ws.tab(id).unwrap().rows[2],
+                    [
+                        CellValue::Null,
+                        CellValue::Text("r0c1".into()),
+                        CellValue::Null
+                    ]
+                );
+                assert_eq!(
+                    insert_sql(ws, id, 0),
+                    r#"INSERT INTO "public"."widget" ("name") VALUES ('r0c1')"#
+                );
+                for col in [0, 2] {
+                    ws.begin_edit(id, 0, col, window, cx);
+                    assert_eq!(ws.tab(id).unwrap().editing, None);
+                    assert!(ws.status.contains("filled in by the database"));
+                }
+            })
+            .unwrap();
+    }
+
+    /// Nothing to copy from: no editable result, or no row selected.
+    #[gpui::test]
+    fn duplicate_needs_a_row_of_an_editable_result(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id"], 2, cx);
+                ws.set_cursor(id, 0, 0, cx);
+                ws.duplicate_row(id, cx); // not editable
+                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert_eq!(ws.tab(id).unwrap().rows.len(), 2);
+            })
+            .unwrap();
+    }
+
+    /// Copy puts the cell's value on the clipboard (NULL = empty); paste stages
+    /// it into another cell like a typed edit.
+    #[gpui::test]
+    fn copy_and_paste_a_cell(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.copy_cell(id, 2, 1, cx);
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                    Some("r2c1")
+                );
+                ws.paste_cell(id, 0, 1, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.cursor, Some((0, 1)));
+                assert_eq!(tab.rows[0][1], CellValue::Text("r2c1".into()));
+                assert!(tab.edited_cells.contains(&(0, 1)));
+                assert_eq!(
+                    ws.pending_statements(id),
+                    [r#"UPDATE "public"."widget" SET "name" = 'r2c1' WHERE "id" = 'r0c0'"#]
+                );
+
+                ws.tab_mut(id).unwrap().rows[1][1] = CellValue::Null;
+                ws.copy_cell(id, 1, 1, cx);
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|c| c.text())
+                        .unwrap_or_default(),
+                    ""
+                );
+            })
+            .unwrap();
+    }
+
+    /// One spreadsheet cell comes with a trailing line break, which isn't part
+    /// of the value; text of several lines is pasted as it is; empty = NULL.
+    #[test]
+    fn pasted_text_as_a_value() {
+        let text = |s: &str| CellValue::Text(s.into());
+        assert_eq!(pasted_value("abc\r\n".into()), text("abc"));
+        assert_eq!(pasted_value("abc\n".into()), text("abc"));
+        assert_eq!(pasted_value("a\nb\n".into()), text("a\nb\n"));
+        assert_eq!(pasted_value("".into()), CellValue::Null);
+        assert_eq!(pasted_value("\n".into()), CellValue::Null);
+    }
+
+    /// Paste into an added row rewrites its INSERT; a cell no edit may write
+    /// (here: not editable at all) takes nothing.
+    #[gpui::test]
+    fn paste_into_added_row_and_refusals(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.duplicate_row(id, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+                ws.paste_cell(id, 3, 1, cx);
+                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(
+                    insert_sql(ws, id, 0),
+                    r#"INSERT INTO "public"."widget" ("name") VALUES ('pasted')"#
+                );
+
+                ws.tab_mut(id).unwrap().edit_cols[1] = None;
+                ws.paste_cell(id, 0, 1, cx);
+                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.status, "This cell can't be edited");
+            })
+            .unwrap();
+    }
+
+    /// The remove item says what it will do to that row.
+    #[gpui::test]
+    fn remove_label_follows_the_row(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = dup_tab(ws, window, cx, true);
+                ws.duplicate_row(id, cx); // row 3
+                ws.add_row(id, cx); // row 4
+                ws.set_cursor(id, 0, 0, cx);
+                ws.delete_current_row(id, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(remove_label(tab, 0), "Undo remove");
+                assert_eq!(remove_label(tab, 1), "Remove row");
+                assert_eq!(remove_label(tab, 3), "Remove added row");
+                assert_eq!(remove_label(tab, 4), "Discard new row");
             })
             .unwrap();
     }

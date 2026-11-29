@@ -1470,27 +1470,32 @@ async fn run_describe(client: &Client, sql: &str) -> Result<Option<DescribedResu
     let schema: String = row.get(0);
     let table: String = row.get(1);
 
-    // attnum -> name, and the PK column names.
-    let attrs = client
-        .query(
-            "SELECT a.attnum, a.attname, \
-                COALESCE(a.attnum = ANY(i.indkey::int2[]), false) AS is_pk \
-             FROM pg_attribute a \
-             LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary \
-             WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped",
-            &[&table_oid],
-        )
-        .await
-        .map_err(|e| DbError::from_pg(&e))?;
+    // attnum -> name, the PK column names, and what the server fills in itself.
+    let attrs = match client.query(&table_attrs_sql(true), &[&table_oid]).await {
+        // Before Postgres 12 (generated) / 10 (identity) those columns don't
+        // exist — and neither does what they describe.
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_COLUMN) => {
+            client.query(&table_attrs_sql(false), &[&table_oid]).await
+        }
+        other => other,
+    }
+    .map_err(|e| DbError::from_pg(&e))?;
 
     let mut name_by_attnum: HashMap<i16, String> = HashMap::new();
-    let mut pk_columns: Vec<String> = Vec::new();
+    let (mut pk_columns, mut defaulted, mut generated, mut identity_always) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for r in &attrs {
         let attnum: i16 = r.get(0);
         let name: String = r.get(1);
-        let is_pk: bool = r.get(2);
-        if is_pk {
-            pk_columns.push(name.clone());
+        for (ix, list) in [
+            (2, &mut pk_columns),
+            (3, &mut defaulted),
+            (4, &mut generated),
+            (5, &mut identity_always),
+        ] {
+            if r.get::<_, bool>(ix) {
+                list.push(name.clone());
+            }
         }
         name_by_attnum.insert(attnum, name);
     }
@@ -1517,9 +1522,38 @@ async fn run_describe(client: &Client, sql: &str) -> Result<Option<DescribedResu
             schema,
             table,
             pk_columns,
+            defaulted,
+            generated,
+            identity_always,
         },
         columns,
     }))
+}
+
+/// A table's columns (by `$1` = its oid): attnum, name, then whether it is in
+/// the primary key / has a default (incl. identity, a domain's default, and
+/// generated columns, whose expression is a `pg_attrdef` entry too) / is
+/// generated / is an always-identity. `modern` = the server has
+/// `attidentity` and `attgenerated` (Postgres 12+).
+fn table_attrs_sql(modern: bool) -> String {
+    let (identity, generated) = if modern {
+        ("a.attidentity", "a.attgenerated")
+    } else {
+        ("''", "''")
+    };
+    format!(
+        "SELECT a.attnum, a.attname, \
+            COALESCE(a.attnum = ANY(i.indkey::int2[]), false) AS is_pk, \
+            a.atthasdef OR {identity} <> '' \
+                OR (t.typtype = 'd' AND t.typdefault IS NOT NULL) AS has_default, \
+            {generated} <> '' AS generated, \
+            {identity} = 'a' AS identity_always \
+         FROM pg_attribute a \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum"
+    )
 }
 
 /// Run a transactional edit batch. On error, roll back so the connection does

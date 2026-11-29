@@ -469,11 +469,9 @@ impl Workspace {
 
         // +/- always visible; disabled when the result isn't editable / no row is
         // selected. Save-row appears only mid-insert.
-        let del_tip = if tab.current_row.is_some() && tab.current_row == tab.new_row_idx {
-            "Discard row"
-        } else {
-            "Delete row"
-        };
+        let del_tip = tab
+            .current_row
+            .map_or("Remove row", |row| edit::remove_label(tab, row));
         // Red only when actionable. Disabled, it takes the button's own (dimmed)
         // text color — a fixed one would make it look live.
         let del_enabled = editable && tab.current_row.is_some() && !tab.running;
@@ -529,6 +527,17 @@ impl Workspace {
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.add_row(tab_id, cx)),
                     ),
+            )
+            .child(
+                Button::new("dup-row")
+                    .ghost()
+                    .tab_stop(false)
+                    .icon(Icon::empty().path("icons/copy-plus.svg"))
+                    .tooltip("Duplicate row (Ctrl/Cmd+D) — new key from its default")
+                    .disabled(!del_enabled)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.duplicate_row(tab_id, cx)
+                    })),
             )
             .child(
                 Button::new("del-row")
@@ -2365,7 +2374,8 @@ impl Workspace {
                     .children(export::EXPORT_FORMATS.map(|fmt| {
                         Button::new(SharedString::from(format!("export-fmt-{fmt:?}")))
                             .label(match fmt {
-                                skimrow_config::ExportFormat::Inserts => "SQL",
+                                skimrow_config::ExportFormat::Inserts => "INSERTs",
+                                skimrow_config::ExportFormat::Copy => "COPY",
                                 _ => export::export_label(fmt),
                             })
                             .when(self.settings.export_format == fmt, |b| b.primary())
@@ -3473,6 +3483,12 @@ impl Workspace {
                 cx.listener(|this, _: &GridEditPane, window, cx| this.grid_edit_pane(window, cx)),
             )
             .on_action(cx.listener(|this, _: &GridCopyCell, _, cx| this.grid_copy_cell(cx)))
+            .on_action(cx.listener(|this, _: &GridPasteCell, _, cx| this.grid_paste_cell(cx)))
+            .on_action(cx.listener(|this, _: &GridDuplicateRow, _, cx| {
+                if let Some(id) = this.active_id() {
+                    this.duplicate_row(id, cx)
+                }
+            }))
             .on_action(tree!(TreeUp, TreeMove::Up))
             .on_action(tree!(TreeDown, TreeMove::Down))
             .on_action(tree!(TreeFirst, TreeMove::First))

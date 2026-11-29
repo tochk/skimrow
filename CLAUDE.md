@@ -509,6 +509,36 @@ The WSL host can run Windows exes directly:
   red = staged DELETE (`Tab.deleted_rows`, cleared with `edited_cells`), light green = a row
   past the loaded ones (`row >= orig_rows.len()`: the new row / staged INSERTs). − on a row
   already staged for deletion UNSTAGES that DELETE (`delete_current_row`), never twice.
+  **Added rows = staged INSERTs, by position** (`edit.rs::insert_slot`): the rows past
+  `orig_rows` are the staged INSERTs in staging order, then — always LAST — the unsaved new
+  row (`new_row_idx`, at most one: `+` with one open goes back to it). Every path keeps that
+  invariant: Save row stages + clears `new_row_idx` (so it can't stage twice), a duplicate is
+  inserted BEFORE an open new row, − on an added row removes the row AND its INSERT, editing
+  one of its cells REWRITES its INSERT (`insert_values`: non-NULL, writable, deduped
+  columns; none = `INSERT … DEFAULT VALUES`). **Duplicate row** (`duplicate_row`, Ctrl+D
+  on `"Grid && !vim"` — vim's Ctrl+D pages; Cmd+D on macOS — toolbar copy-plus, palette, row
+  menu; the user's design):
+  stages the INSERT at once; key columns and non-writable ones start NULL (= left to the
+  server), everything else copied as shown (incl. defaulted columns like `created_at`).
+  `request_apply` refuses while an added row lacks a key the server can't fill
+  (`missing_key`: PK not in `EditTarget.defaulted`) and puts the cursor there. Describe
+  (`actor.rs::table_attrs_sql`, falls back without `attidentity`/`attgenerated` on PG < 12)
+  fills `EditTarget.{defaulted, generated, identity_always}`; `writable()` = neither of the
+  last two — `begin_edit_with` won't open those, and an empty added-row cell of a defaulted
+  column draws a dim `DEFAULT`. NULL/DEFAULT text on a tinted row uses `fg_dim` (`fg_null`
+  vanished on the green).
+  **Row menu** (right click on any cell or the gutter; the user's ask): Remove row / Duplicate
+  row act on the WHOLE row, Copy value / Paste value on that row+column. It's the Table
+  widget's own `TableDelegate::context_menu(row_ix, …)` (row only), so each cell has a
+  RIGHT `on_mouse_down` (`grid.rs::right_click_cursor`) that moves our cursor there first —
+  a child's handler runs before the row's, and `set_selected_row` clears the widget's
+  `right_clicked_row`, which the row handler then sets again. Items capture (tab, row, col)
+  and carry their action only for the shortcut hint (an item's `on_click` wins over its
+  action). Paste (`paste_cell`, also Ctrl+V / vim `p` on `"Grid"`) = `set_cell_value`, the
+  same path as a finished edit; one trailing line break (a spreadsheet cell) is dropped,
+  empty = NULL; `cell_writable` gates it. The remove label follows the row
+  (`edit::remove_label`, also the − tooltip). Grid Ctrl+C/V/D are bound PER OS: the menu
+  shows an action's last-bound keys, and `cmd-*` off macOS read "Win+C".
   `orig_rows` snapshots
   the loaded values: editing a cell back to its original drops the staged `Update`
   (`remove_pending_update`, which also dedups re-edits of the same cell) and unmarks it.
@@ -615,8 +645,8 @@ The WSL host can run Windows exes directly:
   result — so refresh / re-sort / edit-reload keep your place. (It used to be
   cleared there; per-tab + clamped is what stops a stale highlight now.)
 - The per-tab toolbar (`render_tab_body`): Run toggles to a red Stop while the tab is
-  `running`; `+`/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
-  editable result; `-` needs a selected row — its glyph is red only when enabled,
+  `running`; `+`/duplicate/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
+  editable result; duplicate and `-` need a selected row — its glyph is red only when enabled,
   else uncolored so the disabled button dims it; refresh needs the tab's `base_sql`). `reload_data(tab_id)` re-runs
   it keeping filter + sort: a Table tab REBUILDS from its WHERE / ORDER BY boxes (as Run
   does — `base_sql` predates a header sort, which only `run_sql`s), a Query tab re-runs
@@ -1097,8 +1127,8 @@ The WSL host can run Windows exes directly:
     widget-toggle-kicks-load (simulate a toggle by mutating a retained item's shared Rc then
     notifying the `TreeState`).
 
-- **Result export** (`skimrow-db/src/export.rs`, pure fns `to_csv`/`to_json`/`to_inserts`/`to_tsv`
-  + `ExportFormat`): CSV/JSON/SQL-INSERTs to a file via the native save dialog
+- **Result export** (`skimrow-db/src/export.rs`, pure fns `to_csv`/`to_json`/`to_inserts`/
+  `to_copy`/`to_tsv` + `ExportFormat`): CSV/JSON/SQL INSERTs/COPY to a file via the native save dialog
   (`cx.prompt_for_new_path`), TSV to the clipboard (`cx.write_to_clipboard`). The format is
   chosen in Settings ONLY (the user's call — a ▾ format menu next to Export was removed): the
   toolbar Export button and the palette's single "Export result" entry = `export_default`
@@ -1106,7 +1136,13 @@ The WSL host can run Windows exes directly:
   own toolbar button + palette entry. `export_active`/`copy_active_tsv`
   read the ACTIVE tab; build the bytes while the tab is borrowed, then drop the borrow before
   touching `self.status` (borrow-conflict trap). INSERT target = the Table tab's relation, else
-  `edit_target`, else `result` (`export_table_name`, a free fn).
+  `edit_target`, else `result` (`export_table_name`, a free fn). COPY = pg_dump's form
+  (`COPY t (cols) FROM stdin;`, text-format rows, `\N`, `\.`): for `psql -f` only — the rows
+  aren't SQL, so running the file in skimrow's editor is a syntax error.
+  `tests/export.rs` loads it back through psql (skips without psql on PATH). Both SQL formats
+  drop the target's GENERATED columns (`sql_export_columns`, as pg_dump does); always-identity
+  columns stay (COPY accepts them; an INSERT export of one would need `OVERRIDING SYSTEM
+  VALUE` — not emitted).
 
 - **EXPLAIN** (`explain_active`): prefixes the active tab's SQL with `EXPLAIN ` /
   `EXPLAIN (ANALYZE, BUFFERS) ` and runs it (`run_explain`) into `Tab.plan` (shown in place

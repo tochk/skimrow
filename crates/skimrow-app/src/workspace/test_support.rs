@@ -39,6 +39,7 @@ pub(super) fn editable_tab(ws: &mut Workspace, tab_id: u64, headers: Vec<&str>) 
         schema: "public".into(),
         table: "widget".into(),
         pk_columns: vec!["id".into()],
+        ..Default::default()
     });
     tab.edit_cols = headers.iter().map(|s| Some(s.to_string())).collect();
 }

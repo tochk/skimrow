@@ -241,6 +241,8 @@ pub enum ExportFormat {
     Json,
     /// `INSERT` statements (a `.sql` file).
     Inserts,
+    /// `COPY … FROM stdin` + the rows, for `psql -f` (a `.sql` file).
+    Copy,
 }
 
 /// A fresh connection id.
@@ -513,6 +515,16 @@ mod tests {
         assert_eq!(
             back.terminal_shell,
             r#""C:\Program Files\Git\bin\bash.exe" -l"#
+        );
+    }
+
+    #[test]
+    fn copy_export_format_round_trips() {
+        let json = serde_json::to_string(&ExportFormat::Copy).unwrap();
+        assert_eq!(json, r#""copy""#);
+        assert_eq!(
+            serde_json::from_str::<ExportFormat>(&json).unwrap(),
+            ExportFormat::Copy
         );
     }
 
