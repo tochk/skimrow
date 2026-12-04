@@ -53,6 +53,13 @@ actions!(
         GridPageDown,
         GridHalfPageUp,
         GridHalfPageDown,
+        GridSelectUp,
+        GridSelectDown,
+        GridSelectPageUp,
+        GridSelectPageDown,
+        GridSelectTop,
+        GridSelectBottom,
+        GridSelectAll,
         GridNextCell,
         GridPrevCell,
         GridEdit,
@@ -85,7 +92,16 @@ const TREE_PAGE: usize = 15;
 /// Register the navigation bindings. Must run AFTER `gpui_component::init`:
 /// the arrow keys override the widgets' own bindings in the same contexts.
 pub fn bind_nav_keys(cx: &mut App) {
-    const TABLE: Option<&str> = Some("Table");
+    // The Table widget's own key context (gpui-component 0.8 renamed it from
+    // "Table"; bindings on the old name silently never fired). It sits INSIDE
+    // our "Grid" / "GridEdit" wrapper, so its bindings outrank the wrapper's:
+    // every key it binds has to be bound at its depth to be ours — on
+    // `TABLE`, or on `GRID_TABLE` / `GRID_EDIT_TABLE` to keep the
+    // editing / not-editing split (a descendant predicate matches at the
+    // child's depth; registered later, ours win there).
+    const TABLE: Option<&str> = Some("DataTable");
+    const GRID_TABLE: Option<&str> = Some("Grid > DataTable");
+    const GRID_EDIT_TABLE: Option<&str> = Some("GridEdit > DataTable");
     const GRID: Option<&str> = Some("Grid");
     const GRID_EDIT: Option<&str> = Some("GridEdit");
     const GRID_VIM: Option<&str> = Some("Grid && vim");
@@ -126,25 +142,38 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("left", GridLeft, TABLE),
         KeyBinding::new("right", GridRight, TABLE),
         KeyBinding::new("escape", ClosePalette, TABLE),
+        // Shift selects rows: from where it started to the cursor's row.
+        KeyBinding::new("shift-up", GridSelectUp, TABLE),
+        KeyBinding::new("shift-down", GridSelectDown, TABLE),
         // Grid: everything else, only while no cell is being edited.
-        KeyBinding::new("home", GridRowStart, GRID),
-        KeyBinding::new("end", GridRowEnd, GRID),
+        KeyBinding::new("home", GridRowStart, GRID_TABLE),
+        KeyBinding::new("end", GridRowEnd, GRID_TABLE),
         KeyBinding::new("ctrl-home", GridFirst, GRID),
         KeyBinding::new("cmd-home", GridFirst, GRID),
         KeyBinding::new("ctrl-end", GridLast, GRID),
         KeyBinding::new("cmd-end", GridLast, GRID),
-        KeyBinding::new("pageup", GridPageUp, GRID),
-        KeyBinding::new("pagedown", GridPageDown, GRID),
-        // No `tab` here: Tab moves between fields (filter → … → grid → next), it
-        // doesn't walk the cells; the arrows do that.
+        KeyBinding::new("pageup", GridPageUp, TABLE),
+        KeyBinding::new("pagedown", GridPageDown, TABLE),
+        KeyBinding::new("shift-pageup", GridSelectPageUp, GRID),
+        KeyBinding::new("shift-pagedown", GridSelectPageDown, GRID),
+        KeyBinding::new("ctrl-shift-home", GridSelectTop, GRID),
+        KeyBinding::new("cmd-shift-home", GridSelectTop, GRID),
+        KeyBinding::new("ctrl-shift-end", GridSelectBottom, GRID),
+        KeyBinding::new("cmd-shift-end", GridSelectBottom, GRID),
+        KeyBinding::new("shift-j", GridSelectDown, GRID_VIM),
+        KeyBinding::new("shift-k", GridSelectUp, GRID_VIM),
+        // Tab moves between fields (filter → … → grid → next), it doesn't walk
+        // the cells (the widget's own `tab` would); the arrows do that.
+        KeyBinding::new("tab", FocusNextField, GRID_TABLE),
+        KeyBinding::new("shift-tab", FocusPrevField, GRID_TABLE),
         KeyBinding::new("enter", GridEdit, GRID),
         KeyBinding::new("f2", GridEdit, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID_EDIT),
         // While the inline input is open: it declines `tab` (single-line), so
         // the key lands here and stages the edit before moving on.
-        KeyBinding::new("tab", GridNextCell, GRID_EDIT),
-        KeyBinding::new("shift-tab", GridPrevCell, GRID_EDIT),
+        KeyBinding::new("tab", GridNextCell, GRID_EDIT_TABLE),
+        KeyBinding::new("shift-tab", GridPrevCell, GRID_EDIT_TABLE),
         // Grid, vim navigation (settings toggle).
         KeyBinding::new("h", GridLeft, GRID_VIM),
         KeyBinding::new("j", GridDown, GRID_VIM),
@@ -185,12 +214,14 @@ pub fn bind_nav_keys(cx: &mut App) {
             KeyBinding::new("cmd-c", GridCopyCell, GRID),
             KeyBinding::new("cmd-v", GridPasteCell, GRID),
             KeyBinding::new("cmd-d", GridDuplicateRow, GRID),
+            KeyBinding::new("cmd-a", GridSelectAll, GRID),
         ]);
     } else {
         keys.extend([
             KeyBinding::new("ctrl-c", GridCopyCell, GRID),
             KeyBinding::new("ctrl-v", GridPasteCell, GRID),
             KeyBinding::new("ctrl-d", GridDuplicateRow, Some("Grid && !vim")),
+            KeyBinding::new("ctrl-a", GridSelectAll, GRID),
         ]);
     }
     // Clipboard keys in the terminal, per OS because a menu shows an action's
@@ -284,9 +315,15 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Row start / end", "Home / End"),
             ("First / last cell", "Ctrl+Home / Ctrl+End"),
             ("Page up / down", "PgUp / PgDn"),
+            ("Select rows", "Shift+click / Shift+Up / Shift+Down"),
+            (
+                "Select rows by page / to first / to last",
+                "Shift+PgUp / PgDn / Ctrl+Shift+Home / End",
+            ),
+            ("Select all rows", "Ctrl+A"),
             ("Copy cell", "Ctrl+C"),
             ("Paste into cell (staged)", "Ctrl+V"),
-            ("Duplicate row (staged)", "Ctrl+D"),
+            ("Duplicate selected rows (staged)", "Ctrl+D"),
             ("Row menu: remove, duplicate, copy, paste", "Right click"),
         ],
     ),
@@ -318,6 +355,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         "VIM NAVIGATION (IF ENABLED)",
         &[
             ("Move", "h j k l"),
+            ("Select rows (grid)", "J / K"),
             ("Top / bottom", "g g / G"),
             ("Row start / end (grid)", "0 / $"),
             ("Half page down / up (grid)", "Ctrl+D / Ctrl+U"),
@@ -710,6 +748,16 @@ impl Workspace {
     /// input doesn't handle up/down, so those keys fall through to here and must
     /// not walk off the cell being edited.
     pub(super) fn grid_motion(&mut self, m: Motion, cx: &mut Context<Self>) {
+        self.grid_move(m, false, cx);
+    }
+
+    /// Shift + a motion: move the cursor and select every row from where the
+    /// selection started to its new row.
+    pub(super) fn grid_select(&mut self, m: Motion, cx: &mut Context<Self>) {
+        self.grid_move(m, true, cx);
+    }
+
+    fn grid_move(&mut self, m: Motion, extend: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -718,10 +766,35 @@ impl Workspace {
         if tab.editing.is_some() || tab.running {
             return;
         }
-        self.move_cursor(m, cx);
+        self.step_cursor(m, extend, cx);
+    }
+
+    /// Ctrl+A in the grid: select every row. The selection runs from the
+    /// anchor to the cursor, so the cursor goes to the nearer end (keeping its
+    /// column) and the anchor to the other one.
+    pub(super) fn grid_select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.editing.is_some() || tab.running || tab.rows.is_empty() {
+            return;
+        }
+        let (id, last) = (tab.id, tab.rows.len() - 1);
+        let (row, col) = tab.cursor.unwrap_or((0, 0));
+        let (anchor, to) = if row <= last / 2 {
+            (last, 0)
+        } else {
+            (0, last)
+        };
+        self.set_cursor(id, anchor, col, cx);
+        self.extend_cursor(id, to, col, cx);
     }
 
     fn move_cursor(&mut self, m: Motion, cx: &mut Context<Self>) {
+        self.step_cursor(m, false, cx);
+    }
+
+    fn step_cursor(&mut self, m: Motion, extend: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -730,20 +803,32 @@ impl Workspace {
             return;
         }
         let (r, c) = tab.cursor.map_or((0, 0), |cur| step(cur, rows, cols, m));
-        self.set_cursor(id, r, c, cx);
+        if extend {
+            self.extend_cursor(id, r, c, cx);
+        } else {
+            self.set_cursor(id, r, c, cx);
+        }
     }
 
     pub(super) fn grid_page_motion(&mut self, down: bool, half: bool, cx: &mut Context<Self>) {
+        let m = self.page_motion(down, half, cx);
+        self.grid_motion(m, cx);
+    }
+
+    /// Shift+PgUp / PgDn: select a page of rows up / down.
+    pub(super) fn grid_page_select(&mut self, down: bool, cx: &mut Context<Self>) {
+        let m = self.page_motion(down, false, cx);
+        self.grid_select(m, cx);
+    }
+
+    fn page_motion(&self, down: bool, half: bool, cx: &App) -> Motion {
         let page = self.grid_page(cx);
         let n = if half { (page / 2).max(1) } else { page };
-        self.grid_motion(
-            if down {
-                Motion::PageDown(n)
-            } else {
-                Motion::PageUp(n)
-            },
-            cx,
-        );
+        if down {
+            Motion::PageDown(n)
+        } else {
+            Motion::PageUp(n)
+        }
     }
 
     /// Tab / Shift+Tab: step sideways. Unlike the arrows this also works from
@@ -1118,6 +1203,32 @@ mod tests {
         editable_tab(ws, id, vec!["id", "name"]);
         seed_rows(ws, id, vec!["id", "name"], 3, cx);
         id
+    }
+
+    #[gpui::test]
+    fn shift_arrows_and_ctrl_a_select_rows(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["a", "b"], 5, cx);
+                ws.set_cursor(id, 1, 1, cx);
+                ws.grid_select(Motion::Down, cx);
+                ws.grid_select(Motion::Down, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(edit::selected_rows(tab), Some(1..=3));
+                assert_eq!(tab.cursor, Some((3, 1)));
+                ws.grid_select(Motion::Top, cx);
+                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), Some(0..=1));
+                ws.grid_motion(Motion::Down, cx);
+                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), Some(1..=1));
+
+                ws.grid_select_all(cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(edit::selected_rows(tab), Some(0..=4));
+                assert_eq!(tab.cursor, Some((0, 1)), "to the nearer end, same column");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
