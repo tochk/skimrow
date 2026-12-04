@@ -644,6 +644,19 @@ The WSL host can run Windows exes directly:
   through) the cursor is KEPT and clamped to the new rows — none on an empty
   result — so refresh / re-sort / edit-reload keep your place. (It used to be
   cleared there; per-tab + clamped is what stops a stale highlight now.)
+  **Several rows** (the user's ask): Shift+click (cell or gutter), Shift+Up/Down
+  (vim J/K), Shift+PgUp/PgDn, Ctrl+Shift+Home/End, Ctrl+A select a RANGE =
+  `Tab.sel_anchor` .. the cursor's row (`edit::selected_rows`; `extend_cursor` keeps
+  the anchor, `set_cursor` drops it, a landing result drops it). The widget only
+  knows one selected row, so the others get the same fill from our
+  `ResultDelegate::render_tr` (the whole row, past the last column too). − and
+  Ctrl+D act on the selection: `delete_rows` = DELETE per loaded row not yet
+  deleted + added rows / the new row removed with their INSERTs (bottom up), or —
+  when EVERY row is already deleted — unstage them all; `duplicate_row` stages one
+  INSERT per row in order and selects the copies. A right press inside a
+  multi-row selection doesn't move the cursor (it would shrink the selection the
+  menu's Remove N / Duplicate N act on); the pressed cell goes to `Tab.menu_cell`
+  for Copy / Paste value.
 - The per-tab toolbar (`render_tab_body`): Run toggles to a red Stop while the tab is
   `running`; `+`/duplicate/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
   editable result; duplicate and `-` need a selected row — its glyph is red only when enabled,
@@ -917,18 +930,25 @@ The WSL host can run Windows exes directly:
   time:
   - **Where a binding lives decides whether it fires.** gpui takes the DEEPEST
     matching key context and, at one depth, the LAST-registered binding — and a
-    predicate is tested at every depth of the focus path, so `"Table && !Input"`
-    still matches at the Table's depth while an Input inside it has focus. Hence:
-    arrows + `escape` are bound in the widget's own `"Table"` context (ours win by
-    being registered later; its `escape` would clear the row highlight); every other
-    grid key is on `"Grid"`, a context the grid's wrapper div carries ONLY while no
-    cell is being edited (`"GridEdit"` while one is, `"Grid vim"` with vim on). A
-    bare-letter binding on `"Table"` would eat characters typed into the inline input.
+    predicate is tested at every depth of the focus path, so `"DataTable && !Input"`
+    still matches at the table's depth while an Input inside it has focus. The
+    widget's context is **`"DataTable"`** (gpui-component 0.8 renamed it from
+    `"Table"` — our bindings on the old name silently never fired, so the widget's
+    own arrows / Home / End / PgUp / PgDn / Tab ran instead: the highlight moved,
+    our cursor didn't, Tab walked cells). It sits INSIDE our wrapper, so EVERY key
+    it binds must be bound at its depth to be ours: arrows, Shift+Up/Down, PgUp/PgDn,
+    `escape` on `"DataTable"` (its `escape` would clear the row highlight); Home /
+    End / Tab on `"Grid > DataTable"`, edit-time Tab on `"GridEdit > DataTable"` (a
+    `>` descendant predicate matches at the child's depth; registered later, ours
+    win the tie). Keys it doesn't bind are on `"Grid"`, a context the grid's wrapper
+    div carries ONLY while no cell is being edited (`"GridEdit"` while one is,
+    `"Grid vim"` with vim on). A bare-letter binding on `"DataTable"` would eat
+    characters typed into the inline input.
   - **Unhandled actions fall through to the next binding.** The single-line inline
     input binds `tab`/`up`/`down` but doesn't handle them, so `tab` reaches
-    `"GridEdit"` (stage + move) and `down` in the filter box reaches `"TreeFilter"`
+    `"GridEdit > DataTable"` (stage + move) and `down` in the filter box reaches `"TreeFilter"`
     (focus tree). Same reason `grid_motion` is a no-op mid-edit: up/down fall out of
-    the input into the `"Table"` arrows and must not walk off the cell.
+    the input into the `"DataTable"` arrows and must not walk off the cell.
   - **Type-to-edit** is an `on_key_down` on the grid wrapper (bindings run first, so
     it only sees unclaimed keys); it reads `keystroke.key_char`. Off under vim.
   - **Focus after an edit ends**: the inline input unmounts with the edit and focus

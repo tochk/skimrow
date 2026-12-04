@@ -256,6 +256,26 @@ impl TableDelegate for ResultDelegate {
         self.columns[col_ix].clone()
     }
 
+    /// The rows of a Shift selection besides the cursor's get the fill the
+    /// widget paints under the cursor's row (the whole row, past the last
+    /// column too). A staged row change's tint on the cells still shows.
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let tab_id = self.tab_id;
+        let selected = self.ws.upgrade().is_some_and(|ws| {
+            ws.read(cx)
+                .tab(tab_id)
+                .is_some_and(|t| super::edit::in_multi_selection(t, row_ix))
+        });
+        div()
+            .id(("row", row_ix))
+            .when(selected, |d| d.bg(selection_bg(cx)))
+    }
+
     fn render_th(
         &mut self,
         col_ix: usize,
@@ -323,43 +343,63 @@ impl TableDelegate for ResultDelegate {
         let Some(tab) = ws.tab(tab_id).filter(|t| row_ix < t.rows.len()) else {
             return menu;
         };
-        let col = tab
-            .cursor
-            .filter(|(r, _)| *r == row_ix)
-            .map_or(0, |(_, c)| c);
+        let cursor_col = tab.cursor.filter(|(r, _)| *r == row_ix).map(|(_, c)| c);
+        let col = match tab.menu_cell {
+            Some((r, Some(c))) if r == row_ix => c,
+            _ => cursor_col.unwrap_or(0),
+        };
         let row_ok = tab.edit_target.is_some() && !tab.running;
+        // Pressed inside a selection of several rows: remove / duplicate act on
+        // all of them (the press left the selection alone). Copy / paste are
+        // about one cell and put the cursor there.
+        let whole = super::edit::in_multi_selection(tab, row_ix);
         type Run = fn(&mut Workspace, u64, usize, usize, &mut Context<Workspace>);
-        let item = |label: &'static str, run: Run| {
+        let item = |label: SharedString, keep_selection: bool, run: Run| {
             let weak = self.ws.clone();
             PopupMenuItem::new(label).on_click(move |_, _, app| {
                 weak.update(app, |w, cx| {
-                    w.set_cursor(tab_id, row_ix, col, cx);
+                    if !keep_selection {
+                        w.set_cursor(tab_id, row_ix, col, cx);
+                    }
                     run(w, tab_id, row_ix, col, cx);
                 })
                 .ok();
             })
         };
+        let (remove, duplicate) = if whole {
+            (
+                super::edit::remove_rows_label(tab),
+                super::edit::duplicate_label(tab),
+            )
+        } else {
+            (
+                super::edit::remove_label(tab, row_ix).to_string(),
+                "Duplicate row".to_string(),
+            )
+        };
         menu.action_context(tab.grid_focus.clone())
             .item(
-                item(super::edit::remove_label(tab, row_ix), |w, id, _, _, cx| {
+                item(remove.into(), whole, |w, id, _, _, cx| {
                     w.delete_current_row(id, cx)
                 })
                 .disabled(!row_ok),
             )
             .item(
-                item("Duplicate row", |w, id, _, _, cx| w.duplicate_row(id, cx))
-                    .action(Box::new(super::keynav::GridDuplicateRow))
-                    .disabled(!row_ok),
+                item(duplicate.into(), whole, |w, id, _, _, cx| {
+                    w.duplicate_row(id, cx)
+                })
+                .action(Box::new(super::keynav::GridDuplicateRow))
+                .disabled(!row_ok),
             )
             .separator()
             .item(
-                item("Copy value", |w, id, row, col, cx| {
+                item("Copy value".into(), false, |w, id, row, col, cx| {
                     w.copy_cell(id, row, col, cx)
                 })
                 .action(Box::new(super::keynav::GridCopyCell)),
             )
             .item(
-                item("Paste value", |w, id, row, col, cx| {
+                item("Paste value".into(), false, |w, id, row, col, cx| {
                     w.paste_cell(id, row, col, cx)
                 })
                 .action(Box::new(super::keynav::GridPasteCell))
@@ -405,9 +445,16 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Right,
                     right_click_cursor(&weak, tab_id, row_ix, None),
                 )
-                .on_click(move |_: &ClickEvent, _window, app| {
-                    weak.update(app, |w, cx| w.set_cursor_row(tab_id, row_ix, cx))
-                        .ok();
+                .on_click(move |ev: &ClickEvent, _window, app| {
+                    let shift = ev.modifiers().shift;
+                    weak.update(app, |w, cx| {
+                        if shift {
+                            w.extend_cursor_row(tab_id, row_ix, cx)
+                        } else {
+                            w.set_cursor_row(tab_id, row_ix, cx)
+                        }
+                    })
+                    .ok();
                 })
                 .into_any_element();
         }
@@ -538,8 +585,11 @@ impl TableDelegate for ResultDelegate {
                 )
                 .on_click(move |ev: &ClickEvent, window, app| {
                     let double = ev.click_count() >= 2;
+                    let shift = ev.modifiers().shift;
                     weak.update(app, |w, cx| {
-                        if double {
+                        if shift {
+                            w.extend_cursor(tab_id, row_ix, col_ix, cx);
+                        } else if double {
                             w.begin_edit(tab_id, row_ix, col_ix, window, cx);
                         } else {
                             w.set_cursor(tab_id, row_ix, col_ix, cx);
@@ -561,12 +611,29 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Right,
                     right_click_cursor(&weak, tab_id, row_ix, Some(col_ix)),
                 )
-                .on_click(move |_: &ClickEvent, _window, app| {
-                    weak.update(app, |w, cx| w.set_cursor(tab_id, row_ix, col_ix, cx))
-                        .ok();
+                .on_click(move |ev: &ClickEvent, _window, app| {
+                    let shift = ev.modifiers().shift;
+                    weak.update(app, |w, cx| {
+                        if shift {
+                            w.extend_cursor(tab_id, row_ix, col_ix, cx)
+                        } else {
+                            w.set_cursor(tab_id, row_ix, col_ix, cx)
+                        }
+                    })
+                    .ok();
                 })
                 .into_any_element()
         }
+    }
+}
+
+/// The fill of a selected row: what the widget paints under the cursor's row.
+fn selection_bg(cx: &App) -> gpui::Hsla {
+    let theme = gpui_component::ActiveTheme::theme(cx);
+    if theme.list.active_highlight {
+        theme.table_active
+    } else {
+        theme.accent
     }
 }
 
@@ -606,9 +673,20 @@ fn right_click_cursor(
 ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     let ws = ws.clone();
     move |_, _, app| {
-        ws.update(app, |w, cx| match col {
-            Some(col) => w.set_cursor(tab_id, row, col, cx),
-            None => w.set_cursor_row(tab_id, row, cx),
+        ws.update(app, |w, cx| {
+            let Some(tab) = w.tab_mut(tab_id) else {
+                return;
+            };
+            tab.menu_cell = Some((row, col));
+            // Inside a selection of several rows the menu acts on all of them:
+            // moving the cursor would shrink it to one.
+            if super::edit::in_multi_selection(tab, row) {
+                return;
+            }
+            match col {
+                Some(col) => w.set_cursor(tab_id, row, col, cx),
+                None => w.set_cursor_row(tab_id, row, cx),
+            }
         })
         .ok();
     }
@@ -770,6 +848,15 @@ pub(crate) struct Tab {
     /// its row; go through `Workspace::set_cursor` to keep the two (and the
     /// widget's row highlight) in step.
     pub(crate) cursor: Option<(usize, usize)>,
+    /// Where a Shift+click / Shift+arrow selection of several rows started:
+    /// the selection is every row from here to the cursor's
+    /// (`edit::selected_rows`). `None` = just the cursor's row.
+    pub(crate) sel_anchor: Option<usize>,
+    /// The cell a right press landed on (`col` = None on the row-number
+    /// gutter): the row menu's copy / paste act on it. A press inside a
+    /// selection of several rows doesn't move the cursor — that would shrink
+    /// the selection the menu's remove / duplicate act on.
+    pub(crate) menu_cell: Option<(usize, Option<usize>)>,
     /// Put the cursor on the first cell when the next result lands (the tab was
     /// opened from the keyboard, before it had any rows to stand on).
     pub(crate) cursor_on_load: bool,
@@ -1140,6 +1227,8 @@ impl Tab {
             editing_multi: false,
             current_row: None,
             cursor: None,
+            sel_anchor: None,
+            menu_cell: None,
             cursor_on_load: false,
             new_row_idx: None,
             pending: Vec::new(),

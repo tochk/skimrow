@@ -469,9 +469,11 @@ impl Workspace {
 
         // +/- always visible; disabled when the result isn't editable / no row is
         // selected. Save-row appears only mid-insert.
-        let del_tip = tab
-            .current_row
-            .map_or("Remove row", |row| edit::remove_label(tab, row));
+        let del_tip = edit::remove_rows_label(tab);
+        let dup_tip = format!(
+            "{} (Ctrl/Cmd+D) — new key from its default",
+            edit::duplicate_label(tab)
+        );
         // Red only when actionable. Disabled, it takes the button's own (dimmed)
         // text color — a fixed one would make it look live.
         let del_enabled = editable && tab.current_row.is_some() && !tab.running;
@@ -533,7 +535,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/copy-plus.svg"))
-                    .tooltip("Duplicate row (Ctrl/Cmd+D) — new key from its default")
+                    .tooltip(dup_tip)
                     .disabled(!del_enabled)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.duplicate_row(tab_id, cx)
@@ -3462,6 +3464,27 @@ impl Workspace {
             .on_action(grid!(GridLast, Motion::Last))
             .on_action(grid!(GridTop, Motion::Top))
             .on_action(grid!(GridBottom, Motion::Bottom))
+            .on_action(
+                cx.listener(|this, _: &GridSelectUp, _, cx| this.grid_select(Motion::Up, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GridSelectDown, _, cx| this.grid_select(Motion::Down, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GridSelectTop, _, cx| this.grid_select(Motion::Top, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GridSelectBottom, _, cx| {
+                    this.grid_select(Motion::Bottom, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &GridSelectPageUp, _, cx| this.grid_page_select(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GridSelectPageDown, _, cx| this.grid_page_select(true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GridSelectAll, _, cx| this.grid_select_all(cx)))
             .on_action(
                 cx.listener(|this, _: &GridPageUp, _, cx| this.grid_page_motion(false, false, cx)),
             )
