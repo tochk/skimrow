@@ -916,6 +916,10 @@ pub(crate) struct Tab {
     /// Table tabs: rows under the current WHERE, once "last page" has counted
     /// them (forgotten when the boxes are applied again).
     pub(crate) total_rows: Option<usize>,
+    /// The rows the shown result really had, when that's more than were
+    /// loaded: a run from an editor keeps only the first
+    /// `Settings.max_result_rows` (the toolbar then says "First N of M rows").
+    pub(crate) capped_total: Option<usize>,
     /// Table tabs: the relation's primary-key columns — the order rows come in
     /// while the ORDER BY box is empty (none for a view). `None` until looked
     /// up, before the tab's first query.
@@ -1322,6 +1326,7 @@ impl Tab {
             page: 0,
             first_row: 0,
             total_rows: None,
+            capped_total: None,
             table_pk: None,
             table,
             grid_focus,

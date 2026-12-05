@@ -63,6 +63,47 @@ async fn select_values_and_nulls() {
 }
 
 #[tokio::test]
+async fn row_cap_keeps_the_first_rows_and_counts_the_rest() {
+    let Some(cfg) = test_config() else {
+        eprintln!("skipping: SKIMROW_TEST_* not set");
+        return;
+    };
+    let db = DbHandle::spawn();
+    let conn = db.connect(cfg).await.expect("connect");
+
+    // Each result is capped on its own, and a statement after a capped one
+    // still runs: the second SELECT sees the temp table the script made.
+    let mut rx = db.query_capped(
+        Session::new(conn, 1),
+        "SELECT g FROM generate_series(1, 2500) g; \
+         CREATE TEMP TABLE capped AS SELECT 1 AS x; \
+         SELECT g FROM generate_series(1, 3) g, capped",
+        Some(1000),
+    );
+    let mut results: Vec<(usize, u64, u64)> = Vec::new(); // (rows sent, affected, dropped)
+    let mut rows = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            QueryEvent::Columns(_) => rows.clear(),
+            QueryEvent::Rows(mut r) => rows.append(&mut r),
+            QueryEvent::Done {
+                affected, dropped, ..
+            } => results.push((std::mem::take(&mut rows).len(), affected, dropped)),
+            QueryEvent::Failed(e) => panic!("query failed: {e}"),
+            QueryEvent::Transaction(_) => {}
+        }
+    }
+    assert_eq!(results, [(1000, 2500, 1500), (0, 1, 0), (3, 3, 0)]);
+
+    // The kept rows are the first ones, in order.
+    let mut rx = db.query_capped(conn, "SELECT g FROM generate_series(1, 10) g", Some(4));
+    let (_, rows, affected) = collect(&mut rx).await;
+    let got: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
+    let want: Vec<_> = (1..=4).map(|n| CellValue::Text(n.to_string())).collect();
+    assert_eq!((got, affected), (want, 10));
+}
+
+#[tokio::test]
 async fn dml_roundtrip_in_one_transaction() {
     let Some(cfg) = test_config() else {
         eprintln!("skipping: SKIMROW_TEST_* not set");

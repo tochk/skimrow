@@ -263,6 +263,11 @@ impl Workspace {
         }));
         v_flex()
             .child(setting_row(
+                "Rows a query loads (Query, Scratch and File tabs)",
+                self.render_result_rows(c, cx),
+                c,
+            ))
+            .child(setting_row(
                 "Show statements before applying changes",
                 confirm_apply,
                 c,
@@ -630,6 +635,40 @@ impl Workspace {
                     }),
             )
             .child(step("timeout-more", "icons/plus.svg", more))
+    }
+
+    /// The row-cap stepper: through `util::RESULT_ROWS_STEPS` (0 = all rows).
+    fn render_result_rows(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.settings.max_result_rows;
+        let (less, more) = util::result_rows_steps(n);
+        let step = |id: &'static str, icon: &'static str, to: Option<u64>| {
+            Button::new(id)
+                .small()
+                .icon(Icon::empty().path(icon))
+                .disabled(to.is_none())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(to) = to {
+                        this.set_max_result_rows(to, cx)
+                    }
+                }))
+        };
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(step("result-rows-less", "icons/minus.svg", less))
+            .child(
+                div()
+                    .w(px(80.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(c.fg)
+                    .child(match usize::try_from(n) {
+                        Ok(0) => "No limit".to_string(),
+                        Ok(n) => util::grouped(n),
+                        Err(_) => n.to_string(),
+                    }),
+            )
+            .child(step("result-rows-more", "icons/plus.svg", more))
     }
 
     /// The largest-file stepper: through `util::FILE_SIZE_STEPS` (MB).

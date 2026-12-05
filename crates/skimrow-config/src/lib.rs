@@ -120,6 +120,10 @@ pub struct Settings {
     /// Largest file (MB) the Files view opens in a tab: the editor holds all
     /// of it, and completion sends the whole text on every keystroke.
     pub max_file_mb: u64,
+    /// Most rows a query run from an editor (Query / Scratch / File tabs)
+    /// loads into its grid; the rest are counted, not kept. 0 = all of them.
+    /// Table tabs page with their own LIMIT box instead.
+    pub max_result_rows: u64,
 }
 
 /// `Settings::pool_size` range the UI allows.
@@ -152,6 +156,7 @@ impl Default for Settings {
             terminal_ctrl_clipboard: true,
             auto_update: true,
             max_file_mb: 8,
+            max_result_rows: 10_000,
         }
     }
 }
@@ -499,6 +504,7 @@ mod tests {
             terminal_ctrl_clipboard: false,
             auto_update: false,
             max_file_mb: 32,
+            max_result_rows: 0,
         };
         let json = serde_json::to_string_pretty(&settings).unwrap();
         assert!(json.contains(r#""export_format": "inserts""#));
@@ -515,6 +521,7 @@ mod tests {
         assert_eq!(back.pool_size, 7);
         assert_eq!(back.connect_timeout_secs, 0);
         assert_eq!(back.max_file_mb, 32);
+        assert_eq!(back.max_result_rows, 0);
         assert_eq!(back.connections[0].id, "abc");
         assert_eq!(back.connections[0].params, ["application_name=x"]);
         assert_eq!(back.connections[0].init_sql, "SET search_path TO app");
@@ -583,6 +590,8 @@ mod tests {
         assert!(s.terminal_shell.is_empty());
         // Updates are looked for unless turned off.
         assert!(s.auto_update);
+        // Editor queries load at most 10,000 rows.
+        assert_eq!(s.max_result_rows, 10_000);
     }
 
     #[test]

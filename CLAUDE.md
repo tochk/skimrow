@@ -283,7 +283,7 @@ The WSL host can run Windows exes directly:
   - **The test scheduler rejects wakeups from other threads** (it aborts the test process).
     UI tests use `DbHandle::idle()`, or `unserved()` + its helpers to answer on the test's
     own thread (`refuse_all` / `fail_all` / `accept_connects` / `report_phase` /
-    `pending_jobs` / `fail_jobs` / `answer_applies`; the ones that look without answering
+    `pending_jobs` / `fail_jobs` / `answer_applies` / `answer_queries`; the ones that look without answering
     keep the requests in `Unserved.held`); never `DbHandle::spawn()`, and no reader thread
     that hits EOF. `test_support::unserved_workspace` builds one.
 - Driving the app on WSL X11: stop it with `pkill -x skimrow` — `pkill -f target/debug/skimrow`
@@ -1423,6 +1423,17 @@ The WSL host can run Windows exes directly:
   the grid) — hands focus to the editor / a Table tab's WHERE (`flush_pending_focus`): gpui
   dispatches keys for a focus that isn't in the rendered frame from the window ROOT, so no
   key would reach anything.
+  - **Row cap** (the user's ask): a run from an editor (Query / Scratch / File tabs) loads at
+    most `Settings.max_result_rows` rows per result (default 10,000, 0 = all; stepper over
+    `util::RESULT_ROWS_STEPS` on Settings → Queries & Data). `query.rs::row_cap` decides —
+    NONE for Table tabs (their LIMIT box pages them; emptying it asks for every row on
+    purpose) and for EXPLAIN / count. Enforced in the DB layer (`DbHandle::query_capped` →
+    `query::run`): rows past the cap are still read off the socket — the statement and any
+    later ones in the script run to their end, nothing is cancelled (that would abort an
+    open transaction) — but not decoded or sent; their count rides on `QueryEvent::Done.
+    dropped`. `Tab.capped_total` (= kept + dropped) drives the "First N of M rows" toolbar
+    badge (click → that Settings page) and the status line. Export / Copy take the loaded
+    rows only. No LIMIT is injected into the user's SQL (side effects, `FOR UPDATE`, scripts).
 
 - **Schema-aware completion = the bundled `sqls` LSP server, driven in-process** (`src/lsp.rs`).
   NOT a homegrown completer and NOT a hand-rolled protocol server — it's a real LSP client to

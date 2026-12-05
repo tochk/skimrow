@@ -872,6 +872,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Settings → most rows a query run from an editor loads (0 = all).
+    /// Applies from the next run.
+    pub(super) fn set_max_result_rows(&mut self, rows: u64, cx: &mut Context<Self>) {
+        if rows == self.settings.max_result_rows {
+            return;
+        }
+        self.settings.max_result_rows = rows;
+        self.save_settings();
+        cx.notify();
+    }
+
     /// Settings → ask before cancelling a query from its loader.
     pub(super) fn set_confirm_query_cancel(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.confirm_query_cancel = on;

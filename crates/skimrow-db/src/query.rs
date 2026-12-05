@@ -3,7 +3,8 @@
 //! `simple_query_raw` streams results incrementally and returns every value in
 //! its text form (NULL distinguished as `None`), which renders all Postgres
 //! types uniformly without a per-type binary decoder. Rows are forwarded to the
-//! UI in batches so large result sets are never fully buffered here.
+//! UI in batches so large result sets are never fully buffered here, and a run
+//! may cap how many of them it forwards per result.
 
 use crate::types::{CellValue, ColumnMeta, QueryEvent, Row};
 use crate::DbError;
@@ -28,9 +29,13 @@ pub(crate) enum RunOutcome {
 
 /// Execute `sql` on `client`, forwarding [`QueryEvent`]s to `tx`. A submission
 /// may contain multiple statements; each yields its own `Columns…Done` sequence.
+/// With `max_rows`, a result's rows past that many are read off the connection
+/// (the statement still runs to its end) but neither decoded nor sent — their
+/// count goes out in the statement's `Done`.
 pub(crate) async fn run(
     client: &Client,
     sql: &str,
+    max_rows: Option<usize>,
     tx: &UnboundedSender<QueryEvent>,
 ) -> RunOutcome {
     let mut start = Instant::now();
@@ -47,6 +52,9 @@ pub(crate) async fn run(
 
     let mut have_columns = false;
     let mut batch: Vec<Row> = Vec::with_capacity(ROW_BATCH);
+    // The current result's rows: sent so far, and read past the cap.
+    let mut kept = 0usize;
+    let mut dropped = 0u64;
 
     while let Some(item) = stream.next().await {
         match item {
@@ -61,6 +69,11 @@ pub(crate) async fn run(
                     emit_columns(row.columns().iter().map(|c| c.name()), tx);
                     have_columns = true;
                 }
+                if max_rows.is_some_and(|max| kept >= max) {
+                    dropped += 1;
+                    continue;
+                }
+                kept += 1;
                 let n = row.columns().len();
                 let mut cells = Vec::with_capacity(n);
                 for i in 0..n {
@@ -76,8 +89,10 @@ pub(crate) async fn run(
                 let _ = tx.send(QueryEvent::Done {
                     affected,
                     elapsed: start.elapsed(),
+                    dropped: std::mem::take(&mut dropped),
                 });
                 have_columns = false;
+                kept = 0;
                 start = Instant::now();
             }
             Ok(_) => {} // SimpleQueryMessage is #[non_exhaustive]
