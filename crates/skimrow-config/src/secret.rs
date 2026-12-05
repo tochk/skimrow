@@ -49,7 +49,7 @@ pub fn set_password(name: &str, password: &str) -> bool {
 pub fn get_password(name: &str) -> Option<String> {
     #[cfg(feature = "test-probe")]
     probe::record(name);
-    if let Some(password) = keyring::Entry::new(SERVICE, name).ok()?.get_password().ok() {
+    if let Ok(password) = keyring::Entry::new(SERVICE, name).ok()?.get_password() {
         return Some(password);
     }
     let legacy = keyring::Entry::new(LEGACY_NAME, name).ok()?;

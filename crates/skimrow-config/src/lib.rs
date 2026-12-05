@@ -1,8 +1,9 @@
-//! skimrow settings: a JSON file (Zed-style) of saved connections, theme, and
-//! keymap overrides, stored in the OS config directory.
+//! skimrow settings: a JSON file (Zed-style) of saved connections, theme and
+//! preferences, stored in the OS config directory, plus each connection's
+//! saved tabs and scratch query (`tabs.rs`).
 //!
-//! Passwords are intentionally not stored here — they come from the OS keychain
-//! (later) or an environment variable.
+//! Passwords are intentionally not stored here — they live in the OS keychain
+//! (`secret.rs`), or come from an environment variable for the dev connection.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -80,8 +81,6 @@ fn migrate_dir(old: &Path, new: &Path) -> std::io::Result<bool> {
 pub struct Settings {
     pub connections: Vec<ConnectionEntry>,
     pub theme: Theme,
-    /// Optional keybinding overrides: action name → key (e.g. "run" → "ctrl-enter").
-    pub keymap: Vec<KeyBindingEntry>,
     /// Last window geometry, restored on the next launch. `None` until the app
     /// has been closed once.
     pub window: Option<WindowState>,
@@ -140,7 +139,6 @@ impl Default for Settings {
         Self {
             connections: Vec::new(),
             theme: Theme::default(),
-            keymap: Vec::new(),
             window: None,
             esc_saves_edit: false,
             vim_navigation: false,
@@ -230,12 +228,6 @@ pub enum SshAuthKind {
     Password,
     /// The keys of a running SSH agent.
     Agent,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KeyBindingEntry {
-    pub action: String,
-    pub key: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -408,20 +400,22 @@ pub fn known_hosts_files() -> Vec<PathBuf> {
     user.into_iter().chain(known_hosts_path()).collect()
 }
 
-/// Path of the auto-saved scratch query file (`<config dir>/skimrow/scratch.sql`).
-pub fn scratch_path() -> Option<PathBuf> {
+/// Path of the global scratch query file (`<config dir>/skimrow/scratch.sql`):
+/// the scratch tab's while not connected, and the seed of a connection's own
+/// (see `tabs.rs`).
+pub(crate) fn scratch_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("scratch.sql"))
 }
 
-/// Load the scratch query (empty string if absent).
-pub fn load_scratch() -> String {
+/// Load the global scratch query (empty string if absent).
+pub(crate) fn load_scratch() -> String {
     scratch_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default()
 }
 
-/// Persist the scratch query (best effort).
-pub fn save_scratch(text: &str) {
+/// Persist the global scratch query (best effort).
+pub(crate) fn save_scratch(text: &str) {
     if let Some(path) = scratch_path() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -445,8 +439,10 @@ mod tests {
     fn saving_replaces_the_file_whole() {
         let root = temp("save");
         let path = root.join("settings.json");
-        let mut settings = Settings::default();
-        settings.pool_size = 7;
+        let mut settings = Settings {
+            pool_size: 7,
+            ..Default::default()
+        };
         settings.save_to(&path).unwrap();
         settings.pool_size = 9;
         settings.save_to(&path).unwrap();
@@ -575,10 +571,6 @@ mod tests {
                 folder: "/home/me/app/sql".into(),
             }],
             theme: Theme::Light,
-            keymap: vec![KeyBindingEntry {
-                action: "run".into(),
-                key: "ctrl-enter".into(),
-            }],
             window: Some(WindowState {
                 x: 10.,
                 y: 20.,
@@ -608,7 +600,6 @@ mod tests {
         assert_eq!(back.connections.len(), 1);
         assert_eq!(back.connections[0].port, 5433);
         assert_eq!(back.theme, Theme::Light);
-        assert_eq!(back.keymap[0].key, "ctrl-enter");
         assert_eq!(back.window.unwrap().width, 1200.);
         assert!(back.esc_saves_edit && back.vim_navigation);
         assert!(!back.restore_tabs);

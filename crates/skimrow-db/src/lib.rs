@@ -17,9 +17,10 @@ mod ssh;
 mod tls;
 mod types;
 
+#[cfg(feature = "test-support")]
+pub use actor::Unserved;
 pub use actor::{
-    ConnectPhase, ConnectPhases, Connected, DbHandle, QueryStream, Session, Unserved,
-    DEFAULT_POOL_SIZE,
+    ConnectPhase, ConnectPhases, Connected, DbHandle, QueryStream, Session, DEFAULT_POOL_SIZE,
 };
 pub use config::{ConnSetup, ConnectionConfig, SslMode, DEFAULT_CONNECT_TIMEOUT};
 pub use edit::{build_batch, edit_statements, ApplyOutcome, DescribedResult, EditTarget, RowEdit};

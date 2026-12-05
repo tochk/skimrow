@@ -922,7 +922,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Tests run against the dev machine's real settings file — never write it.
     // ---- grid --------------------------------------------------------------
 
     /// Rows a page key moves: what the grid currently shows, less one for context.

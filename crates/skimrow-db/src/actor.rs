@@ -32,9 +32,7 @@
 //!   the connection runs when it arrives, so a late one would otherwise stop
 //!   the next borrower's statement.
 
-use crate::introspect::{
-    self, ColumnInfo, RelationDetail, RelationInfo, SchemaInfo, SchemaObjects,
-};
+use crate::introspect::{self, RelationDetail, RelationInfo, SchemaInfo, SchemaObjects};
 use crate::ssh::Tunnel;
 use crate::tls::make_connector;
 use crate::{
@@ -61,7 +59,6 @@ const REAP_EVERY: Duration = Duration::from_secs(30);
 enum IntrospectKind {
     Schemas,
     Relations { schema: String },
-    Columns { schema: String, table: String },
     RelationDetail { schema: String, table: String },
     SchemaObjects { schema: String },
     PrimaryKey { schema: String, table: String },
@@ -71,7 +68,6 @@ enum IntrospectKind {
 enum Introspection {
     Schemas(Vec<SchemaInfo>),
     Relations(Vec<RelationInfo>),
-    Columns(Vec<ColumnInfo>),
     RelationDetail(RelationDetail),
     SchemaObjects(SchemaObjects),
     PrimaryKey(Vec<String>),
@@ -591,14 +587,15 @@ impl ConnState {
     }
 }
 
-/// The requests sent to a [`DbHandle::unserved`].
-#[doc(hidden)]
+/// The requests sent to a [`DbHandle::unserved`] (feature `test-support`).
+#[cfg(feature = "test-support")]
 pub struct Unserved {
     rx: mpsc::UnboundedReceiver<Command>,
     /// Requests looked at but kept waiting for a later answer, in order.
     held: VecDeque<Command>,
 }
 
+#[cfg(feature = "test-support")]
 impl Unserved {
     /// Every request so far, held ones first.
     fn take_all(&mut self) -> Vec<Command> {
@@ -764,10 +761,10 @@ pub struct DbHandle {
 pub type QueryStream = mpsc::UnboundedReceiver<QueryEvent>;
 
 impl DbHandle {
-    /// Start the worker on a dedicated Tokio runtime thread.
     /// A handle nothing serves: requests are accepted and never answered. For UI
-    /// tests, whose scheduler rejects wakeups from another thread like the worker's.
-    #[doc(hidden)]
+    /// tests, whose scheduler rejects wakeups from another thread like the
+    /// worker's (feature `test-support`).
+    #[cfg(feature = "test-support")]
     pub fn idle() -> Self {
         let (handle, unserved) = Self::unserved();
         std::mem::forget(unserved);
@@ -775,8 +772,8 @@ impl DbHandle {
     }
 
     /// [`DbHandle::idle`], with the requests kept for a test to answer on its own
-    /// thread.
-    #[doc(hidden)]
+    /// thread (feature `test-support`).
+    #[cfg(feature = "test-support")]
     pub fn unserved() -> (Self, Unserved) {
         let (tx, rx) = mpsc::unbounded_channel();
         (
@@ -788,6 +785,7 @@ impl DbHandle {
         )
     }
 
+    /// Start the worker on a dedicated Tokio runtime thread.
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let worker_tx = tx.clone();
@@ -935,28 +933,6 @@ impl DbHandle {
             .await?
         {
             Introspection::Relations(v) => Ok(v),
-            _ => Err(DbError::WorkerGone),
-        }
-    }
-
-    /// Describe the columns of a relation, including PK / nullability / default.
-    pub async fn columns(
-        &self,
-        conn: ConnId,
-        schema: impl Into<String>,
-        table: impl Into<String>,
-    ) -> Result<Vec<ColumnInfo>, DbError> {
-        match self
-            .introspect(
-                conn,
-                IntrospectKind::Columns {
-                    schema: schema.into(),
-                    table: table.into(),
-                },
-            )
-            .await?
-        {
-            Introspection::Columns(v) => Ok(v),
             _ => Err(DbError::WorkerGone),
         }
     }
@@ -1490,9 +1466,6 @@ async fn run_introspect(client: &Client, kind: IntrospectKind) -> Result<Introsp
         IntrospectKind::Schemas => Introspection::Schemas(introspect::schemas(client).await?),
         IntrospectKind::Relations { schema } => {
             Introspection::Relations(introspect::relations(client, &schema).await?)
-        }
-        IntrospectKind::Columns { schema, table } => {
-            Introspection::Columns(introspect::columns(client, &schema, &table).await?)
         }
         IntrospectKind::RelationDetail { schema, table } => Introspection::RelationDetail(
             introspect::relation_detail(client, &schema, &table).await?,

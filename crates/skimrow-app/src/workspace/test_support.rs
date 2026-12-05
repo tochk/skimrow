@@ -16,7 +16,7 @@ pub(super) fn unserved_workspace(
 }
 
 pub(super) fn new_workspace(cx: &mut TestAppContext) -> gpui::WindowHandle<Workspace> {
-    cx.update(|cx| gpui_component::init(cx));
+    cx.update(gpui_component::init);
     let db = DbHandle::idle();
     cx.add_window(|window, cx| Workspace::new(db, Settings::default(), None, window, cx))
 }
