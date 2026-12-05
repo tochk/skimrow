@@ -769,11 +769,9 @@ impl Workspace {
 
     // ---- what the items do ---------------------------------------------------
 
-    /// skimrow → About: Settings, scrolled to its ABOUT section.
+    /// skimrow → About: Settings, on its About page.
     pub(super) fn show_about(&mut self, cx: &mut Context<Self>) {
-        self.modal = Some(Modal::Settings);
-        self.settings_scroll.scroll_to_bottom();
-        cx.notify();
+        self.show_settings_page(SettingsPage::About, cx);
     }
 
     /// Connection → New Connection…: the connections dialog's add form.
