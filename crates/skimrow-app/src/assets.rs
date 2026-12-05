@@ -30,6 +30,7 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/keyboard.svg",
         include_bytes!("../assets/icons/keyboard.svg"),
     ),
+    ("icons/menu.svg", include_bytes!("../assets/icons/menu.svg")),
     (
         "icons/minus.svg",
         include_bytes!("../assets/icons/minus.svg"),

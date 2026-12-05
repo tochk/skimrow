@@ -213,39 +213,46 @@ impl Workspace {
                 .p_3()
                 .gap_2()
                 .child(div().text_sm().text_color(c.fg_dim).child("Not connected"));
-            // Why the last connect didn't happen, and another go at it.
+            // Why the last connect didn't happen, and another go at it; after
+            // a Disconnect, the way back.
             if let Some(error) = &self.connect_error {
-                body = body
-                    .child(
-                        div()
-                            .id("connect-error")
-                            .text_xs()
-                            .text_color(c.danger)
-                            .child(error.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("connect-retry")
-                                    .small()
-                                    .tab_stop(false)
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.connect_or_refresh(cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("connect-list")
-                                    .small()
-                                    .ghost()
-                                    .tab_stop(false)
-                                    .label("Connections")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.toggle_connections(cx)
-                                    })),
-                            ),
-                    );
+                body = body.child(
+                    div()
+                        .id("connect-error")
+                        .text_xs()
+                        .text_color(c.danger)
+                        .child(error.clone()),
+                );
+            }
+            if self.connect_error.is_some() || self.cfg.is_some() {
+                let again = if self.connect_error.is_some() {
+                    "Retry"
+                } else {
+                    "Reconnect"
+                };
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("connect-retry")
+                                .small()
+                                .tab_stop(false)
+                                .label(again)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.connect_or_refresh(cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("connect-list")
+                                .small()
+                                .ghost()
+                                .tab_stop(false)
+                                .label("Connections")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.toggle_connections(cx)
+                                })),
+                        ),
+                );
             }
             body.into_any_element()
         };
@@ -2740,6 +2747,7 @@ impl Workspace {
             .id("settings-body")
             .max_h(window.viewport_size().height - modal::TITLEBAR_H - px(52.))
             .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
             .child(section_header("SETTINGS", c))
             .child(setting_row(
                 "Theme",
@@ -3444,24 +3452,26 @@ impl Workspace {
         // Left: app name + connection status dot + active connection. On macOS
         // the native traffic lights are drawn over the client area at the
         // top-left (traffic_light_position in title_bar_options), so the
-        // content starts past them.
+        // content starts past them; elsewhere the application menu's ☰ comes
+        // first, and while a menu is open its names stand where the app name
+        // was (the first of them is "skimrow").
+        let mac = cfg!(target_os = "macos");
+        let menu_open = self.app_menu.open_menu().is_some();
         let left = h_flex()
             .flex_shrink_0()
             .h_full()
             .items_center()
             .gap_2()
-            .pl(if cfg!(target_os = "macos") {
-                px(80.)
-            } else {
-                px(12.)
+            .pl(if mac { px(80.) } else { px(6.) })
+            .when(!menu_open, |left| {
+                left.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.fg)
+                        .child("skimrow"),
+                )
             })
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.fg)
-                    .child("skimrow"),
-            )
             .child(div().w(px(1.)).h(px(14.)).bg(c.border))
             .child(match self.connecting.as_ref().filter(|c| !c.connected()) {
                 // Connecting: a spinner where the dot goes, and to whom.
@@ -3525,6 +3535,8 @@ impl Workspace {
         // width pins the right edge.
         // The update button sits OUTSIDE the drag region too (a press there
         // would move the window instead of clicking it).
+        // The menu sits OUTSIDE the drag region, like the controls: a press on
+        // it must open a menu, not move the window.
         let mut bar = h_flex()
             .w(window.viewport_size().width)
             .h(modal::TITLEBAR_H)
@@ -3533,11 +3545,12 @@ impl Workspace {
             .bg(c.header)
             .border_b_1()
             .border_color(c.border)
+            .when(!mac, |bar| bar.child(self.render_app_menu(cx)))
             .child(drag)
             .children(self.render_update_button(c, cx));
         // macOS keeps its native traffic lights; drawing our own controls would
         // duplicate them (and ours would overlap the top-right corner).
-        if !cfg!(target_os = "macos") {
+        if !mac {
             bar = bar.child(controls);
         }
 
@@ -3697,7 +3710,12 @@ impl Render for Workspace {
                 .update(cx, |i, cx| i.replace_all("", window, cx));
         }
         self.flush_pending_focus(window, cx);
+        // A dialog came up over an open menu (a key, or the menu's own item).
+        if self.modal_open() && self.app_menu.open_menu().is_some() {
+            self.close_app_menu(window, cx);
+        }
         self.sync_modal_focus(window, cx);
+        self.sync_native_menus(cx);
         if window.focused(cx).is_none() {
             self.root_focus.focus(window, cx);
         }
@@ -3836,6 +3854,7 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| this.toggle_settings(cx)));
+        let root = Self::menu_actions(root, cx);
         let mut root = Self::nav_actions(root, cx)
             // The fallback focus target is a ZERO-SIZE child, not the root itself.
             // A focusable element claims every mouse-down inside it (focus +

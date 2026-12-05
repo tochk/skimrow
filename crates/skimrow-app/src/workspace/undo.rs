@@ -131,13 +131,11 @@ impl Tab {
     }
 
     /// Whether Ctrl+Z / Ctrl+Y has anything to take back / do again.
-    #[cfg(test)]
-    fn can_undo(&self) -> bool {
+    pub(super) fn can_undo(&self) -> bool {
         !self.history.undo.is_empty()
     }
 
-    #[cfg(test)]
-    fn can_redo(&self) -> bool {
+    pub(super) fn can_redo(&self) -> bool {
         !self.history.redo.is_empty()
     }
 }

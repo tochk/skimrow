@@ -41,6 +41,7 @@ mod export;
 mod files;
 mod grid;
 mod keynav;
+mod menu;
 mod modal;
 mod query;
 mod session;
@@ -59,6 +60,8 @@ use grid::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 pub use keynav::bind_nav_keys;
 use keynav::*;
 pub(crate) use keynav::{ctrl_and_cmd, primary};
+pub use menu::bind_menu_keys;
+use menu::MenuBar;
 use modal::{Modal, ModalFocus};
 use query::QueryLog;
 use tree::{NodeMeta, SchemaTree};
@@ -119,6 +122,8 @@ enum PaletteCmd {
     Messages,
     CheckUpdates,
     RestartToUpdate,
+    Disconnect,
+    Quit,
 }
 
 const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
@@ -131,6 +136,7 @@ const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
     ("Cancel query", PaletteCmd::Cancel),
     ("Refresh schemas", PaletteCmd::Refresh),
     ("Manage connections", PaletteCmd::Connections),
+    ("Disconnect", PaletteCmd::Disconnect),
     ("Open settings", PaletteCmd::Settings),
     ("Keyboard shortcuts", PaletteCmd::Shortcuts),
     ("Toggle terminal", PaletteCmd::Terminal),
@@ -151,6 +157,7 @@ const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
     ("Duplicate row", PaletteCmd::DuplicateRow),
     ("Check for updates", PaletteCmd::CheckUpdates),
     ("Restart to update", PaletteCmd::RestartToUpdate),
+    ("Quit", PaletteCmd::Quit),
 ];
 
 /// Lightweight milestone logging to stderr, enabled by setting `SKIMROW_LOG`.
@@ -225,6 +232,10 @@ pub struct Workspace {
 
     /// The dialog showing, if any (see `modal.rs`).
     modal: Option<Modal>,
+    /// The Settings dialog's scroll (skimrow → About scrolls it down).
+    settings_scroll: ScrollHandle,
+    /// The application menu (see `menu.rs`).
+    app_menu: MenuBar,
     /// The cancel confirmation's "Don't ask again" box (taken on confirm only).
     cancel_dont_ask: bool,
     /// The apply-changes dialog's "Don't ask again" box.
@@ -479,6 +490,8 @@ impl Workspace {
             lsp_gen: 0,
             log: QueryLog::default(),
             modal: None,
+            settings_scroll: ScrollHandle::new(),
+            app_menu: MenuBar::default(),
             cancel_dont_ask: false,
             apply_dont_ask: false,
             modal_focus: ModalFocus::new(cx),
@@ -652,21 +665,8 @@ impl Workspace {
             PaletteCmd::Shortcuts => self.toggle_shortcuts(cx),
             PaletteCmd::FocusTree => self.focus_tree(window, cx),
             PaletteCmd::FocusFiles => self.focus_files(window, cx),
-            PaletteCmd::OpenFolder => {
-                if self.conn_key.is_none() {
-                    self.status = "Pick a connection first: each has its own folder".into();
-                } else {
-                    self.sidebar = SidebarView::Files;
-                    self.choose_folder(cx);
-                }
-            }
-            PaletteCmd::SaveFile => match self.active_tab() {
-                Some(tab) if tab.doc.is_some() => {
-                    let id = tab.id;
-                    self.save_file(id, window, cx)
-                }
-                _ => self.status = "Not a file tab".into(),
-            },
+            PaletteCmd::OpenFolder => self.open_folder(cx),
+            PaletteCmd::SaveFile => self.save_active_file(window, cx),
             PaletteCmd::FocusEditor => self.focus_editor(window, cx),
             PaletteCmd::FocusGrid => self.focus_grid(window, cx),
             PaletteCmd::NextTab => self.cycle_tab(true, window, cx),
@@ -684,6 +684,8 @@ impl Workspace {
             PaletteCmd::Messages => self.toggle_messages(cx),
             PaletteCmd::CheckUpdates => self.check_for_updates(true, cx),
             PaletteCmd::RestartToUpdate => self.request_update_restart(window, cx),
+            PaletteCmd::Disconnect => self.disconnect(cx),
+            PaletteCmd::Quit => self.quit(window, cx),
         }
     }
 

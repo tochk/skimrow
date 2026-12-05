@@ -50,6 +50,9 @@ crates/
                  autoscroll.rs  middle-click (wheel-press) autoscroll of the grid
                  keynav.rs  keyboard navigation: cell cursor, tree keys, pane
                             focus, tab keys + `bind_nav_keys` (ALL nav bindings)
+                 menu.rs    the application menu (☰ in the title bar on Win/Linux,
+                            the native menu bar on macOS), its actions, Quit /
+                            Disconnect wiring
                  modal.rs   dialogs: one-at-a-time `Modal` state, focus trap,
                             the shared occluding backdrop (`modal_layer`)
                  export.rs  CSV/JSON/INSERTs/TSV export
@@ -318,6 +321,43 @@ The WSL host can run Windows exes directly:
     you DPI-correctly screenshot the right edge — see the DPI trap above). A
     definite width pins the right edge. Also gave `content` + its main wrapper
     `min_w(0)`+`overflow_hidden` so the table can't inflate the column.
+- **Application menu** (`workspace/menu.rs`, the user's ask: Zed's menu, nothing removed from the
+  toolbar / sidebar / status bar): skimrow · File · Edit · View · Connection · Query · Data · Help.
+  Win/Linux: a ☰ at the title bar's left (OUTSIDE the `Drag` area, like the window controls);
+  a press opens the first menu and lays the names out where "skimrow" was, pointing at another
+  name or Left / Right switches, Esc / outside / an item closes it. macOS: the same menus via
+  `cx.set_menus`, re-sent from `render` only when their digest changes (`sync_native_menus`; it
+  also runs under test so tests can read `cx.get_menus()`). No Alt-key access (the user's call).
+  - `Workspace::app_menus(EditFocus, cx)` is the ONE description (labels, enabled, checked, read
+    from state when a menu opens). Every item is an ACTION, so it runs the key's handler. A new
+    entry point needs an action + a root handler (`menu_actions`, or the panes' own) —
+    `every_item_reaches_a_handler` fails otherwise.
+  - Items are `PopupMenuItem::element`s with our own key hint (`key_for`: the binding in the
+    context the key is bound in, `Item::keys_in`), not the popup's lookup: that resolves from the
+    action context's focus, so the grid's keys ("Grid") vanished unless the grid had focus. Save
+    File / Apply Changes run their own actions but show `ApplyEdits`' Ctrl+S (`Item::hint`).
+  - Actions go to the focus from before the menu (`action_context`): Edit's Undo / Cut / Copy /
+    Find are the focused text field's own `input::*` (enabled per `is_action_available_in`), or
+    the terminal's clipboard actions. With the TERMINAL focused, only Edit gets it as context;
+    the other menus dispatch from the popup itself — the panes' chords `propagate()` while the
+    terminal has focus (they're shell keys there) and would do nothing. `close_app_menu` puts
+    focus back only if it's still on the popup (an item may have moved it on purpose).
+  - Mouse: the popup's dismiss-on-press-outside runs in the CAPTURE phase and its `DismissEvent`
+    is delivered after the whole event, so a press on the open menu's own name sees it still
+    open and closes it (no reopen), and a dismiss from a replaced popup is ignored (entity
+    compare). Left / Right: the popup `propagate()`s `SelectLeft/Right` when there's no submenu
+    → the unhandled key falls through to the bar's `on_key_down` (gpui-component's action types
+    are `pub(crate)`). The ☰ is disabled while a dialog is up; one opening closes the menu.
+  - **Quit** (`files.rs::quit`): Ctrl+Q on `"skimrow && !Terminal"` (Cmd+Q on macOS, plus a global
+    `cx.on_action` for when no window is left), the palette, skimrow → Quit, File → Close Window
+    (Win/Linux, same thing): asks about unsaved files (`AfterUnsaved::Quit`), then
+    `close_window_now` + `cx.quit()`.
+  - **Disconnect** (`conn.rs::disconnect`, new with the menu): like switching away — session
+    flushed, tabs closed (unsaved files asked about), pool + sqls dropped, a connect under way
+    abandoned — but `cfg` / `conn_key` stay: the sidebar then shows Reconnect (Retry's button,
+    relabelled) and Connection → Reconnect reconnects + restores the tabs.
+  - About = Settings scrolled to ABOUT (`settings_scroll.scroll_to_bottom()`, applied at the next
+    prepaint); `toggle_settings` scrolls back to the top.
 - **NEVER put a newline in a multi-line input's placeholder** — it CRASHES the app on Windows
   only (the Settings dialog did; hit on gpui-component 0.5.1, keep obeying it). It lays out an empty multi-line input's
   placeholder line by line but shapes each line with ONE run as long as the whole

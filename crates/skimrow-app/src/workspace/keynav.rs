@@ -408,6 +408,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Paste in the terminal", "Ctrl+V / Ctrl+Shift+V"),
             ("Select all in the terminal", "Ctrl+Shift+A"),
             ("Close dialog / cancel", "Esc"),
+            ("Quit (not in the terminal)", "Ctrl+Q"),
         ],
     ),
     (
