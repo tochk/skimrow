@@ -19,7 +19,7 @@ A fast, minimal PostgreSQL desktop client in Rust, built on
 - Connections through an SSH server (key, password or agent)
 - SQL editor with highlighting and schema-aware completion
 - Tables with WHERE / ORDER BY / LIMIT boxes and a pager
-- Inline editing: changes are staged, reviewed and applied in one transaction
+- Inline editing: changes are staged (with undo / redo), reviewed and applied in one transaction
 - EXPLAIN, export to CSV / JSON / `INSERT`s
 - Queries run side by side across tabs, each with its own Stop
 - Embedded terminal, keyboard-driven everything (`F1` lists the shortcuts), light and dark themes

@@ -583,7 +583,8 @@ impl Workspace {
             .border_b_1()
             .border_color(c.border)
             .child(run_btn)
-            // Staged changes: review + apply them (one transaction), or drop them.
+            // Staged changes: review + apply them (one transaction). Refresh
+            // drops them; Ctrl+Z / Ctrl+Y step through them one at a time.
             .child(
                 Button::new("apply-changes")
                     .ghost()
@@ -597,17 +598,6 @@ impl Workspace {
                     .disabled(!can_apply)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.request_apply(tab_id, cx)
-                    })),
-            )
-            .child(
-                Button::new("revert-changes")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/undo-2.svg"))
-                    .tooltip_with_action("Revert changes", &RevertEdits, None)
-                    .disabled(!can_apply)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.cancel_pending(tab_id, cx)
                     })),
             )
             .child(divider())
@@ -3481,7 +3471,7 @@ impl Render for Workspace {
         if self.modal != Some(Modal::TrustHostKey) {
             self.host_key = None;
         }
-        // Its changes are gone (tab closed, reverted, reloaded): nothing to apply.
+        // Its changes are gone (tab closed, reloaded): nothing to apply.
         if let Some(Modal::ConfirmApply(id)) = self.modal {
             if self.tab(id).is_none_or(|t| t.pending.is_empty()) {
                 self.modal = None;
@@ -3559,7 +3549,6 @@ impl Workspace {
             // The toolbar's buttons.
             .on_action(unless_terminal!(NewQueryTab, |this, window, cx| this
                 .open_query_tab(window, cx)))
-            .on_action(unless_terminal!(RevertEdits, |this, window, cx| this.revert_active(cx)))
             .on_action(unless_terminal!(RefreshData, |this, window, cx| this.refresh_active(cx)))
             .on_action(unless_terminal!(ExplainQuery, |this, window, cx| this
                 .explain_active(false, cx)))
@@ -3670,6 +3659,17 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &GridPasteCell, _, cx| this.grid_paste_cell(cx)))
             .on_action(cx.listener(|this, _: &GridAddRow, _, cx| this.grid_add_row(cx)))
             .on_action(cx.listener(|this, _: &GridRemoveRows, _, cx| this.grid_remove_rows(cx)))
+            // Their bindings leave text fields and the terminal alone.
+            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
+                if !this.modal_open() {
+                    this.undo_active(false, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
+                if !this.modal_open() {
+                    this.undo_active(true, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &GridDuplicateRow, _, cx| {
                 if let Some(id) = this.active_id() {
                     this.duplicate_row(id, cx)

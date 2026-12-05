@@ -45,6 +45,7 @@ mod query;
 mod session;
 mod tabs;
 mod tree;
+mod undo;
 mod update;
 mod util;
 mod view;
@@ -103,6 +104,8 @@ enum PaletteCmd {
     PrevTab,
     CloseTab,
     ApplyEdits,
+    Undo,
+    Redo,
     DuplicateRow,
     Export,
     CopyTsv,
@@ -135,6 +138,8 @@ const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
     ("Previous tab", PaletteCmd::PrevTab),
     ("Close tab", PaletteCmd::CloseTab),
     ("Apply staged changes", PaletteCmd::ApplyEdits),
+    ("Undo change", PaletteCmd::Undo),
+    ("Redo change", PaletteCmd::Redo),
     ("Duplicate row", PaletteCmd::DuplicateRow),
     ("Check for updates", PaletteCmd::CheckUpdates),
     ("Restart to update", PaletteCmd::RestartToUpdate),
@@ -609,6 +614,8 @@ impl Workspace {
             PaletteCmd::PrevTab => self.cycle_tab(false, window, cx),
             PaletteCmd::CloseTab => self.close_active_tab(window, cx),
             PaletteCmd::ApplyEdits => self.apply_active(cx),
+            PaletteCmd::Undo => self.undo_active(false, cx),
+            PaletteCmd::Redo => self.undo_active(true, cx),
             PaletteCmd::DuplicateRow => {
                 if let Some(id) = self.active_id() {
                     self.duplicate_row(id, cx)

@@ -867,6 +867,9 @@ pub(crate) struct Tab {
     /// Rows with a staged DELETE (tinted red; pressing − again unstages it).
     /// Cleared wherever `edited_cells` is.
     pub(crate) deleted_rows: HashSet<usize>,
+    /// The tab's own undo / redo history of those staged changes (Ctrl+Z /
+    /// Ctrl+Y, `undo.rs`). Forgotten whenever the rows are read again.
+    pub(crate) history: super::undo::History,
 
     pub(crate) running: bool,
     /// What the run waits for, and since when (the loader's label).
@@ -1235,6 +1238,7 @@ impl Tab {
             pending: Vec::new(),
             edited_cells: HashSet::new(),
             deleted_rows: HashSet::new(),
+            history: Default::default(),
             running: false,
             busy: Busy::Running,
             busy_since: Instant::now(),
