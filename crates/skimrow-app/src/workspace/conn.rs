@@ -336,12 +336,6 @@ impl Workspace {
         }
     }
 
-    pub(super) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.toggle_modal(Modal::Settings, cx);
-        // From the top (About leaves it scrolled down).
-        self.settings_scroll.set_offset(gpui::Point::default());
-    }
-
     /// Switch the theme live and persist it to settings.json.
     pub(super) fn set_theme(
         &mut self,

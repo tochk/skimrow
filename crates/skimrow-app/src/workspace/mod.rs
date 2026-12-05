@@ -45,6 +45,7 @@ mod menu;
 mod modal;
 mod query;
 mod session;
+mod settings;
 mod tabs;
 mod tree;
 mod undo;
@@ -64,6 +65,7 @@ pub use menu::bind_menu_keys;
 use menu::MenuBar;
 use modal::{Modal, ModalFocus};
 use query::QueryLog;
+use settings::SettingsPage;
 use tree::{NodeMeta, SchemaTree};
 pub use update::init_updates;
 use update::UpdateState;
@@ -232,8 +234,11 @@ pub struct Workspace {
 
     /// The dialog showing, if any (see `modal.rs`).
     modal: Option<Modal>,
-    /// The Settings dialog's scroll (skimrow → About scrolls it down).
+    /// The Settings dialog's page, and its scroll (see `settings.rs`).
+    settings_page: SettingsPage,
     settings_scroll: ScrollHandle,
+    /// Settings' category list (a tab stop; Up / Down switch pages).
+    settings_nav: gpui::FocusHandle,
     /// The application menu (see `menu.rs`).
     app_menu: MenuBar,
     /// The cancel confirmation's "Don't ask again" box (taken on confirm only).
@@ -490,7 +495,9 @@ impl Workspace {
             lsp_gen: 0,
             log: QueryLog::default(),
             modal: None,
+            settings_page: SettingsPage::default(),
             settings_scroll: ScrollHandle::new(),
+            settings_nav: cx.focus_handle().tab_stop(true),
             app_menu: MenuBar::default(),
             cancel_dont_ask: false,
             apply_dont_ask: false,

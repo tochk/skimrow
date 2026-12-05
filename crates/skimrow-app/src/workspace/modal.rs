@@ -94,7 +94,14 @@ impl Workspace {
             }
             return;
         }
+        // Settings keeps the keys on its category list (Up / Down switch
+        // pages), also when it replaced another dialog or a click landed on
+        // the bare panel.
+        let settings = self.is_modal(Modal::Settings);
         if inside {
+            if settings && self.modal_focus.panel.is_focused(window) {
+                self.settings_nav.focus(window, cx);
+            }
             return;
         }
         if self.modal_focus.restore.is_none() {
@@ -109,6 +116,8 @@ impl Workspace {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if settings {
+            self.settings_nav.focus(window, cx);
         } else {
             self.modal_focus.panel.focus(window, cx);
         }

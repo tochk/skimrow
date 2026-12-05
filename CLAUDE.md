@@ -55,6 +55,8 @@ crates/
                             Disconnect wiring
                  modal.rs   dialogs: one-at-a-time `Modal` state, focus trap,
                             the shared occluding backdrop (`modal_layer`)
+                 settings.rs the Settings dialog: category list on the left
+                            (`SettingsPage`), one page of settings at a time
                  export.rs  CSV/JSON/INSERTs/TSV export
                  update.rs  updater state machine: auto/manual check, background
                             download, "Restart to update", install on quit
@@ -174,7 +176,7 @@ That was the whole "it starts a terminal first / has no icon" symptom.
   `src/build_info.rs`): version = `$SKIMROW_VERSION` (the release passes it; the bump
   commit isn't tagged yet when it builds) else `git describe --tags --dirty` else the
   Cargo version; commit + dirty flag, commit date, build date (`SOURCE_DATE_EPOCH`
-  honored), target, profile, `rustc -V`. Shown in Settings → ABOUT (commit links to
+  honored), target, profile, `rustc -V`. Shown in Settings → About (commit links to
   GitHub via `CARGO_PKG_REPOSITORY`, Copy = the `--version` text) and by
   `skimrow --version`/`-V` (checked first thing in `main`; on Windows it
   `AttachConsole`s the parent console — GUI-subsystem exe). build.rs reruns only when
@@ -224,7 +226,7 @@ The WSL host can run Windows exes directly:
   close-path flushes → `skimrow_update::install` on `background_spawn` → `cx.set_restart_path`
   + `cx.restart()` (gpui's own: waits for our pid, relaunches; bash / `open` / PowerShell).
   **Quitting installs a Ready update too** (the user's call, as Zed): `install_on_quit` from
-  `on_window_should_close`, the Linux title-bar ×, and `cx.on_app_quit`. Settings → ABOUT has
+  `on_window_should_close`, the Linux title-bar ×, and `cx.on_app_quit`. Settings → Updates has
   the status line + Check for updates; palette has "Check for updates" / "Restart to update".
   - **Dev builds never replace themselves** (`build_info::self_update_allowed`: release profile,
     not dirty, not a `git describe` version — semver would read `0.9.0-3-gabc` as OLDER than
@@ -356,8 +358,7 @@ The WSL host can run Windows exes directly:
     flushed, tabs closed (unsaved files asked about), pool + sqls dropped, a connect under way
     abandoned — but `cfg` / `conn_key` stay: the sidebar then shows Reconnect (Retry's button,
     relabelled) and Connection → Reconnect reconnects + restores the tabs.
-  - About = Settings scrolled to ABOUT (`settings_scroll.scroll_to_bottom()`, applied at the next
-    prepaint); `toggle_settings` scrolls back to the top.
+  - About = Settings on its About page (`show_settings_page`).
 - **NEVER put a newline in a multi-line input's placeholder** — it CRASHES the app on Windows
   only (the Settings dialog did; hit on gpui-component 0.5.1, keep obeying it). It lays out an empty multi-line input's
   placeholder line by line but shapes each line with ONE run as long as the whole
@@ -826,8 +827,17 @@ The WSL host can run Windows exes directly:
   per tab in the session file as `limit`; older files without it get the default).
   Focus shows as the half's keyword/icon brightening (no border); red = the last run
   failed on that box's text (`Tab.clause_error`, see error marks below).
-- **Live theme switch / Settings modal** (`render_settings`, gear in the sidebar
-  header or Ctrl/Cmd+,): `gpui_component::Theme::change(mode, Some(window), cx)` swaps
+- **Settings dialog** (`workspace/settings.rs`, gear in the sidebar header or Ctrl/Cmd+,; the
+  user's ask): categories on the left (`SettingsPage::ALL`: General · Queries & Data ·
+  Connections · Terminal · Keyboard · Updates · About), the chosen page on the right in a
+  fixed-height dialog (flex weights, the page scrolls). A new setting goes on ONE page's
+  `settings_*` fn. `Workspace.settings_page` is session-only: it reopens where it was left.
+  Opening it puts the keyboard on the list (`settings_nav`, a tab stop; `sync_modal_focus`
+  special-cases Settings, also when it replaced another dialog or a click hit the bare
+  panel): Up / Down / Home / End switch pages (`on_key_down`, no bindings — nothing binds
+  them on `"skimrow"`), Tab goes on into the page. The selected entry gets a ring only while
+  `window.last_input_was_keyboard()`.
+- **Live theme switch**: `gpui_component::Theme::change(mode, Some(window), cx)` swaps
   the theme at runtime; persist with `self.settings.save()`. List/row UIs (schema
   tree, connection list) use `.hover(|s| s.bg(c.hover))` where `c.hover = theme
   .list_hover` and `.bg(c.active)` (`theme.list_active`) for the selected row; the
@@ -1180,7 +1190,7 @@ The WSL host can run Windows exes directly:
     `focus_next` until focus is inside again); the pane / tab / query chords are swallowed
     while one is up.
   - **Shortcut reference** (F1, keyboard button in the sidebar header, palette,
-    Settings → "Show"): `render_shortcuts` draws `keynav::SHORTCUTS`, a hand-kept
+    Settings → Keyboard → "Show"): `render_shortcuts` draws `keynav::SHORTCUTS`, a hand-kept
     table — add a row there whenever a binding is added or changed.
   - **Every toolbar / tab-bar / sidebar / status-bar button has a key** (the user's ask), shown
     in its tooltip by `Button::tooltip_with_action(text, &Action, context)` (gpui-component
