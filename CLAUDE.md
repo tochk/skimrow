@@ -1525,6 +1525,9 @@ The WSL host can run Windows exes directly:
   error per pause in the server log, and a parse error inside the user's open transaction
   aborts it — needs a separate connection), and local parsers aren't exact Postgres. sqls
   can't do it either: v0.2.48 never sends `publishDiagnostics` and its parser is lenient by
-  design (it reads half-typed SQL for completion).
+  design (it reads half-typed SQL for completion). Reconsidered later: a local check with
+  `libpg_query` (`pg_query` crate — Postgres' own grammar, so exact) + an opt-in server Parse
+  is in the README's Plan as a MAYBE — the user isn't sure it's worth doing; don't start it
+  unasked.
 
 See the auto-memory under the Claude projects dir for the running phase log.

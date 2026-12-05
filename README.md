@@ -27,6 +27,15 @@ A fast, minimal PostgreSQL desktop client in Rust, built on
 - Queries run side by side across tabs, each with its own Stop
 - Embedded terminal, keyboard-driven everything (`F1` lists the shortcuts), light and dark themes
 
+## Plan
+
+- **Maybe: check SQL before it runs.** Mark syntax errors as you type with Postgres' own parser
+  (`libpg_query`, via the `pg_query` crate): offline, exact, safe inside an open transaction.
+  Optionally also ask the server about unknown tables / columns (a Parse that runs nothing; off
+  by default, since every miss logs an ERROR on the server). Undecided: whether it's worth it,
+  building `pg_query` (C + libclang) on every CI target incl. Windows ARM64, and keeping marks
+  quiet while a statement is still being typed.
+
 ## Install
 
 Download the zip for your system from the
