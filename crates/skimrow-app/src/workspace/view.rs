@@ -1579,6 +1579,14 @@ impl Workspace {
             .and_then(|t| t.edit_target.as_ref())
             .map(|t| format!("{}.{}", t.schema, t.table))
             .unwrap_or_default();
+        // Inside the tab's open transaction they join it (a savepoint), and
+        // are kept only once the user commits it.
+        let how = if self.tab(tab_id).is_some_and(|t| t.in_transaction) {
+            "This tab has a transaction open: they run inside it, all of them or none, \
+             and are kept once you COMMIT it."
+        } else {
+            "They run in one transaction: all of them, or none if one fails."
+        };
         let mut list = v_flex().p_3().gap_1();
         for stmt in stmts {
             list = list.child(div().text_color(c.fg).child(format!("{stmt};")));
@@ -1597,12 +1605,7 @@ impl Workspace {
                             if n == 1 { "" } else { "s" }
                         )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c.fg_dim)
-                        .child("They run in one transaction: all of them, or none if one fails."),
-                )
+                .child(div().text_xs().text_color(c.fg_dim).child(how))
                 .child(
                     div()
                         .id("apply-statements")

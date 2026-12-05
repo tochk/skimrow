@@ -496,7 +496,7 @@ impl Workspace {
         else {
             return;
         };
-        // PK must be read from the original row value before the optimistic update.
+        // The row's key as loaded, not as edited (see `row_pk`).
         let Some(pk) = self.row_pk(tab_id, row, &target) else {
             return;
         };
@@ -1095,17 +1095,18 @@ impl Workspace {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.applying = Some(edits.clone());
         }
-        let sql = skimrow_db::build_batch(&target, &edits)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
         self.status = "Applying…".into();
         let db = self.db.clone();
         let fut = async move {
-            let res = db.apply_edits(session, &target, &edits).await;
-            (res, edits)
+            let out = db.apply_edits(session, &target, &edits).await;
+            (out, target, edits)
         };
-        self.spawn_db(cx, fut, move |this, (res, edits), cx| {
+        self.spawn_db(cx, fut, move |this, (out, target, edits), cx| {
+            // What ran: its own transaction, or a savepoint in the session's.
+            let sql = skimrow_db::build_batch(&target, &edits, out.in_transaction)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let current = this.current_run(tab_id, gen).is_some();
             let Some(tab) = this.tab_mut(tab_id) else {
                 return;
@@ -1114,7 +1115,7 @@ impl Workspace {
                 tab.running = false;
             }
             let since = tab.busy_since;
-            let status = match res {
+            let status = match out.result {
                 Ok(()) => {
                     this.log.push(&sql, true);
                     if let Some(tab) = this.tab_mut(tab_id) {
@@ -1135,7 +1136,14 @@ impl Workspace {
                     if let Some(s) = reload {
                         this.chain_run(tab_id, since, cx, |this, cx| this.run_sql(tab_id, s, cx));
                     }
-                    format!("Applied {} change(s)", edits.len())
+                    if out.in_transaction {
+                        format!(
+                            "Applied {} in the open transaction (not committed yet)",
+                            changes(edits.len())
+                        )
+                    } else {
+                        format!("Applied {} change(s)", edits.len())
+                    }
                 }
                 // Stopped: Stop has staged them again already.
                 Err(_) if !current => return,
@@ -1154,7 +1162,11 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Primary-key (name, original value) pairs for a result row in `tab_id`.
+    /// Primary-key (name, value AS LOADED) pairs for loaded row `row` of
+    /// `tab_id`: what its staged UPDATE / DELETE address it by, whatever its
+    /// key cells were edited to since (the statements merge a row's UPDATEs
+    /// into one, so the loaded key is right for all of them — and editing a
+    /// key cell back finds the UPDATE it staged). `None` past the loaded rows.
     pub(super) fn row_pk(
         &self,
         tab_id: u64,
@@ -1162,7 +1174,7 @@ impl Workspace {
         target: &EditTarget,
     ) -> Option<Vec<(String, CellValue)>> {
         let tab = self.tab(tab_id)?;
-        let r = tab.rows.get(row)?;
+        let r = tab.orig_rows.get(row)?;
         target
             .pk_columns
             .iter()
@@ -1239,13 +1251,79 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id"]);
-                ws.tab_mut(id).unwrap().rows = vec![vec![CellValue::Text("1".into())]];
+                load_rows(ws, id, vec![vec![CellValue::Text("1".into())]]);
                 ws.add_row(id, cx);
                 assert_eq!(ws.tab(id).unwrap().rows.len(), 2);
                 ws.delete_current_row(id, cx); // current row is the new one → discard
                 assert_eq!(ws.tab(id).unwrap().rows.len(), 1);
                 assert!(ws.tab(id).unwrap().new_row_idx.is_none());
                 assert!(ws.tab(id).unwrap().pending.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// Staged statements address a row by its key AS LOADED: a key cell's
+    /// change and another cell of the row go out as one UPDATE, and editing
+    /// the key back finds — and drops — the change it staged.
+    #[gpui::test]
+    fn a_key_cell_edited_back_unstages_its_change(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 1, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                let text = |s: &str| CellValue::Text(s.into());
+                ws.set_cell_value(id, 0, 0, text("100"), cx);
+                ws.set_cell_value(id, 0, 1, text("b"), cx);
+                assert_eq!(
+                    ws.pending_statements(id),
+                    vec![r#"UPDATE "public"."widget" SET "id" = '100', "name" = 'b' WHERE "id" = 'r0c0'"#]
+                );
+
+                ws.set_cell_value(id, 0, 0, text("r0c0"), cx);
+                assert_eq!(
+                    ws.pending_statements(id),
+                    vec![r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = 'r0c0'"#]
+                );
+                assert_eq!(
+                    ws.tab(id).unwrap().edited_cells,
+                    HashSet::from([(0, 1)])
+                );
+
+                ws.set_cell_value(id, 0, 1, text("r0c1"), cx);
+                let tab = ws.tab(id).unwrap();
+                assert!(tab.pending.is_empty(), "{:?}", tab.pending);
+                assert!(tab.edited_cells.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// A row whose key cell was changed is deleted by its loaded key (the
+    /// change doesn't run), and taking the deletion back brings the change
+    /// back.
+    #[gpui::test]
+    fn deleting_a_row_with_a_changed_key(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.set_cell_value(id, 0, 0, CellValue::Text("100".into()), cx);
+                let update =
+                    r#"UPDATE "public"."widget" SET "id" = '100' WHERE "id" = 'r0c0'"#.to_string();
+
+                ws.set_cursor(id, 0, 1, cx);
+                ws.delete_current_row(id, cx);
+                assert_eq!(
+                    ws.pending_statements(id),
+                    vec![r#"DELETE FROM "public"."widget" WHERE "id" = 'r0c0'"#]
+                );
+
+                ws.delete_current_row(id, cx);
+                assert_eq!(ws.pending_statements(id), vec![update]);
+                assert!(ws.tab(id).unwrap().deleted_rows.is_empty());
             })
             .unwrap();
     }
@@ -1776,10 +1854,14 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                ws.tab_mut(id).unwrap().rows = vec![vec![
-                    CellValue::Text("1".into()),
-                    CellValue::Text("alpha".into()),
-                ]];
+                load_rows(
+                    ws,
+                    id,
+                    vec![vec![
+                        CellValue::Text("1".into()),
+                        CellValue::Text("alpha".into()),
+                    ]],
+                );
 
                 ws.begin_edit(id, 0, 1, window, cx);
                 assert_eq!(ws.tab(id).unwrap().editing, Some((0, 1)));
@@ -1813,10 +1895,14 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                ws.tab_mut(id).unwrap().rows = vec![
-                    vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
-                    vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
-                ];
+                load_rows(
+                    ws,
+                    id,
+                    vec![
+                        vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
+                        vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
+                    ],
+                );
 
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
@@ -1845,10 +1931,14 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                ws.tab_mut(id).unwrap().rows = vec![vec![
-                    CellValue::Text("1".into()),
-                    CellValue::Text("alpha".into()),
-                ]];
+                load_rows(
+                    ws,
+                    id,
+                    vec![vec![
+                        CellValue::Text("1".into()),
+                        CellValue::Text("alpha".into()),
+                    ]],
+                );
 
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
@@ -1874,10 +1964,14 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                ws.tab_mut(id).unwrap().rows = vec![
-                    vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
-                    vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
-                ];
+                load_rows(
+                    ws,
+                    id,
+                    vec![
+                        vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
+                        vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
+                    ],
+                );
 
                 // Edit two different rows; both stage without replacing each other.
                 ws.begin_edit(id, 0, 1, window, cx);
@@ -1907,10 +2001,14 @@ mod tests {
     fn staged_change(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> u64 {
         let id = seed_query_tab(ws, window, cx);
         editable_tab(ws, id, vec!["id", "name"]);
-        ws.tab_mut(id).unwrap().rows = vec![vec![
-            CellValue::Text("1".into()),
-            CellValue::Text("a".into()),
-        ]];
+        load_rows(
+            ws,
+            id,
+            vec![vec![
+                CellValue::Text("1".into()),
+                CellValue::Text("a".into()),
+            ]],
+        );
         ws.begin_edit(id, 0, 1, window, cx);
         ws.cell_input
             .update(cx, |i, cx| i.set_value("b", window, cx));
@@ -1950,10 +2048,14 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                ws.tab_mut(id).unwrap().rows = vec![vec![
-                    CellValue::Text("1".into()),
-                    CellValue::Text("a".into()),
-                ]];
+                load_rows(
+                    ws,
+                    id,
+                    vec![vec![
+                        CellValue::Text("1".into()),
+                        CellValue::Text("a".into()),
+                    ]],
+                );
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("b", window, cx));

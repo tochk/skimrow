@@ -44,6 +44,14 @@ pub(super) fn editable_tab(ws: &mut Workspace, tab_id: u64, headers: Vec<&str>) 
     tab.edit_cols = headers.iter().map(|s| Some(s.to_string())).collect();
 }
 
+/// Give `tab_id` `rows` as a loaded result (`rows` and `orig_rows`, as a run
+/// leaves them).
+pub(super) fn load_rows(ws: &mut Workspace, tab_id: u64, rows: Vec<Vec<CellValue>>) {
+    let tab = ws.tab_mut(tab_id).expect("tab");
+    tab.orig_rows = rows.clone();
+    tab.rows = rows;
+}
+
 /// Give `tab_id` an `n`-row result over `headers` (cells `r{row}c{col}`), so
 /// there are cells for the cursor to stand on.
 pub(super) fn seed_rows(

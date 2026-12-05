@@ -38,8 +38,8 @@ use crate::introspect::{
 use crate::ssh::Tunnel;
 use crate::tls::make_connector;
 use crate::{
-    edit, query, ConnId, ConnSetup, ConnectionConfig, DbError, DescribedResult, EditTarget,
-    QueryEvent, RowEdit,
+    edit, query, ApplyOutcome, ConnId, ConnSetup, ConnectionConfig, DbError, DescribedResult,
+    EditTarget, QueryEvent, RowEdit,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -115,9 +115,11 @@ enum Job {
         kind: IntrospectKind,
         reply: oneshot::Sender<Result<Introspection, DbError>>,
     },
+    /// Staged edits' statements. Wrapped when they run: in a transaction of
+    /// their own, or a savepoint in the one the session has open.
     Apply {
-        batch: String,
-        reply: oneshot::Sender<Result<(), DbError>>,
+        statements: Vec<String>,
+        reply: oneshot::Sender<ApplyOutcome>,
     },
     Describe {
         sql: String,
@@ -136,7 +138,10 @@ impl Job {
                 let _ = reply.send(Err(err));
             }
             Job::Apply { reply, .. } => {
-                let _ = reply.send(Err(err));
+                let _ = reply.send(ApplyOutcome {
+                    in_transaction: false,
+                    result: Err(err),
+                });
             }
             Job::Describe { reply, .. } => {
                 let _ = reply.send(Err(err));
@@ -686,7 +691,10 @@ impl Unserved {
                     job: Job::Apply { reply, .. },
                     ..
                 } => {
-                    let _ = reply.send(result.clone());
+                    let _ = reply.send(ApplyOutcome {
+                        in_transaction: false,
+                        result: result.clone(),
+                    });
                     n += 1;
                 }
                 other => self.held.push_back(other),
@@ -1029,20 +1037,34 @@ impl DbHandle {
         rx.await.map_err(|_| DbError::WorkerGone)?
     }
 
-    /// Apply staged row edits against `target` in a single transaction.
-    /// A no-op (returns `Ok`) when there is nothing to apply.
+    /// Apply staged row edits against `target` atomically: in a transaction
+    /// of their own — or, when `session` already has one open, as a savepoint
+    /// inside it, leaving that transaction's COMMIT / ROLLBACK to the user
+    /// (a `BEGIN … COMMIT` there would commit the user's work along with
+    /// them). A no-op (`Ok`) when there is nothing to apply.
     pub async fn apply_edits(
         &self,
         session: impl Into<Session>,
         target: &EditTarget,
         edits: &[RowEdit],
-    ) -> Result<(), DbError> {
-        let Some(batch) = edit::build_batch(target, edits)? else {
-            return Ok(());
+    ) -> ApplyOutcome {
+        let failed = |err| ApplyOutcome {
+            in_transaction: false,
+            result: Err(err),
         };
+        let statements = match edit::edit_statements(target, edits) {
+            Ok(statements) => statements,
+            Err(e) => return failed(e),
+        };
+        if statements.is_empty() {
+            return ApplyOutcome {
+                in_transaction: false,
+                result: Ok(()),
+            };
+        }
         let (reply, rx) = oneshot::channel();
-        self.submit(session.into(), Job::Apply { batch, reply });
-        rx.await.map_err(|_| DbError::WorkerGone)?
+        self.submit(session.into(), Job::Apply { statements, reply });
+        rx.await.unwrap_or_else(|_| failed(DbError::WorkerGone))
     }
 
     /// Describe a query's editability (single source table + PK + per-column
@@ -1084,10 +1106,11 @@ impl DbHandle {
     }
 }
 
-/// Run one job on `client`. Hands the job back when the connection turned out
-/// to be closed before anything reached the server, so it is safe to retry
-/// (even a write) on a fresh connection.
-async fn execute(client: &Client, job: Job) -> Option<Job> {
+/// Run one job on `client` (`in_transaction`: a transaction is open on it).
+/// Hands the job back when the connection turned out to be closed before
+/// anything reached the server, so it is safe to retry (even a write) on a
+/// fresh connection.
+async fn execute(client: &Client, job: Job, in_transaction: bool) -> Option<Job> {
     match job {
         Job::Query {
             sql,
@@ -1105,8 +1128,12 @@ async fn execute(client: &Client, job: Job) -> Option<Job> {
             let _ = reply.send(run_introspect(client, kind).await);
             None
         }
-        Job::Apply { batch, reply } => {
-            let _ = reply.send(apply_batch(client, &batch).await);
+        Job::Apply { statements, reply } => {
+            let result = apply_batch(client, &statements, in_transaction).await;
+            let _ = reply.send(ApplyOutcome {
+                in_transaction,
+                result,
+            });
             None
         }
         Job::Describe { sql, reply } => {
@@ -1219,7 +1246,7 @@ async fn run_pooled(
     let token = client.cancel_token();
     let mut cancel = None;
     let again = {
-        let run = execute(&client, job);
+        let run = execute(&client, job, before.in_transaction);
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -1609,13 +1636,20 @@ fn table_attrs_sql(modern: bool) -> String {
     )
 }
 
-/// Run a transactional edit batch. On error, roll back so the connection does
-/// not stay in a failed-transaction state.
-async fn apply_batch(client: &Client, batch: &str) -> Result<(), DbError> {
-    match client.batch_execute(batch).await {
+/// Run an edit batch ([`edit::batch_sql`]). On error, undo it, so the
+/// connection is not left in a failed transaction: the batch's own, or —
+/// `in_transaction` — only its savepoint, so the user's transaction goes on
+/// with its earlier work intact.
+async fn apply_batch(
+    client: &Client,
+    statements: &[String],
+    in_transaction: bool,
+) -> Result<(), DbError> {
+    let batch = edit::batch_sql(statements, in_transaction);
+    match client.batch_execute(&batch).await {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = client.batch_execute("ROLLBACK").await;
+            let _ = client.batch_execute(&edit::undo_sql(in_transaction)).await;
             Err(DbError::from_pg(&e))
         }
     }

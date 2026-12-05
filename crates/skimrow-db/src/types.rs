@@ -38,7 +38,7 @@ impl ColumnMeta {
 
 /// A single cell. Values arrive as text over the simple-query protocol, which
 /// renders every Postgres type uniformly and distinguishes NULL from empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CellValue {
     Null,
     Text(String),

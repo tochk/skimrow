@@ -3,6 +3,7 @@
 //! bytes go (file or clipboard). `NULL` renders as empty (CSV/TSV), `null`
 //! (JSON), `NULL` (INSERT) or `\N` (COPY).
 
+use crate::quote::{quote_ident, quote_literal};
 use crate::CellValue;
 
 /// Which serialization a result export produces.
@@ -108,8 +109,8 @@ pub fn to_inserts(table: &str, headers: &[String], rows: &[Vec<CellValue>]) -> S
     for row in rows {
         let vals = (0..headers.len())
             .map(|i| match row.get(i) {
-                Some(CellValue::Text(s)) => format!("'{}'", s.replace('\'', "''")),
-                _ => "NULL".to_string(),
+                Some(value) => quote_literal(value),
+                None => "NULL".to_string(),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -190,10 +191,6 @@ fn cell_str(v: &CellValue) -> &str {
         CellValue::Text(s) => s,
         CellValue::Null => "",
     }
-}
-
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 #[cfg(test)]
