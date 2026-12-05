@@ -466,6 +466,10 @@ pub(super) enum AfterUnsaved {
     },
     /// Close the window.
     CloseWindow,
+    /// Close the connection (every tab closes).
+    Disconnect,
+    /// Close the window and end the app.
+    Quit,
 }
 
 /// The question the unsaved-changes dialog asks: about these File tabs,
@@ -544,6 +548,29 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// File → Open Folder… / the palette: choose the connection's folder,
+    /// with the Files view showing.
+    pub(super) fn open_folder(&mut self, cx: &mut Context<Self>) {
+        if self.conn_key.is_none() {
+            self.status = "Pick a connection first: each has its own folder".into();
+        } else {
+            self.sidebar = SidebarView::Files;
+            self.choose_folder(cx);
+        }
+        cx.notify();
+    }
+
+    /// File → Save File / the palette: save the active File tab.
+    pub(super) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_tab() {
+            Some(tab) if tab.doc.is_some() => {
+                let id = tab.id;
+                self.save_file(id, window, cx)
+            }
+            _ => self.status = "Not a file tab".into(),
+        }
     }
 
     /// Show the schema tree or the files. Opening Files without a folder for
@@ -1383,6 +1410,8 @@ impl Workspace {
             }
             AfterUnsaved::Connect { cfg, key } => self.switch_connection_now(*cfg, key, cx),
             AfterUnsaved::CloseWindow => self.close_window_now(window, cx),
+            AfterUnsaved::Disconnect => self.disconnect_now(cx),
+            AfterUnsaved::Quit => self.quit_now(window, cx),
         }
     }
 
@@ -1401,6 +1430,21 @@ impl Workspace {
         self.install_on_quit();
         session::store::flush_scratch();
         window.remove_window();
+    }
+
+    /// Quit (Ctrl+Q / Cmd+Q, the menus, the palette): what the window's ×
+    /// does — ask about unsaved files, keep the window's state — then end the
+    /// app (on macOS it would otherwise run on without a window).
+    pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        if !self.ask_unsaved(&all, AfterUnsaved::Quit, cx) {
+            self.quit_now(window, cx);
+        }
+    }
+
+    fn quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_window_now(window, cx);
+        cx.quit();
     }
 }
 
@@ -1735,6 +1779,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root2.join("n.sql")).unwrap(), "y");
         window
             .update(cx, |ws, _, _| assert!(ws.tabs.is_empty()))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    /// Disconnect and Quit close every tab too: changed files are asked
+    /// about first.
+    #[gpui::test]
+    fn disconnect_and_quit_ask_about_changed_files(cx: &mut TestAppContext) {
+        let window = env_workspace(cx);
+        let (root, id) = open_file(cx, window, "disconnect", "q.sql", "a");
+        type_text(cx, window, id, "b");
+        window
+            .update(cx, |ws, window, cx| {
+                ws.conn = Some(1);
+                ws.disconnect(cx);
+                assert_eq!(ws.conn, Some(1), "nothing closed yet");
+                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                ws.unsaved_discard(window, cx);
+                assert_eq!(ws.conn, None);
+                assert!(ws.tabs.is_empty());
+            })
+            .unwrap();
+        let (root2, id) = open_file(cx, window, "quit", "q.sql", "a");
+        type_text(cx, window, id, "b");
+        window
+            .update(cx, |ws, window, cx| {
+                ws.quit(window, cx);
+                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                assert!(ws
+                    .unsaved
+                    .as_ref()
+                    .is_some_and(|u| matches!(u.then, AfterUnsaved::Quit)));
+                ws.close_modal(cx);
+            })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);

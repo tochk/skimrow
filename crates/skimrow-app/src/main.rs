@@ -100,6 +100,8 @@ fn main() {
         // Grid / tree / pane navigation. After `gpui_component::init` on purpose:
         // these override some of the widgets' own bindings.
         workspace::bind_nav_keys(cx);
+        // The application menu's own keys (Quit, macOS's Hide).
+        workspace::bind_menu_keys(cx);
 
         // Use a Zed-style custom title bar instead of the OS default. The
         // `appears_transparent` option (set by `TitleBar::title_bar_options`)

@@ -338,6 +338,8 @@ impl Workspace {
 
     pub(super) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.toggle_modal(Modal::Settings, cx);
+        // From the top (About leaves it scrolled down).
+        self.settings_scroll.set_offset(gpui::Point::default());
     }
 
     /// Switch the theme live and persist it to settings.json.
@@ -410,6 +412,47 @@ impl Workspace {
             self.modal = None;
         }
         self.start_connect(cfg, cx);
+    }
+
+    /// Connection → Disconnect: close the connection — or drop the connect
+    /// under way — and every tab, as switching away would (unsaved files are
+    /// asked about first). What it was on stays in `cfg` / `conn_key`, so
+    /// Reconnect (and the sidebar's button) can come back to it.
+    pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if self.conn.is_none() && self.connecting.is_none() {
+            return;
+        }
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        if !self.ask_unsaved(&all, files::AfterUnsaved::Disconnect, cx) {
+            self.disconnect_now(cx);
+        }
+    }
+
+    /// `disconnect`, once nothing unsaved is in the way.
+    pub(super) fn disconnect_now(&mut self, cx: &mut Context<Self>) {
+        // Its tabs are saved as they are, for the next connect to reopen.
+        self.flush_session(cx);
+        self.session_ready = false;
+        self.pending_restore = false;
+        self.last_saved = None;
+        // A connect still under way is abandoned (a late result is closed).
+        self.connecting = None;
+        self.connect_gen += 1;
+        self.connect_error = None;
+        if let Some(old) = self.conn.take() {
+            self.db.disconnect(old);
+        }
+        // sqls has a connection of its own.
+        *self.lsp_slot.borrow_mut() = None;
+        self.lsp_gen += 1;
+        self.tree.reset(cx);
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.remove_tabs(&all, cx);
+        self.status = match &self.cfg {
+            Some(cfg) => format!("Disconnected from {}", cfg.name),
+            None => "Disconnected".into(),
+        };
+        cx.notify();
     }
 
     pub(super) fn show_add_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1646,6 +1689,61 @@ mod tests {
                 ws.connect_or_refresh(cx);
                 assert!(ws.connecting.is_some() && ws.connect_error.is_none());
             })
+            .unwrap();
+    }
+
+    /// Disconnect closes the connection and its tabs, and keeps what it was
+    /// on: the sidebar offers Reconnect, which connects to it again.
+    #[gpui::test]
+    fn disconnect_then_reconnect(cx: &mut TestAppContext) {
+        let (window, mut unserved) = unserved_workspace(cx);
+        window
+            .update(cx, |ws, _w, cx| {
+                ws.settings.connections.push(saved("id-a", "a"));
+                connect_with_cached_password(ws, 0, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unserved.accept_connects(1), 1);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                assert_eq!(ws.conn, Some(1));
+                ws.open_query_tab(window, cx);
+                ws.disconnect(cx);
+                assert_eq!(ws.conn, None);
+                assert!(ws.connecting.is_none() && ws.connect_error.is_none());
+                assert!(ws.tabs.is_empty());
+                assert_eq!(ws.status, "Disconnected from a");
+                // What it was on stays, for Reconnect.
+                assert_eq!(ws.conn_key.as_deref(), Some("id-a"));
+                assert_eq!(ws.cfg.as_ref().map(|c| c.name.as_str()), Some("a"));
+                ws.connect_or_refresh(cx);
+                assert_eq!(
+                    ws.connecting.as_ref().map(|c| c.label()),
+                    Some("Connecting to a".into())
+                );
+            })
+            .unwrap();
+    }
+
+    /// Disconnect while a connect is under way abandons it.
+    #[gpui::test]
+    fn disconnect_abandons_a_connect(cx: &mut TestAppContext) {
+        let (window, mut unserved) = unserved_workspace(cx);
+        window
+            .update(cx, |ws, _w, cx| {
+                ws.settings.connections.push(saved("id-a", "a"));
+                connect_with_cached_password(ws, 0, cx);
+                ws.disconnect(cx);
+                assert!(ws.connecting.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        unserved.accept_connects(1);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _w, _| assert_eq!(ws.conn, None))
             .unwrap();
     }
 
