@@ -1031,7 +1031,7 @@ fn digest(menus: &[AppMenu]) -> u64 {
 mod tests {
     use super::*;
     use crate::workspace::test_support::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     /// Every item's action in `entries`, submenus included.
     fn actions_in(entries: &[Entry], out: &mut Vec<Box<dyn Action>>) {
@@ -1221,7 +1221,9 @@ mod tests {
     }
 
     /// ☰ opens the first menu and shows the names; pointing at another name
-    /// or Right switches; Esc closes it and the keyboard goes back.
+    /// or Right switches; Esc closes it and the keyboard goes back. (The ☰
+    /// bar is Windows / Linux only: macOS's menus are native.)
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn hamburger_opens_and_switches_menus(cx: &mut TestAppContext) {
         let (window, mut cx) = drawn(cx);
@@ -1232,11 +1234,11 @@ mod tests {
         };
         assert!(cx.debug_bounds("app-menu-File").is_none(), "names hidden");
         let burger = cx.debug_bounds("app-menu").expect("☰ drawn");
-        cx.simulate_click(burger.center(), Modifiers::none());
+        cx.simulate_click(burger.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(open(&mut cx), Some(0));
         let file = cx.debug_bounds("app-menu-File").expect("names shown");
-        cx.simulate_mouse_move(file.center(), None, Modifiers::none());
+        cx.simulate_mouse_move(file.center(), None, gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(open(&mut cx), Some(1));
         cx.simulate_keystrokes("right");
@@ -1255,15 +1257,17 @@ mod tests {
             })
             .unwrap();
         // A press on the open menu's own name closes it.
-        cx.simulate_click(burger.center(), Modifiers::none());
+        cx.simulate_click(burger.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         let name = cx.debug_bounds("app-menu-skimrow").expect("names shown");
-        cx.simulate_click(name.center(), Modifiers::none());
+        cx.simulate_click(name.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(open(&mut cx), None);
     }
 
-    /// Picking an item runs its action and closes the menu.
+    /// Picking an item runs its action and closes the menu (the ☰ bar's
+    /// popups: Windows / Linux).
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn picking_an_item_runs_it(cx: &mut TestAppContext) {
         let (window, mut cx) = drawn(cx);
