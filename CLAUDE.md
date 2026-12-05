@@ -43,6 +43,7 @@ crates/
                  session.rs per-connection saved tabs: snapshot/restore/debounced
                             save + the `store` disk shim (in-memory under test)
                  edit.rs    inline-edit staging/apply, row add/delete
+                 undo.rs    per-tab undo / redo of the staged changes
                  autoscroll.rs  middle-click (wheel-press) autoscroll of the grid
                  keynav.rs  keyboard navigation: cell cursor, tree keys, pane
                             focus, tab keys + `bind_nav_keys` (ALL nav bindings)
@@ -396,8 +397,9 @@ The WSL host can run Windows exes directly:
   `apply_edits`/`build_batch`). "Don't ask again" (`apply_dont_ask`, reset per opening) counts
   only with Apply and clears `Settings.confirm_apply` (also a Settings checkbox) — then Apply
   runs at once. After success it re-runs `last_sql` (same WHERE/sort/page; `table_page_of`
-  knows the page) and forgets `total_rows` if rows were inserted/deleted. ↶ Revert
-  (`cancel_pending`) discards + reloads. Edits survive a failed Apply for a retry. There is
+  knows the page) and forgets `total_rows` if rows were inserted/deleted. There is NO Revert
+  button / key any more (the user's call: Refresh discards + reloads, the same thing — it
+  was `cancel_pending`, Ctrl+Alt+Z). Edits survive a failed Apply for a retry. There is
   no bottom-panel review pane any more. (Rows don't jump pages after the reload: an empty
   ORDER BY box means primary-key order — see the Table-tab notes.)
 - gpui-component `Input` element defaults to CONTENT height (one line). A full-height
@@ -657,6 +659,33 @@ The WSL host can run Windows exes directly:
   multi-row selection doesn't move the cursor (it would shrink the selection the
   menu's Remove N / Duplicate N act on); the pressed cell goes to `Tab.menu_cell`
   for Copy / Paste value.
+- **Undo / redo of staged changes** (`workspace/undo.rs`, the user's ask): Ctrl+Z / Ctrl+Y /
+  Ctrl+Shift+Z (Cmd+Z / Cmd+Shift+Z on macOS), vim `u` / Ctrl+R, palette "Undo change" /
+  "Redo change" — no toolbar buttons (the user's call). Each tab has its own `Tab.history`;
+  one ACTION = one step, however many rows: cell edit (`commit_cell_edit`), paste, add row,
+  Save row, duplicate, − / Delete (mark, take back, remove added rows, discard the new row).
+  - **Snapshots, not inverse ops**: a step is the tab's whole staged-change state
+    (`EditState`: `pending`, `edited_cells`, `deleted_rows`, `new_row_idx`, the added rows,
+    and only the CHANGED cells of the loaded rows — the rest equal `orig_rows`). The actions
+    keep several structures in step (added rows ↔ INSERTs by position, marks ↔ statements);
+    putting all of them back at once can't desync them. Undo stack holds the BEFORE state,
+    redo the AFTER; both keep the cursor + selection anchor from before AND after (undo
+    lands on the action's spot, redo on its result, e.g. the selected copies).
+  - **`Workspace::undoable(tab, label, cx, |this, cx| …)`** wraps each entry point's body:
+    stages an open cell edit first (its own step), snapshots, runs, and records only if the
+    state CHANGED — so refusals / no-ops leave nothing, and any recorded step clears redo.
+    `History.recording` makes a nested wrapped call part of the outer step. A new entry point
+    that changes staged state must go through it (or undo will skip over its change).
+  - **Forgotten with the rows**: `run_sql`'s success (every new result), `start_query`
+    (Refresh / Run / sort / page clear `pending` there) and Apply's success. A failed or
+    stopped Apply keeps it (the edits are staged again). Refused while the tab runs.
+  - **Bindings**: on `"skimrow && !Input && !Terminal"` — NOT context-less, which would
+    outrank the inputs' own `ctrl-z`/`ctrl-y` (`Input` binds them; `!` checks the WHOLE focus
+    path), and the terminal keeps Ctrl+Z (suspend) / Ctrl+Y (yank). vim Ctrl+R vs Refresh's
+    context-less `ctrl-r`: a context-less binding ranks as deep as the focused element, so the
+    redo is bound AT the grid's focused element (`"Grid && vim > DataTable"`) and LATER — a tie
+    the later one wins; Refresh keeps F5 there. `keynav::tests::undo_keys_resolve_by_focus`
+    checks the resolution per focus with `Keymap::bindings_for_input`.
 - The per-tab toolbar (`render_tab_body`): Run toggles to a red Stop while the tab is
   `running`; `+`/duplicate/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
   editable result; duplicate and `-` need a selected row — its glyph is red only when enabled,
@@ -664,7 +693,7 @@ The WSL host can run Windows exes directly:
   it keeping filter + sort: a Table tab REBUILDS from its WHERE / ORDER BY boxes (as Run
   does — `base_sql` predates a header sort, which only `run_sql`s), a Query tab re-runs
   `base_sql` under its header sort. (`render_center` = tab strip + active tab body |
-  welcome pane.) Groups, divided by 1px rules: Run + Apply ✓ / Revert ↶ (enabled with staged
+  welcome pane.) Groups, divided by 1px rules: Run + Apply ✓ (enabled with staged
   changes) | row actions | pager (Table tabs) | Explain / Explain Analyze / Export + ▾ /
   Copy (/ Format) as ICON buttons, then the staged-changes and transaction badges. Its bg is
   `c.center` (Zed's toolbar = editor color) so the active tab chip runs on into it. Toolbar
@@ -697,11 +726,11 @@ The WSL host can run Windows exes directly:
   disabled while running. **No second run while one is on** (the user's call — it would only
   queue behind the first on the tab's connection): `query.rs::refuse_if_running` guards the
   USER entry points (`run_active_tab` / Ctrl+Enter, `explain_active`, `reload_data`,
-  `apply_where` (filter Enter / ×), `toggle_sort`, `go_page`, `cancel_pending`) with a status
+  `apply_where` (filter Enter / ×), `toggle_sort`, `go_page`, undo / redo) with a status
   hint ("Query running — Stop it first"); Refresh / Explain buttons are disabled. NOT in
   `begin_run`: `with_table_pk` → `start_query` and Apply → reload chain through it.
   **Apply locks the tab like a run** (`edit.rs::apply_pending`: `Busy::Applying(n)`, OverData
-  loader, editing / +/- / Apply / Revert locked). `Tab.applying` keeps a copy of the batch:
+  loader, editing / +/- / Apply / undo locked). `Tab.applying` keeps a copy of the batch:
   Stop (`cancel_tab`) stages it again AT ONCE (the cancel rolls the transaction back); a late
   `Ok` after Stop (the COMMIT beat the cancel) clears the staged edits and reloads — applied
   edits must never stay staged to be sent twice. The cancel dialog words itself per kind
@@ -1045,7 +1074,7 @@ The WSL host can run Windows exes directly:
     `"Grid"`) pass `Some("Grid")` / `Some("Grid vim")` so the lookup finds them without focus
     (under vim Ctrl+D pages → no key shown for duplicate). Chosen chords (Zed / DataGrip /
     pgAdmin, avoiding the editor's own): Ctrl+N new query, Ctrl+. Stop (the editor's
-    code-actions chord — handed on when nothing runs), Ctrl+Alt+Z revert, Ctrl+R / F5
+    code-actions chord — handed on when nothing runs), Ctrl+R / F5
     refresh, F7 / Shift+F7 explain, Alt+Home/PgUp/PgDn/End pager (`page_key` obeys
     `tabs::page_moves`, the buttons' rule), Ctrl+Shift+S export, Ctrl+Alt+C copy TSV,
     Ctrl+Shift+I format (Zed's; takes over gpui-component's debug-build inspector),

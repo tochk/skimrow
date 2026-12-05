@@ -497,6 +497,7 @@ impl Workspace {
             tab.pending.clear();
             tab.edited_cells.clear();
             tab.deleted_rows.clear();
+            tab.history.clear();
             tab.plan = None;
         }
         // The cell cursor is deliberately left alone: `run_sql` clamps it to the
@@ -634,6 +635,8 @@ impl Workspace {
                         tab.headers = headers.clone();
                         tab.rows = rows.clone();
                         tab.orig_rows = rows.clone();
+                        // Undo steps describe the rows that were here.
+                        tab.history.clear();
                         tab.first_row = first_row;
                         // Fresh rows just landed: keep the cell cursor where it
                         // was, clamped to the new result (none if it is empty).

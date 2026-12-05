@@ -69,8 +69,9 @@ actions!(
         GridPasteCell,
         GridAddRow,
         GridRemoveRows,
+        UndoEdit,
+        RedoEdit,
         NewQueryTab,
-        RevertEdits,
         RefreshData,
         ExplainQuery,
         ExplainAnalyze,
@@ -155,6 +156,11 @@ pub fn bind_nav_keys(cx: &mut App) {
     const GRID_VIM: Option<&str> = Some("Grid && vim");
     const TREE: Option<&str> = Some("SchemaTree");
     const TREE_VIM: Option<&str> = Some("SchemaTree && vim");
+    // Undo / redo of the active tab's staged changes: anywhere but a text
+    // field, which undoes its own typing, and the terminal (Ctrl+Z suspends,
+    // Ctrl+Y yanks there). On the root, not context-less: that would outrank
+    // the inputs' own bindings.
+    const EDITS: Option<&str> = Some("skimrow && !Input && !Terminal");
 
     let mut keys = vec![
         // Panes, tabs, apply. Handled on the workspace root, which hands them
@@ -213,6 +219,7 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("tab", GridNextCell, GRID_EDIT_TABLE),
         KeyBinding::new("shift-tab", GridPrevCell, GRID_EDIT_TABLE),
         // Grid, vim navigation (settings toggle).
+        KeyBinding::new("u", UndoEdit, GRID_VIM),
         KeyBinding::new("h", GridLeft, GRID_VIM),
         KeyBinding::new("j", GridDown, GRID_VIM),
         KeyBinding::new("k", GridUp, GRID_VIM),
@@ -264,7 +271,6 @@ pub fn bind_nav_keys(cx: &mut App) {
         // After F5, so tooltips show this one.
         KeyBinding::new(primary!("r"), RefreshData, None),
         KeyBinding::new(primary!("n"), NewQueryTab, None),
-        KeyBinding::new(primary!("alt-z"), RevertEdits, None),
         KeyBinding::new(primary!("shift-s"), ExportResult, None),
         KeyBinding::new(primary!("alt-c"), CopyResult, None),
         // Zed's Format chord (it takes over gpui-component's debug-build
@@ -274,6 +280,29 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-m"), ToggleMessages, None),
         KeyBinding::new(primary!("shift-r"), RefreshSchemas, None),
     ]);
+    // Undo / redo, per OS (the platform's own redo last: the one a menu or
+    // tooltip would show).
+    if cfg!(target_os = "macos") {
+        keys.extend([
+            KeyBinding::new("cmd-z", UndoEdit, EDITS),
+            KeyBinding::new("cmd-shift-z", RedoEdit, EDITS),
+        ]);
+    } else {
+        keys.extend([
+            KeyBinding::new("ctrl-z", UndoEdit, EDITS),
+            KeyBinding::new("ctrl-shift-z", RedoEdit, EDITS),
+            KeyBinding::new("ctrl-y", RedoEdit, EDITS),
+        ]);
+    }
+    // vim's redo. Ctrl+R off macOS is also Refresh, bound with no context,
+    // which ranks as deep as the focused element: so this is bound AT the
+    // grid's focused element (the widget's `DataTable`) and after it — a tie,
+    // the later binding wins. Refresh keeps F5 there.
+    keys.push(KeyBinding::new(
+        "ctrl-r",
+        RedoEdit,
+        Some("Grid && vim > DataTable"),
+    ));
     // Grid cell clipboard + duplicate row (DataGrip's clone-row chord), per OS:
     // the row menu shows each action's LAST-bound keys, and `cmd` off macOS is
     // the Windows / Super key. Off macOS Ctrl+D stays vim's half page down.
@@ -385,8 +414,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Format SQL", "Ctrl+Shift+I"),
             ("Explain / Explain Analyze", "F7 / Shift+F7"),
             ("Apply staged changes", "Ctrl+S"),
-            ("Revert staged changes", "Ctrl+Alt+Z"),
-            ("Refresh data", "Ctrl+R / F5"),
+            ("Refresh data (drops staged changes)", "Ctrl+R / F5"),
             (
                 "First / previous / next / last page",
                 "Alt+Home / PgUp / PgDn / End",
@@ -417,6 +445,11 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
                 "Delete (Cmd+Backspace on macOS)",
             ),
             ("Row menu: remove, duplicate, copy, paste", "Right click"),
+            ("Undo staged change", "Ctrl+Z"),
+            (
+                "Redo staged change",
+                "Ctrl+Y / Ctrl+Shift+Z (Cmd+Shift+Z on macOS)",
+            ),
         ],
     ),
     (
@@ -454,6 +487,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Edit cell", "i"),
             ("Copy cell", "y"),
             ("Paste into cell", "p"),
+            ("Undo / redo staged change", "u / Ctrl+R"),
             ("Tree filter", "/"),
         ],
     ),
@@ -1035,18 +1069,6 @@ impl Workspace {
         }
     }
 
-    /// The toolbar's ↶ from the keyboard: only with something staged — with
-    /// nothing, it would just reload the rows.
-    pub(super) fn revert_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self
-            .active_tab()
-            .filter(|t| !t.pending.is_empty())
-            .map(|t| t.id)
-        {
-            self.cancel_pending(id, cx);
-        }
-    }
-
     /// The toolbar's Refresh from the keyboard (a tab that has run something).
     pub(super) fn refresh_active(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self
@@ -1300,11 +1322,10 @@ mod tests {
                     let shown = shown_key(window, action, "Grid");
                     assert_eq!(shown, Some(spelled(keys)), "{}", action.name());
                 }
-                let global: [(&dyn gpui::Action, &str); 18] = [
+                let global: [(&dyn gpui::Action, &str); 17] = [
                     (&NewQueryTab, primary!("n")),
                     (&CloseTab, primary!("w")),
                     (&ApplyEdits, primary!("s")),
-                    (&RevertEdits, primary!("alt-z")),
                     (&RefreshData, primary!("r")),
                     (&ExplainQuery, "f7"),
                     (&ExplainAnalyze, "shift-f7"),
@@ -1387,8 +1408,7 @@ mod tests {
             .unwrap();
     }
 
-    /// The keys for the toolbar's add / revert / new-tab buttons reach them;
-    /// revert only with something staged (with nothing it would reload).
+    /// The keys for the toolbar's add / new-tab buttons reach them.
     #[gpui::test]
     fn toolbar_keys_reach_their_buttons(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
@@ -1406,33 +1426,101 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |ws, window, cx| {
+            .update(cx, |ws, _, _| {
                 assert_eq!(ws.tabs.len(), 2);
                 assert_eq!(ws.tabs[0].new_row_idx, Some(2));
-                ws.activate_tab(0, window, cx);
-                let id = ws.active_id().unwrap();
-                ws.tab_mut(id).unwrap().last_sql = Some("SELECT 1".into());
-                // Nothing staged: no reload either.
-                window.dispatch_action(Box::new(RevertEdits), cx);
+            })
+            .unwrap();
+    }
+
+    /// The action `keys` runs with `contexts` focused (root first), as gpui
+    /// resolves it: the first of the matching bindings by precedence.
+    fn action_for(cx: &App, keys: &'static str, contexts: &[&str]) -> Option<String> {
+        let stack: Vec<gpui::KeyContext> = contexts
+            .iter()
+            .map(|c| gpui::KeyContext::parse(c).unwrap())
+            .collect();
+        let input = [gpui::Keystroke::parse(keys).unwrap()];
+        let (bindings, _) = cx
+            .key_bindings()
+            .borrow()
+            .bindings_for_input(&input, &stack);
+        bindings.first().map(|b| b.action().name().to_string())
+    }
+
+    /// Undo / redo reach the tab's history from the grid or the tree, but
+    /// not from a text field (its own typing) or the terminal (shell keys);
+    /// vim's Ctrl+R redoes in the grid and still refreshes elsewhere.
+    #[gpui::test]
+    fn undo_keys_resolve_by_focus(cx: &mut TestAppContext) {
+        new_workspace(cx);
+        cx.update(bind_nav_keys);
+        cx.update(|cx| {
+            let undo = primary!("z");
+            let grid = ["skimrow", "Grid", "DataTable"];
+            let vim_grid = ["skimrow", "Grid vim", "DataTable"];
+            let tree = ["skimrow", "SchemaTree vim", "Tree"];
+            let input = ["skimrow", "Grid", "Input"];
+            let terminal = ["skimrow", "Terminal ctrl_clipboard"];
+            let ours = |a: &str| Some(format!("skimrow::{a}"));
+            assert_eq!(action_for(cx, undo, &grid), ours("UndoEdit"));
+            assert_eq!(action_for(cx, undo, &tree), ours("UndoEdit"));
+            assert_ne!(action_for(cx, undo, &input), ours("UndoEdit"));
+            assert_eq!(action_for(cx, undo, &terminal), None);
+            assert_eq!(action_for(cx, "u", &vim_grid), ours("UndoEdit"));
+            assert_eq!(action_for(cx, "u", &grid), None);
+            assert_eq!(action_for(cx, "ctrl-r", &vim_grid), ours("RedoEdit"));
+            let redo = if cfg!(target_os = "macos") {
+                "cmd-shift-z"
+            } else {
+                assert_eq!(action_for(cx, "ctrl-y", &grid), ours("RedoEdit"));
+                assert_eq!(action_for(cx, "ctrl-shift-z", &input), None);
+                assert_eq!(action_for(cx, "ctrl-r", &grid), ours("RefreshData"));
+                assert_eq!(action_for(cx, "ctrl-r", &tree), ours("RefreshData"));
+                "ctrl-shift-z"
+            };
+            assert_eq!(action_for(cx, redo, &grid), ours("RedoEdit"));
+            assert_eq!(action_for(cx, redo, &terminal), None);
+        });
+    }
+
+    /// The keys act on the active tab's staged changes — not behind a dialog.
+    #[gpui::test]
+    fn undo_keys_reach_the_active_tab(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.set_cursor(id, 0, 0, cx);
+                ws.delete_current_row(id, cx);
+                // The connections dialog a fresh workspace opens is still up.
+                window.dispatch_action(Box::new(UndoEdit), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                // Still add_row's word: Revert didn't run (it would reload).
-                assert!(ws.status.starts_with("New row"), "{}", ws.status);
                 let id = ws.active_id().unwrap();
-                ws.tab_mut(id).unwrap().pending.push(RowEdit::Delete {
-                    pk: vec![("id".into(), CellValue::Text("1".into()))],
-                });
-                window.dispatch_action(Box::new(RevertEdits), cx);
+                assert_eq!(ws.tab(id).unwrap().pending.len(), 1, "dialog up");
+                ws.close_modal(cx);
+                window.dispatch_action(Box::new(UndoEdit), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let id = ws.active_id().unwrap();
+                assert!(ws.tab(id).unwrap().pending.is_empty());
+                window.dispatch_action(Box::new(RedoEdit), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, _, _| {
-                assert!(ws.tabs[0].pending.is_empty());
-                assert!(!ws.status.starts_with("New row"), "{}", ws.status);
+                let id = ws.active_id().unwrap();
+                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
             })
             .unwrap();
     }

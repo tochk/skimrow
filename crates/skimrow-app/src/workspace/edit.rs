@@ -158,13 +158,32 @@ pub(super) fn duplicate_label(tab: &Tab) -> String {
     }
 }
 
+/// An undo step's name for a change to result column `col`: `edit of "name"`.
+fn cell_step(tab: &Tab, what: &str, col: usize) -> String {
+    match tab.headers.get(col) {
+        Some(name) => format!("{what} \"{name}\""),
+        None => what.to_string(),
+    }
+}
+
+/// An undo step's name for − on the selection: what it does to those rows.
+fn removal_step(tab: &Tab) -> String {
+    match selected_rows(tab) {
+        Some(rows) if rows.clone().all(|r| tab.deleted_rows.contains(&r)) => match rows.count() {
+            1 => "restore row".into(),
+            n => format!("restore {n} rows"),
+        },
+        _ => remove_rows_label(tab).to_lowercase(),
+    }
+}
+
 /// "1 row" / "3 rows".
 fn rows_n(n: usize) -> String {
     format!("{n} row{}", if n == 1 { "" } else { "s" })
 }
 
 /// "1 change" / "3 changes".
-fn changes(n: usize) -> String {
+pub(super) fn changes(n: usize) -> String {
     format!("{n} change{}", if n == 1 { "" } else { "s" })
 }
 
@@ -414,7 +433,12 @@ impl Workspace {
         } else {
             CellValue::Text(text)
         };
-        self.set_cell_value(tab_id, row, col, value, cx);
+        let step = self
+            .tab(tab_id)
+            .map_or_else(String::new, |t| cell_step(t, "edit of", col));
+        self.undoable(tab_id, step, cx, |this, cx| {
+            this.set_cell_value(tab_id, row, col, value, cx)
+        });
     }
 
     /// Put `value` into cell `(row, col)` the way a finished edit does: the
@@ -530,6 +554,12 @@ impl Workspace {
     /// Append a blank editable row; cells are filled by double-clicking. One at
     /// a time: with a new row still open, this goes back to it.
     pub(super) fn add_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.undoable(tab_id, "new row", cx, |this, cx| {
+            this.add_blank_row(tab_id, cx)
+        });
+    }
+
+    fn add_blank_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(idx) = self.tab(tab_id).and_then(|t| t.new_row_idx) {
             self.status = "Fill the new row, then Save row (or discard it with −)".into();
             self.set_cursor_row(tab_id, idx, cx);
@@ -557,6 +587,12 @@ impl Workspace {
 
     /// Stage an INSERT from the new row's filled (non-null) columns.
     pub(super) fn save_new_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.undoable(tab_id, "save row", cx, |this, cx| {
+            this.stage_new_row(tab_id, cx)
+        });
+    }
+
+    fn stage_new_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let (target, values) = {
             let Some(tab) = self.tab(tab_id) else { return };
             let (Some(idx), Some(target)) = (tab.new_row_idx, tab.edit_target.clone()) else {
@@ -593,9 +629,13 @@ impl Workspace {
         if self.refuse_if_running(tab_id, cx) {
             return;
         }
-        if self.active_id() == Some(tab_id) {
-            self.commit_cell_edit(cx);
-        }
+        let step = self
+            .tab(tab_id)
+            .map_or_else(String::new, |t| duplicate_label(t).to_lowercase());
+        self.undoable(tab_id, step, cx, |this, cx| this.duplicate_rows(tab_id, cx));
+    }
+
+    fn duplicate_rows(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let prepared = self.tab(tab_id).and_then(|tab| {
             let target = tab.edit_target.clone()?;
             let (_, col) = tab.cursor?;
@@ -712,20 +752,30 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.set_cell_value(tab_id, row, col, pasted_value(text), cx);
+        let step = self
+            .tab(tab_id)
+            .map_or_else(String::new, |t| cell_step(t, "paste into", col));
+        self.undoable(tab_id, step, cx, |this, cx| {
+            this.set_cell_value(tab_id, row, col, pasted_value(text), cx)
+        });
     }
 
     /// − on the selection: the cursor's row (`delete_row`), or every row of a
     /// Shift selection (`delete_rows`).
     pub(super) fn delete_current_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(rows) = self.tab(tab_id).and_then(selected_rows) else {
+        let Some((rows, step)) = self
+            .tab(tab_id)
+            .and_then(|t| Some((selected_rows(t)?, removal_step(t))))
+        else {
             return;
         };
-        if rows.start() == rows.end() {
-            self.delete_row(tab_id, *rows.start(), cx);
-        } else {
-            self.delete_rows(tab_id, rows, cx);
-        }
+        self.undoable(tab_id, step, cx, |this, cx| {
+            if rows.start() == rows.end() {
+                this.delete_row(tab_id, *rows.start(), cx);
+            } else {
+                this.delete_rows(tab_id, rows, cx);
+            }
+        });
     }
 
     /// Several rows at once. When every one of them is staged for deletion,
@@ -1002,27 +1052,6 @@ impl Workspace {
         self.apply_pending(tab_id, cx);
     }
 
-    pub(super) fn cancel_pending(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if self.refuse_if_running(tab_id, cx) {
-            return;
-        }
-        let reload = {
-            let Some(tab) = self.tab_mut(tab_id) else {
-                return;
-            };
-            tab.pending.clear();
-            tab.edited_cells.clear();
-            tab.deleted_rows.clear();
-            tab.last_sql.clone()
-        };
-        self.status = "Edits discarded".into();
-        // Discard optimistic in-grid changes by reloading the original rows.
-        if let Some(s) = reload {
-            self.run_sql(tab_id, s, cx);
-        }
-        cx.notify();
-    }
-
     /// Execute a tab's staged edits in a single transaction, then reload it:
     /// the same query again, so its filter, sort and page stay. The tab is
     /// locked like a run meanwhile (loader over the grid, no editing); Stop
@@ -1085,6 +1114,7 @@ impl Workspace {
                         }
                         tab.edited_cells.clear();
                         tab.deleted_rows.clear();
+                        tab.history.clear();
                         // Rows came or went: the pager's count is stale.
                         if edits.iter().any(|e| !matches!(e, RowEdit::Update { .. })) {
                             tab.total_rows = None;

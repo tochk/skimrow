@@ -54,7 +54,7 @@ impl EditTarget {
 }
 
 /// One staged row change.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowEdit {
     /// Set `set` columns on the row identified by `pk`.
     Update {
