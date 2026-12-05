@@ -39,6 +39,9 @@ crates/
                  tabs.rs    tab accessors/lifecycle + table_query/apply_where
                  tree.rs    schema sidebar: `SchemaTree` (all tree state, incl.
                             reset()), model types, pure build/sync fns, loaders
+                 files.rs   the sidebar's Files view (the connection's folder
+                            as a lazy tree) + File tabs: load / save, and the
+                            unsaved-changes question (`ask_unsaved`)
                  query.rs   run/explain/sort/format, `QueryLog`, `drain_query`
                  session.rs per-connection saved tabs: snapshot/restore/debounced
                             save + the `store` disk shim (in-memory under test)
@@ -917,7 +920,7 @@ The WSL host can run Windows exes directly:
 
 - **Saved tabs per connection** (`workspace/session.rs`, `skimrow-config/src/tabs.rs`).
   Each connection's tab set — order, active index, and per tab: title + kind +
-  (Query: editor SQL) / (Table: schema, relation, WHERE, ORDER BY) — is written to
+  (Query: editor SQL) / (Table: schema, relation, WHERE, ORDER BY) / (File: path) — is written to
   `<config>/skimrow/tabs/<conn id>.json` (`"version": 1`, temp file + rename) and
   reopened on the next connect to it, so it survives both a restart and an
   A→B→A switch. Rows, cursor, widths and staged edits are NOT stored.
@@ -959,6 +962,81 @@ The WSL host can run Windows exes directly:
     fields from it). Off = no restore, no save, files left alone.
   - All disk I/O goes through `session::store`, which is a thread-local map under
     `#[cfg(test)]` — tests must never touch the dev machine's config dir.
+
+- **Files view + File tabs** (`workspace/files.rs`, the user's ask). Each connection has a
+  folder: `ConnectionEntry.folder` (empty = none; also a Folder row + Browse in the
+  connection form), the env connection one in memory (`Workspace.env_folder`, seeded from
+  `SKIMROW_FOLDER`); `conn_folder()` looks it up by `conn_key`, so Files works while a
+  connect is under way or failed. The sidebar's view switch (`SidebarView`, not persisted)
+  sits under its header; the schema Refresh button shows only on Schema. **Opening Files
+  with no folder chosen asks for one** (`show_sidebar` → `choose_folder` → the OS folder
+  dialog, `prompt_for_paths`); cancelled, the pane offers "Open folder…". Linux needs the
+  xdg-desktop-portal for that dialog — Xvfb has none, so there it only reports the error
+  in the status bar (drive it with `SKIMROW_FOLDER` + the env connection instead).
+  - Tree = the same gpui-component `Tree` widget as the schema tree, but its toggles come
+    from `TreeEvent::{Expanded, Collapsed}` (gpui-component 0.8 emits them; the schema tree
+    predates that and still diffs shared item state). Directories are listed lazily on
+    `background_spawn` (`list_dir`: directories first, `.git`/`.hg`/`.svn`/`.DS_Store`/
+    `Thumbs.db` hidden, symlinks as their target) and re-listed on expand, Refresh, showing
+    the view, window activation and watcher events (below). `files.gen` drops a listing for an older
+    root; `render` calls `sync_file_root` while Files shows, which resets the tree when
+    the connection's folder changes. An unlisted directory gets a disabled "loading…"
+    child so it has a chevron (`is_folder` = has children); a failed listing a retry row.
+  - Keys: the wrapper div is `"FileTree"` (bindings mirror `"SchemaTree"`'s, minus the
+    filter box's); the widget's own `"Tree"` context is SHARED by both trees, so the Tree*
+    handlers dispatch on `Workspace.sidebar`. Ctrl+Shift+B = `FocusFiles` (Ctrl+Shift+E is
+    Scratch; Cmd+Shift+F is the editor's Replace on macOS), Ctrl+1 switches back to Schema.
+    A click on a file opens it and keeps the keyboard in the tree, double click / Enter
+    goes into its editor; activating a File tab reveals its row (`reveal_file`).
+  - File tabs: `TabKind::File { path, sql }` + `Tab.doc: FileDoc`. Read off the UI thread
+    (`load_file`; `set_value` needs the window, hence `spawn_in` / `update_in`); `\r\n` and a
+    UTF-8 BOM are taken out for the editor and put back on save (`FileText` /
+    `encode_text`); non-UTF-8 or bigger than `Settings.max_file_mb` (default 8, stepper over
+    `util::FILE_SIZE_STEPS`) is refused — the tab closes, the status says why.
+    Dirty = editor text != `doc.saved`, compared on every Change (undo back = clean; the
+    chip shows the blue dot). `.sql` = a Query tab plus Save; anything else gets only Save
+    (Run / Explain / Format refuse it: `Tab::runs_sql`). **Ctrl+S saves a dirty file,
+    else applies staged edits** (one action, `apply_active`, so the Save button's tooltip
+    shows `ApplyEdits`' key). The tree menu's "Run file" runs the whole text, after the
+    read if needed (`doc.run_on_load`).
+  - **Unsaved changes are asked about** (`ask_unsaved(ids, AfterUnsaved)` →
+    `Modal::ConfirmUnsaved`, Save / Don't save / Cancel; `Workspace.unsaved` holds the
+    tabs + the step, dropped by `render` once the dialog is gone — Esc / backdrop =
+    Cancel). Wired into every close path: `close_tab` / others / right / all (internal,
+    no-questions removal = `remove_tabs`), `switch_connection` (→ `switch_connection_now`
+    once answered), `on_window_should_close` (returns false while asking) and the Linux
+    title-bar × (`request_close_window` → `close_window_now`, which does what the close
+    hooks did, then `remove_window`). Not covered: macOS Cmd+Q (`on_app_quit` can't veto)
+    and Restart to update (its dialog lists "unsaved file changes" via `unsaved_work`).
+  - **Watcher** (`FsWatch`, `notify` 8 — the version gpui-component already pulls in): the
+    directories the tree SHOWS (`open_dirs`) + each open file's directory, NON-recursively
+    (`sync_watches`, called when listings land, on collapse, tab open / close / restore).
+    Recursive would mean an inotify watch per directory of a possibly huge folder.
+    Events are filtered on the watcher thread: `Access` and metadata-only ones are dropped —
+    inotify's mask has OPEN, so without that our own `read_dir` / file reads would echo
+    back forever. The rest go through a flume channel and are gathered for `WATCH_SETTLE`
+    (150ms; an editor's save is several events) before `disk_changed`: shown directories
+    among the paths (or holding them) are re-listed, open files among them re-read
+    (`check_files(force)`). `FsWatch::ours` maps an event path back to ours, also from a
+    watched directory's canonical form (macOS FSEvents reports `/private/tmp` for `/tmp`).
+    A re-read file is taken in when the tab has no unsaved edits ("reloaded" in the
+    status); with edits they're kept and the toolbar shows an amber **Changed on disk** +
+    Reload (`doc.disk_changed`; Save writes ours over it). Deleted = **Deleted on disk**
+    (`doc.missing`; Save / Ctrl+S write it again — `file_needs_save`). Our own save echoes
+    back as an event; the re-read text equals `doc.saved`, so nothing happens. Window
+    activation runs `recheck_disk` (a watcher can miss events, e.g. network drives), which
+    skips files whose `FileStat` (mtime + size) is unchanged.
+    **Never started under test** (`#[cfg(not(test))]` in `Workspace::new`): its events come
+    from another thread, which the test scheduler aborts on. Tests call `disk_changed` with
+    paths themselves; `watcher_names_events_our_way` is a plain `#[test]` with a real
+    watcher. On Xvfb inotify works — verify live by writing files under the folder.
+    Under lavapipe a focused editor's cursor blink alone costs ~40-80% CPU (full software
+    repaints) — not the watcher; check with `top` before suspecting an event loop.
+  - `restore_session` KEEPS File tabs open before it ran (opened while connecting; they
+    may be dirty) and puts them after the restored set; other tabs are replaced as before.
+  - Tests write real files only under `std::env::temp_dir()`; the folder dialog is answered
+    with `cx.simulate_path_prompt_response`. An editor's Change reaches the workspace after
+    the update that typed — check dirtiness in the NEXT `window.update`.
 
 - **Keyboard navigation** (`workspace/keynav.rs`; bindings in `bind_nav_keys`, called
   from `main.rs` AFTER `gpui_component::init`; every handler is on the workspace

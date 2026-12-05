@@ -7163,6 +7163,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "lsp-types",
+ "notify",
  "portable-pty",
  "serde_json",
  "skimrow-config",

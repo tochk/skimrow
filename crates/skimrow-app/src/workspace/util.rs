@@ -592,12 +592,21 @@ pub(crate) const CONNECT_TIMEOUT_STEPS: &[u64] = &[0, 5, 10, 15, 30, 60, 120, 30
 /// The stepper's neighbours of `secs` (which a hand-edited settings.json may
 /// have put between steps): the step below and the step above, if any.
 pub(crate) fn timeout_steps(secs: u64) -> (Option<u64>, Option<u64>) {
-    let less = CONNECT_TIMEOUT_STEPS
-        .iter()
-        .rev()
-        .find(|&&s| s < secs)
-        .copied();
-    let more = CONNECT_TIMEOUT_STEPS.iter().find(|&&s| s > secs).copied();
+    steps_around(CONNECT_TIMEOUT_STEPS, secs)
+}
+
+/// The values Settings' largest-file stepper walks through (MB).
+pub(crate) const FILE_SIZE_STEPS: &[u64] = &[1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+
+/// `timeout_steps` for the largest-file stepper.
+pub(crate) fn file_size_steps(mb: u64) -> (Option<u64>, Option<u64>) {
+    steps_around(FILE_SIZE_STEPS, mb)
+}
+
+/// The step below `value` and the step above it in `steps` (sorted), if any.
+fn steps_around(steps: &[u64], value: u64) -> (Option<u64>, Option<u64>) {
+    let less = steps.iter().rev().find(|&&s| s < value).copied();
+    let more = steps.iter().find(|&&s| s > value).copied();
     (less, more)
 }
 
@@ -772,6 +781,10 @@ mod tests {
         assert_eq!(timeout_steps(600), (Some(300), None));
         // Hand-edited between two steps: its neighbours.
         assert_eq!(timeout_steps(45), (Some(30), Some(60)));
+        assert_eq!(file_size_steps(8), (Some(4), Some(16)));
+        assert_eq!(file_size_steps(1), (None, Some(2)));
+        assert_eq!(file_size_steps(512), (Some(256), None));
+        assert_eq!(file_size_steps(10), (Some(8), Some(16)));
     }
 
     #[test]

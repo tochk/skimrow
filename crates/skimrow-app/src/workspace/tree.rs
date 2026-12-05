@@ -756,6 +756,10 @@ impl Workspace {
     /// Enter on the tree: open the selected relation in a tab and hand the
     /// keyboard to its grid.
     pub(super) fn open_selected_tree_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter on the file tree (the widget's `"Tree"` context is shared).
+        if self.sidebar == SidebarView::Files {
+            return self.open_selected_file(window, cx);
+        }
         let Some(id) = self
             .tree
             .state

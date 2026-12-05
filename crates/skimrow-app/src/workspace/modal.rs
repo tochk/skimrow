@@ -32,6 +32,9 @@ pub(super) enum Modal {
     /// "Restart to update?" — restarting would lose staged edits, an open
     /// transaction or a running query (`Workspace::unsaved_work`).
     ConfirmRestart,
+    /// "Save changes to …?" — before a step drops File tabs with unsaved
+    /// changes (`Workspace::unsaved` holds the tabs and the step).
+    ConfirmUnsaved,
 }
 
 /// Dialog focus bookkeeping (see the module docs).

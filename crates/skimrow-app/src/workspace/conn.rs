@@ -95,6 +95,10 @@ pub(super) struct ConnForm {
     /// A key file picked with Browse, for `render` to put in `ssh_key` (that
     /// needs the window).
     pub(super) pending_key: Option<String>,
+    /// The folder the sidebar's Files view shows; empty = none yet.
+    pub(super) folder: Entity<InputState>,
+    /// A folder picked with Browse, for `render` to put in `folder`.
+    pub(super) pending_folder: Option<String>,
     /// The id of the saved connection being edited; `None` = adding one.
     pub(super) editing: Option<String>,
     /// Why the last save was refused: a missing field, a bad parameter line,
@@ -163,6 +167,8 @@ impl ConnForm {
             ssh_key: input(window, cx, "empty: ~/.ssh/id_ed25519, id_ecdsa, id_rsa", ""),
             ssh_secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             pending_key: None,
+            folder: input(window, cx, "the Files view's folder (optional)", ""),
+            pending_folder: None,
             editing: None,
             error: None,
             applying: false,
@@ -192,6 +198,7 @@ impl ConnForm {
             params: Vec::new(),
             init_sql: String::new(),
             ssh: None,
+            folder: String::new(),
         };
         let e = entry.unwrap_or(&blank);
         let blank_ssh = SshEntry {
@@ -215,6 +222,7 @@ impl ConnForm {
             (&self.ssh_user, ssh.user.clone()),
             (&self.ssh_key, ssh.key_file.clone()),
             (&self.ssh_secret, String::new()),
+            (&self.folder, e.folder.clone()),
         ] {
             input.update(cx, |i, cx| i.set_value(value, window, cx));
         }
@@ -242,6 +250,7 @@ impl ConnForm {
         self.ssh = e.ssh.is_some();
         self.ssh_auth = ssh.auth;
         self.pending_key = None;
+        self.pending_folder = None;
         self.editing = entry.map(|e| e.id.clone());
         self.error = None;
         self.applying = false;
@@ -357,8 +366,27 @@ impl Workspace {
     }
 
     /// `key` is what the new connection's session files are keyed by (see
-    /// `Workspace::conn_key`).
+    /// `Workspace::conn_key`). Every tab closes, so unsaved file changes are
+    /// asked about first.
     pub(super) fn switch_connection(
+        &mut self,
+        cfg: ConnectionConfig,
+        key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let then = files::AfterUnsaved::Connect {
+            cfg: Box::new(cfg.clone()),
+            key: key.clone(),
+        };
+        if self.ask_unsaved(&all, then, cx) {
+            return;
+        }
+        self.switch_connection_now(cfg, key, cx);
+    }
+
+    /// `switch_connection`, once nothing unsaved is in the way.
+    pub(super) fn switch_connection_now(
         &mut self,
         cfg: ConnectionConfig,
         key: Option<String>,
@@ -375,7 +403,8 @@ impl Workspace {
             self.db.disconnect(old);
         }
         self.tree.reset(cx);
-        self.close_all_tabs(cx);
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.remove_tabs(&all, cx);
         self.cfg = Some(cfg.clone());
         if self.is_modal(Modal::Connections) {
             self.modal = None;
@@ -634,6 +663,7 @@ impl Workspace {
             params: param_lines(&params_text),
             init_sql,
             ssh,
+            folder: read(&self.form.folder),
         };
         let password = (!password.is_empty()).then_some(password);
         Ok((
@@ -1028,11 +1058,40 @@ impl Workspace {
         .detach();
     }
 
-    /// A key file picked with Browse goes into the form's field.
+    /// The connection form's folder Browse.
+    pub(super) fn browse_conn_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.form.pending_folder = Some(path.to_string_lossy().into_owned());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A key file / folder picked with Browse goes into the form's field.
     pub(super) fn flush_pending_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.form.pending_key.take() {
             self.form
                 .ssh_key
+                .update(cx, |i, cx| i.set_value(path, window, cx));
+        }
+        if let Some(path) = self.form.pending_folder.take() {
+            self.form
+                .folder
                 .update(cx, |i, cx| i.set_value(path, window, cx));
         }
     }
@@ -1091,6 +1150,7 @@ mod tests {
             params: Vec::new(),
             init_sql: String::new(),
             ssh: None,
+            folder: String::new(),
         }
     }
 

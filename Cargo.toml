@@ -27,6 +27,9 @@ gpui-component = { version = "0.8.1", features = ["tree-sitter-sql"] }
 alacritty_terminal = "0.25.1"
 flume = "0.12"
 portable-pty = "0.9"
+# The Files view's watcher (`workspace/files.rs`). Same version gpui-component
+# already pulls in.
+notify = "8.2.1"
 
 # Data layer
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
