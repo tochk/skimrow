@@ -5,7 +5,7 @@
 use gpui::{
     div, prelude::FluentBuilder as _, px, rgba, App, AppContext, ClickEvent, Context,
     DragMoveEvent, Entity, EntityId, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, SharedString,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui_component::{
@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use super::colors::{palette, Colors};
+use super::select::{Press, RowSel};
 use super::session;
 use super::Workspace;
 use crate::lsp::{self, LspSlot, SqlCompletion};
@@ -257,9 +258,14 @@ impl TableDelegate for ResultDelegate {
         self.columns[col_ix].clone()
     }
 
-    /// The rows of a Shift selection besides the cursor's get the fill the
-    /// widget paints under the cursor's row (the whole row, past the last
-    /// column too). A staged row change's tint on the cells still shows.
+    /// The selected rows besides the cursor's get the fill the widget paints
+    /// under the cursor's row (the whole row, past the last column too). It's
+    /// a child under the cells, not the row's background: the widget's hover
+    /// color replaces that on every row but its own selected one, so the row
+    /// under the pointer looked deselected. A staged row change's tint on the
+    /// cells still shows. Moving over a row with the button held carries on a
+    /// drag selection (`select.rs`) — also over the empty rows the widget draws
+    /// under the last one.
     fn render_tr(
         &mut self,
         row_ix: usize,
@@ -267,14 +273,34 @@ impl TableDelegate for ResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> gpui::Stateful<gpui::Div> {
         let tab_id = self.tab_id;
+        // The cursor's row is the widget's own selected row: it paints that one.
         let selected = self.ws.upgrade().is_some_and(|ws| {
-            ws.read(cx)
-                .tab(tab_id)
-                .is_some_and(|t| super::edit::in_multi_selection(t, row_ix))
+            ws.read(cx).tab(tab_id).is_some_and(|t| {
+                super::edit::in_multi_selection(t, row_ix)
+                    && t.cursor.is_none_or(|(r, _)| r != row_ix)
+            })
         });
+        let weak = self.ws.clone();
         div()
             .id(("row", row_ix))
-            .when(selected, |d| d.bg(selection_bg(cx)))
+            .when(selected, |d| {
+                // Opaque under the (translucent) selection color, so a stripe
+                // doesn't show through it: every selected row the same shade.
+                let base = gpui_component::ActiveTheme::theme(&**cx).tokens.table;
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(base)
+                        .child(div().size_full().bg(selection_bg(cx))),
+                )
+            })
+            .on_mouse_move(move |ev: &MouseMoveEvent, _, app| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    weak.update(app, |w, cx| w.row_drag_over(tab_id, row_ix, cx))
+                        .ok();
+                }
+            })
     }
 
     fn render_th(
@@ -447,17 +473,7 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Right,
                     right_click_cursor(&weak, tab_id, row_ix, None),
                 )
-                .on_click(move |ev: &ClickEvent, _window, app| {
-                    let shift = ev.modifiers().shift;
-                    weak.update(app, |w, cx| {
-                        if shift {
-                            w.extend_cursor_row(tab_id, row_ix, cx)
-                        } else {
-                            w.set_cursor_row(tab_id, row_ix, cx)
-                        }
-                    })
-                    .ok();
-                })
+                .on_mouse_down(MouseButton::Left, left_press(&weak, tab_id, row_ix, None))
                 .into_any_element();
         }
 
@@ -585,19 +601,19 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Right,
                     right_click_cursor(&weak, tab_id, row_ix, Some(col_ix)),
                 )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    left_press(&weak, tab_id, row_ix, Some(col_ix)),
+                )
+                // The press selected; a double click edits.
                 .on_click(move |ev: &ClickEvent, window, app| {
-                    let double = ev.click_count() >= 2;
-                    let shift = ev.modifiers().shift;
-                    weak.update(app, |w, cx| {
-                        if shift {
-                            w.extend_cursor(tab_id, row_ix, col_ix, cx);
-                        } else if double {
-                            w.begin_edit(tab_id, row_ix, col_ix, window, cx);
-                        } else {
-                            w.set_cursor(tab_id, row_ix, col_ix, cx);
-                        }
-                    })
-                    .ok();
+                    let m = ev.modifiers();
+                    if ev.click_count() >= 2 && !m.shift && !m.secondary(app) {
+                        weak.update(app, |w, cx| {
+                            w.begin_edit(tab_id, row_ix, col_ix, window, cx)
+                        })
+                        .ok();
+                    }
                 })
                 .into_any_element()
         } else {
@@ -613,17 +629,10 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Right,
                     right_click_cursor(&weak, tab_id, row_ix, Some(col_ix)),
                 )
-                .on_click(move |ev: &ClickEvent, _window, app| {
-                    let shift = ev.modifiers().shift;
-                    weak.update(app, |w, cx| {
-                        if shift {
-                            w.extend_cursor(tab_id, row_ix, col_ix, cx)
-                        } else {
-                            w.set_cursor(tab_id, row_ix, col_ix, cx)
-                        }
-                    })
-                    .ok();
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    left_press(&weak, tab_id, row_ix, Some(col_ix)),
+                )
                 .into_any_element()
         }
     }
@@ -691,6 +700,28 @@ fn right_click_cursor(
             }
         })
         .ok();
+    }
+}
+
+/// A left press on a cell (or the row-number gutter: `col` = None) selects its
+/// row, Explorer-style: plain, Shift = range, Ctrl / Cmd = toggle, both =
+/// range added; holding the button and moving selects the rows passed over
+/// (`Workspace::grid_press`).
+fn left_press(
+    ws: &WeakEntity<Workspace>,
+    tab_id: u64,
+    row: usize,
+    col: Option<usize>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let ws = ws.clone();
+    move |ev, _, app| {
+        let press = Press {
+            shift: ev.modifiers.shift,
+            ctrl: ev.modifiers.secondary(app),
+            clicks: ev.click_count,
+        };
+        ws.update(app, |w, cx| w.grid_press(tab_id, row, col, press, cx))
+            .ok();
     }
 }
 
@@ -920,10 +951,10 @@ pub(crate) struct Tab {
     /// its row; go through `Workspace::set_cursor` to keep the two (and the
     /// widget's row highlight) in step.
     pub(crate) cursor: Option<(usize, usize)>,
-    /// Where a Shift+click / Shift+arrow selection of several rows started:
-    /// the selection is every row from here to the cursor's
-    /// (`edit::selected_rows`). `None` = just the cursor's row.
-    pub(crate) sel_anchor: Option<usize>,
+    /// The selected rows: from an anchor (Shift+click / Shift+arrow, a drag)
+    /// to the cursor's row, plus the rows Ctrl+click picked
+    /// (`edit::selected_rows`, `select.rs`). Default = just the cursor's row.
+    pub(crate) sel: RowSel,
     /// The cell a right press landed on (`col` = None on the row-number
     /// gutter): the row menu's copy / paste act on it. A press inside a
     /// selection of several rows doesn't move the cursor — that would shrink
@@ -1188,6 +1219,9 @@ pub(crate) fn make_grid(
     cx.new(|cx| {
         TableState::new(ResultDelegate::new(weak, id), window, cx)
             .row_selectable(true)
+            // Shift / Ctrl clicks select our way (`select.rs`); the widget's own
+            // highlight would land on a row Ctrl+click just took out.
+            .select_on_modifier_click(false)
             // We keep our own cell cursor; the widget's whole-column selection
             // (its left/right keys, header clicks) would only fight it.
             .col_selectable(false)
@@ -1304,7 +1338,7 @@ impl Tab {
             editing_multi: false,
             current_row: None,
             cursor: None,
-            sel_anchor: None,
+            sel: RowSel::default(),
             menu_cell: None,
             cursor_on_load: false,
             new_row_idx: None,

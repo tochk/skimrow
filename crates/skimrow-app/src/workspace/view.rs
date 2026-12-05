@@ -5,8 +5,8 @@
 
 use super::*;
 use gpui::{
-    anchored, canvas, deferred, relative, Action, AnyElement, DragMoveEvent, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, WeakEntity,
+    anchored, canvas, deferred, relative, Action, AnyElement, DispatchPhase, DragMoveEvent,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, WeakEntity,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{IndentInline, OutdentInline};
@@ -3427,6 +3427,37 @@ impl Render for Workspace {
                     cx.listener(|this, _: &MouseDownEvent, _, cx| this.stop_autoscroll(cx)),
                 )
                 .child(autoscroll_marker(anchor, c));
+        }
+
+        // A drag selecting grid rows: its release and the pointer past the
+        // grid's edge are watched window-wide — not via the root's own
+        // listeners, which need the pointer over the window (a release outside
+        // it would leave the drag running).
+        if self.row_dragging() {
+            let ws = cx.weak_entity();
+            root = root.child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let moved = ws.clone();
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let held = e.pressed_button == Some(MouseButton::Left);
+                                moved
+                                    .update(cx, |this, cx| this.row_drag_move(e.position, held, cx))
+                                    .ok();
+                            }
+                        });
+                        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                ws.update(cx, |this, cx| this.end_row_drag(cx)).ok();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
         }
 
         // The tree's keyboard-opened context menu, anchored under its row.
