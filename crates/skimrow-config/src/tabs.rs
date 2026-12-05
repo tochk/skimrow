@@ -113,17 +113,9 @@ pub fn save_tabs(conn_id: &str, tabs: &SavedTabs) -> Result<()> {
     save_tabs_to(&path, tabs)
 }
 
-/// Written to a sibling temp file and renamed into place, so a crash mid-write
-/// can't leave a truncated file behind.
+/// Written atomically ([`crate::write_atomic`]).
 pub fn save_tabs_to(path: &Path, tabs: &SavedTabs) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(tabs)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    crate::write_atomic(path, &serde_json::to_string_pretty(tabs)?)
 }
 
 /// Path of a connection's own scratch query file.

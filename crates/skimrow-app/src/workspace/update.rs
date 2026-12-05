@@ -410,7 +410,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        save_window_geometry(window);
+        self.save_window_geometry(window);
         self.flush_session(cx);
         session::store::flush_scratch();
         self.update = UpdateState::Installing {

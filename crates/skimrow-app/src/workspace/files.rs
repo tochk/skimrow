@@ -1425,7 +1425,7 @@ impl Workspace {
     /// Close the window now: what the close paths keep (geometry, tabs,
     /// scratch, a downloaded update), then remove it.
     pub(super) fn close_window_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        super::save_window_geometry(window);
+        self.save_window_geometry(window);
         self.flush_session(cx);
         self.install_on_quit();
         session::store::flush_scratch();

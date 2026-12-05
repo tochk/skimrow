@@ -355,9 +355,7 @@ impl Workspace {
         if let Some(term) = &self.terminal {
             term.restyle(crate::terminal::TerminalStyle::from_theme(cx), cx);
         }
-        if let Err(e) = self.settings.save() {
-            self.status = format!("Theme set (disk write failed: {e})");
-        }
+        self.save_settings();
         cx.notify();
     }
 
