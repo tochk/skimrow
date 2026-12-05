@@ -1,8 +1,9 @@
-//! skimrow settings: a JSON file (Zed-style) of saved connections, theme, and
-//! keymap overrides, stored in the OS config directory.
+//! skimrow settings: a JSON file (Zed-style) of saved connections, theme and
+//! preferences, stored in the OS config directory, plus each connection's
+//! saved tabs and scratch query (`tabs.rs`).
 //!
-//! Passwords are intentionally not stored here — they come from the OS keychain
-//! (later) or an environment variable.
+//! Passwords are intentionally not stored here — they live in the OS keychain
+//! (`secret.rs`), or come from an environment variable for the dev connection.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -80,8 +81,6 @@ fn migrate_dir(old: &Path, new: &Path) -> std::io::Result<bool> {
 pub struct Settings {
     pub connections: Vec<ConnectionEntry>,
     pub theme: Theme,
-    /// Optional keybinding overrides: action name → key (e.g. "run" → "ctrl-enter").
-    pub keymap: Vec<KeyBindingEntry>,
     /// Last window geometry, restored on the next launch. `None` until the app
     /// has been closed once.
     pub window: Option<WindowState>,
@@ -140,7 +139,6 @@ impl Default for Settings {
         Self {
             connections: Vec::new(),
             theme: Theme::default(),
-            keymap: Vec::new(),
             window: None,
             esc_saves_edit: false,
             vim_navigation: false,
@@ -232,12 +230,6 @@ pub enum SshAuthKind {
     Agent,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KeyBindingEntry {
-    pub action: String,
-    pub key: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -285,20 +277,46 @@ impl Settings {
         config_dir().map(|d| d.join("settings.json"))
     }
 
-    /// Load settings from the default path, returning defaults if the file is
-    /// absent. Errors only on a present-but-invalid file.
-    pub fn load() -> Result<Self> {
+    /// Load the settings at startup: defaults when there is no file yet. A
+    /// file that can't be read or parsed (say, a typo in a hand edit) is NOT
+    /// left to be written over — it holds the saved connections: it is moved
+    /// aside (`settings.broken-<unix time>.json`) and the message says so,
+    /// for the app to show.
+    pub fn load_or_recover() -> (Self, Option<String>) {
         match Self::path() {
-            Some(p) if p.exists() => {
-                let mut settings = Self::load_from(&p)?;
+            Some(path) => Self::load_or_recover_from(&path),
+            None => (Self::default(), None),
+        }
+    }
+
+    /// [`Settings::load_or_recover`] from `path`.
+    pub fn load_or_recover_from(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match Self::load_from(path) {
+            Ok(mut settings) => {
                 // Connections saved before ids existed get one now, written
                 // back so the id (and the files keyed by it) stays stable.
                 if settings.ensure_conn_ids() {
-                    let _ = settings.save_to(&p);
+                    let _ = settings.save_to(path);
                 }
-                Ok(settings)
+                (settings, None)
             }
-            _ => Ok(Self::default()),
+            Err(e) => {
+                let notice = match set_aside(path) {
+                    Ok(kept) => format!(
+                        "Couldn't read the settings ({e:#}). They're kept in {}; \
+                         starting with the defaults.",
+                        kept.display()
+                    ),
+                    Err(moved) => format!(
+                        "Couldn't read the settings ({e:#}), nor keep a copy of them \
+                         ({moved}); starting with the defaults."
+                    ),
+                };
+                (Self::default(), Some(notice))
+            }
         }
     }
 
@@ -329,25 +347,44 @@ impl Settings {
         self.save_to(&path)
     }
 
+    /// Write the whole file (atomically: see [`write_atomic`]). The app has
+    /// ONE writer, its in-memory copy, which every change — the window's
+    /// geometry too — goes through; a second one would write back what it
+    /// read at some earlier point.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        write_atomic(path, &serde_json::to_string_pretty(self)?)
     }
 }
 
-/// Persist just the window geometry (best effort), re-reading the file first so
-/// this never clobbers settings changed elsewhere in the session.
-pub fn save_window_state(state: WindowState) {
-    let mut settings = Settings::load().unwrap_or_default();
-    if settings.window == Some(state) {
-        return;
+/// Move a settings file that can't be read out of the way, keeping it: renamed
+/// to `<stem>.broken-<unix time>.json` beside it, else copied there.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stem = path
+        .file_stem()
+        .map_or_else(|| "settings".into(), |s| s.to_string_lossy());
+    let kept = path.with_file_name(format!("{stem}.broken-{stamp}.json"));
+    if std::fs::rename(path, &kept).is_err() {
+        std::fs::copy(path, &kept)?;
     }
-    settings.window = Some(state);
-    let _ = settings.save();
+    Ok(kept)
+}
+
+/// Write `text` to `path` through a sibling temp file renamed into place, so
+/// a crash mid-write can't leave a truncated file behind. Creates the
+/// directory if needed.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 /// The known_hosts file skimrow records SSH host keys the user trusted in
@@ -363,20 +400,22 @@ pub fn known_hosts_files() -> Vec<PathBuf> {
     user.into_iter().chain(known_hosts_path()).collect()
 }
 
-/// Path of the auto-saved scratch query file (`<config dir>/skimrow/scratch.sql`).
-pub fn scratch_path() -> Option<PathBuf> {
+/// Path of the global scratch query file (`<config dir>/skimrow/scratch.sql`):
+/// the scratch tab's while not connected, and the seed of a connection's own
+/// (see `tabs.rs`).
+pub(crate) fn scratch_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("scratch.sql"))
 }
 
-/// Load the scratch query (empty string if absent).
-pub fn load_scratch() -> String {
+/// Load the global scratch query (empty string if absent).
+pub(crate) fn load_scratch() -> String {
     scratch_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default()
 }
 
-/// Persist the scratch query (best effort).
-pub fn save_scratch(text: &str) {
+/// Persist the global scratch query (best effort).
+pub(crate) fn save_scratch(text: &str) {
     if let Some(path) = scratch_path() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -394,6 +433,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn saving_replaces_the_file_whole() {
+        let root = temp("save");
+        let path = root.join("settings.json");
+        let mut settings = Settings {
+            pool_size: 7,
+            ..Default::default()
+        };
+        settings.save_to(&path).unwrap();
+        settings.pool_size = 9;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap().pool_size, 9);
+        assert!(!root.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_file_means_the_defaults() {
+        let root = temp("none");
+        let (settings, notice) = Settings::load_or_recover_from(&root.join("settings.json"));
+        assert!(settings.connections.is_empty());
+        assert!(notice.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file that doesn't parse holds the saved connections: it is kept
+    /// aside, so the next save (with the defaults) can't destroy them.
+    #[test]
+    fn a_broken_file_is_kept_aside() {
+        let root = temp("broken");
+        let path = root.join("settings.json");
+        let text = r#"{ "connections": [ { "name": "prod", } ] }"#;
+        std::fs::write(&path, text).unwrap();
+
+        let (settings, notice) = Settings::load_or_recover_from(&path);
+        assert!(settings.connections.is_empty());
+        let notice = notice.expect("a notice");
+        let kept: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &path)
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let name = kept[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("settings.broken-") && name.ends_with(".json"));
+        assert!(notice.contains(&name), "{notice}");
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), text);
+
+        settings.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -479,10 +571,6 @@ mod tests {
                 folder: "/home/me/app/sql".into(),
             }],
             theme: Theme::Light,
-            keymap: vec![KeyBindingEntry {
-                action: "run".into(),
-                key: "ctrl-enter".into(),
-            }],
             window: Some(WindowState {
                 x: 10.,
                 y: 20.,
@@ -512,7 +600,6 @@ mod tests {
         assert_eq!(back.connections.len(), 1);
         assert_eq!(back.connections[0].port, 5433);
         assert_eq!(back.theme, Theme::Light);
-        assert_eq!(back.keymap[0].key, "ctrl-enter");
         assert_eq!(back.window.unwrap().width, 1200.);
         assert!(back.esc_saves_edit && back.vim_navigation);
         assert!(!back.restore_tabs);

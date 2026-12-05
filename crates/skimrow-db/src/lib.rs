@@ -1,5 +1,6 @@
-//! skimrow data layer: connections, query execution, and (later) schema
-//! introspection for PostgreSQL.
+//! skimrow data layer for PostgreSQL: connections (pooled, optionally through
+//! an SSH tunnel), query execution, schema introspection, inline-edit
+//! statements and result export.
 //!
 //! All Postgres work happens on a dedicated Tokio runtime behind [`DbHandle`];
 //! the UI communicates only through channels and never touches Tokio directly.
@@ -11,16 +12,18 @@ mod error;
 mod export;
 mod introspect;
 mod query;
+mod quote;
 mod ssh;
 mod tls;
 mod types;
 
+#[cfg(feature = "test-support")]
+pub use actor::Unserved;
 pub use actor::{
-    ConnectPhase, ConnectPhases, Connected, DbHandle, QueryStream, Session, Unserved,
-    DEFAULT_POOL_SIZE,
+    ConnectPhase, ConnectPhases, Connected, DbHandle, QueryStream, Session, DEFAULT_POOL_SIZE,
 };
 pub use config::{ConnSetup, ConnectionConfig, SslMode, DEFAULT_CONNECT_TIMEOUT};
-pub use edit::{build_batch, edit_statements, DescribedResult, EditTarget, RowEdit};
+pub use edit::{build_batch, edit_statements, ApplyOutcome, DescribedResult, EditTarget, RowEdit};
 pub use error::DbError;
 pub use export::{to_copy, to_csv, to_inserts, to_json, to_tsv, ExportFormat};
 pub use introspect::{

@@ -2,7 +2,7 @@
 //!
 //! The password is intentionally `#[serde(skip)]` — it is never written to the
 //! on-disk connection list. At runtime it is resolved from the OS keychain
-//! (Phase 3) or an environment variable; tests set it directly.
+//! or an environment variable; tests set it directly.
 
 use crate::SshConfig;
 use serde::{Deserialize, Serialize};

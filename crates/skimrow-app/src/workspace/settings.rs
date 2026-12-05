@@ -166,7 +166,7 @@ impl Workspace {
             .min_w(px(0.))
             .child(section_header(page.label().to_uppercase(), c))
             .child(
-                // Flex weights, not a percentage height (see CLAUDE.md's
+                // Flex weights, not a percentage height (see docs/dev/gpui.md's
                 // editor-split note): the page takes what's left and scrolls.
                 v_flex()
                     .id("settings-body")

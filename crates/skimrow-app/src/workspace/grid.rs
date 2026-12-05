@@ -199,7 +199,7 @@ fn resize_handle(col_ix: usize, cx: &mut Context<TableState<ResultDelegate>>) ->
         .cursor_col_resize()
         .on_drag(ResizeCol(entity_id, col_ix), |drag, _, _, cx| {
             cx.stop_propagation();
-            cx.new(|_| drag.clone())
+            cx.new(|_| *drag)
         })
         .on_drag_move(cx.listener(
             move |ts: &mut TableState<ResultDelegate>, e: &DragMoveEvent<ResizeCol>, _, cx| {
@@ -1300,6 +1300,8 @@ impl Tab {
         })
     }
 
+    // Every kind of tab is built from all of these for now.
+    #[allow(clippy::too_many_arguments)]
     fn base(
         id: u64,
         kind: TabKind,

@@ -60,7 +60,12 @@ fn main() {
     // Updates: note where we're installed (before an update could replace
     // the binary) and clear what the last update left behind.
     workspace::init_updates();
-    let settings = skimrow_config::Settings::load().unwrap_or_default();
+    // A settings file that can't be read is kept aside, never written over
+    // (it holds the saved connections); the notice says where it went.
+    let (settings, settings_notice) = skimrow_config::Settings::load_or_recover();
+    if let Some(notice) = &settings_notice {
+        eprintln!("[skimrow] {notice}");
+    }
     let theme = settings.theme;
     let saved_window = settings.window;
     let db = DbHandle::spawn();
@@ -146,7 +151,12 @@ fn main() {
         cx.spawn(async move |cx| {
             cx.open_window(window_options, |window, cx| {
                 let view = cx.new(|cx| {
-                    Workspace::new(db.clone(), settings.clone(), auto.clone(), window, cx)
+                    let mut ws =
+                        Workspace::new(db.clone(), settings.clone(), auto.clone(), window, cx);
+                    if let Some(notice) = settings_notice.clone() {
+                        ws.show_notice(notice);
+                    }
+                    ws
                 });
                 cx.new(|cx| gpui_component::Root::new(view, window, cx))
             })

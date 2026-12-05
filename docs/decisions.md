@@ -1,0 +1,62 @@
+# Decisions
+
+Choices the maintainer made on purpose. Don't undo or "fix" them without asking;
+the linked notes (`docs/dev/`) have the details and the reasons.
+
+## Behaviour
+
+- **Apply**: an UPDATE / DELETE that matches no row is not an error. (`editing.md`)
+- **No Revert button or key**: Refresh discards the staged edits and reloads,
+  which is the same thing. (`editing.md`)
+- **Undo / redo of staged edits** by key and palette only, no toolbar buttons.
+  (`editing.md`)
+- **No second run while one is on** in a tab: it would only queue behind the
+  first. (`tabs-and-results.md`)
+- **Loader**: shown from the moment a run starts (no delay), with a label and a
+  counter after 5 s. (`tabs-and-results.md`)
+- **Editor results**: no empty table — statements without rows show messages;
+  results load at most `Settings.max_result_rows` rows, and no LIMIT is ever
+  injected into the user's SQL. (`tabs-and-results.md`)
+- **Export format** is chosen in Settings only (no format menu next to Export).
+  (`tabs-and-results.md`)
+- **Errors** are shown after a run only, not checked as you type. Checking with
+  `libpg_query` is a "maybe" in the README's Plan — don't start it unasked.
+  (`editor.md`)
+- **Format** keeps the blank lines between statements (at least one) and keeps
+  the cursor where it was. (`editor.md`)
+- **Connecting**: a failure shows in the sidebar with Retry, no dialog pops up.
+  (`database.md`)
+- **Connection pool, not a connection per tab** — the per-tab design was tried
+  and rejected. (`database.md`)
+- **Quitting installs a downloaded update**, like Zed. (`build-and-release.md`)
+
+## Keyboard and mouse
+
+- **Tab** walks the panes and steps into and out of the grid, never cell by
+  cell (only a cell being edited takes Tab). (`keyboard.md`)
+- **Every toolbar / tab-bar / sidebar / status-bar button has a key**, shown in
+  its tooltip. (`keyboard.md`)
+- **Terminal Ctrl+C** copies a selection (and drops it), else interrupts —
+  Windows Terminal's rule; Ctrl+V pastes. A Settings checkbox turns both off.
+  (`keyboard.md`)
+- **Grid rows select like Explorer**: Shift for a range, Ctrl+click to toggle,
+  drag over rows. − and Ctrl+D act on the whole selection. (`editing.md`)
+- **Row menu** on a right click: remove / duplicate the row(s), copy / paste
+  the value. Duplicate stages its INSERT at once. (`editing.md`)
+- **Application menu** as in Zed, with nothing removed from the toolbar,
+  sidebar or status bar; no Alt-key access. (`workspace.md`)
+
+## Look
+
+- **Tab bar** looks like Zed's. (`workspace.md`)
+- **Settings** dialog: categories on the left, one page at a time.
+  (`workspace.md`)
+- **Files view**: a folder per connection in the sidebar, with File tabs.
+  (`workspace.md`)
+- **Query / Scratch tabs**: the editor fills the tab until there's output.
+  (`gpui.md`, `tabs-and-results.md`)
+
+## Docs
+
+- **README stays short**: e.g. the macOS quarantine (`xattr`) step is
+  deliberately not in it. (`build-and-release.md`)

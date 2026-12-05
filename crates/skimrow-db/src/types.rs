@@ -7,38 +7,23 @@ use std::time::Duration;
 /// Opaque identifier for an open connection, handed back by `Connect`.
 pub type ConnId = u64;
 
-/// Description of one result column.
-///
-/// Phase 1 populates `name` only (from the simple-query row description). The
-/// `type_oid` / `table_oid` / `column_id` fields are filled in Phase 4 via a
-/// prepared-statement describe, where they drive type-aware formatting and
-/// editability detection.
+/// Description of one result column, from the simple-query row description.
+/// (Editability — the source table and column — comes from a separate
+/// describe, `DbHandle::describe`.)
 #[derive(Debug, Clone)]
 pub struct ColumnMeta {
     pub name: String,
-    pub type_oid: Option<u32>,
-    pub type_name: Option<String>,
-    /// OID of the source table, if the column is a plain table reference.
-    pub table_oid: Option<u32>,
-    /// Attribute number within the source table.
-    pub column_id: Option<i16>,
 }
 
 impl ColumnMeta {
     pub fn named(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            type_oid: None,
-            type_name: None,
-            table_oid: None,
-            column_id: None,
-        }
+        Self { name: name.into() }
     }
 }
 
 /// A single cell. Values arrive as text over the simple-query protocol, which
 /// renders every Postgres type uniformly and distinguishes NULL from empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CellValue {
     Null,
     Text(String),
@@ -94,11 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn column_named_has_no_metadata_yet() {
-        let c = ColumnMeta::named("id");
-        assert_eq!(c.name, "id");
-        assert!(c.type_oid.is_none());
-        assert!(c.table_oid.is_none());
-        assert!(c.column_id.is_none());
+    fn column_named() {
+        assert_eq!(ColumnMeta::named("id").name, "id");
     }
 }

@@ -16,7 +16,7 @@ pub(super) fn unserved_workspace(
 }
 
 pub(super) fn new_workspace(cx: &mut TestAppContext) -> gpui::WindowHandle<Workspace> {
-    cx.update(|cx| gpui_component::init(cx));
+    cx.update(gpui_component::init);
     let db = DbHandle::idle();
     cx.add_window(|window, cx| Workspace::new(db, Settings::default(), None, window, cx))
 }
@@ -42,6 +42,14 @@ pub(super) fn editable_tab(ws: &mut Workspace, tab_id: u64, headers: Vec<&str>) 
         ..Default::default()
     });
     tab.edit_cols = headers.iter().map(|s| Some(s.to_string())).collect();
+}
+
+/// Give `tab_id` `rows` as a loaded result (`rows` and `orig_rows`, as a run
+/// leaves them).
+pub(super) fn load_rows(ws: &mut Workspace, tab_id: u64, rows: Vec<Vec<CellValue>>) {
+    let tab = ws.tab_mut(tab_id).expect("tab");
+    tab.orig_rows = rows.clone();
+    tab.rows = rows;
 }
 
 /// Give `tab_id` an `n`-row result over `headers` (cells `r{row}c{col}`), so

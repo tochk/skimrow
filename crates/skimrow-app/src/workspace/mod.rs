@@ -332,21 +332,6 @@ fn window_geom(window: &Window) -> skimrow_config::WindowState {
     geom_state(window.window_bounds(), window.is_maximized())
 }
 
-/// Persist the window's current geometry (best effort). Called on the close
-/// paths; `track_window_geometry` covers everything else.
-pub(super) fn save_window_geometry(window: &Window) {
-    save_geom(window_geom(window));
-}
-
-/// The one place geometry reaches the disk. Tests run with real settings on the
-/// dev machine, so they must never write.
-fn save_geom(state: skimrow_config::WindowState) {
-    #[cfg(not(test))]
-    skimrow_config::save_window_state(state);
-    #[cfg(test)]
-    let _ = state;
-}
-
 impl Workspace {
     pub fn new(
         db: DbHandle,
@@ -453,8 +438,8 @@ impl Workspace {
             if !go {
                 return false;
             }
-            save_window_geometry(window);
             let _ = weak.update(cx, |this, cx| {
+                this.save_window_geometry(window);
                 this.flush_session(cx);
                 this.install_on_quit();
             });
@@ -551,6 +536,35 @@ impl Workspace {
         this
     }
 
+    /// A message for the status line (e.g. that the settings couldn't be read
+    /// at startup).
+    pub fn show_notice(&mut self, message: String) {
+        self.status = message;
+    }
+
+    /// Write the settings (the in-memory copy is the only writer: see
+    /// `Settings::save_to`). Never under test — tests run on the dev
+    /// machine, whose real settings they must not touch.
+    pub(super) fn save_settings(&mut self) {
+        #[cfg(not(test))]
+        if let Err(e) = self.settings.save() {
+            self.status = format!("Setting changed (disk write failed: {e})");
+        }
+    }
+
+    /// Keep the window's current geometry for the next launch (the close
+    /// paths; `track_window_geometry` covers everything else).
+    pub(super) fn save_window_geometry(&mut self, window: &Window) {
+        self.save_geometry(window_geom(window));
+    }
+
+    fn save_geometry(&mut self, state: skimrow_config::WindowState) {
+        if self.settings.window != Some(state) {
+            self.settings.window = Some(state);
+            self.save_settings();
+        }
+    }
+
     /// Note the window's geometry (called from `render`, which runs on every
     /// resize) and schedule one write half a second after it stops changing —
     /// so a drag doesn't hammer the settings file, and a geometry change is
@@ -572,7 +586,7 @@ impl Workspace {
             let _ = this.update(cx, |this, _cx| {
                 this.geom_flush = false;
                 if let Some(state) = this.pending_geom {
-                    save_geom(state);
+                    this.save_geometry(state);
                 }
             });
         })
@@ -791,9 +805,7 @@ impl Workspace {
             return;
         }
         self.settings.terminal_shell = shell;
-        if let Err(e) = self.settings.save() {
-            self.status = format!("Terminal shell set (disk write failed: {e})");
-        }
+        self.save_settings();
         cx.notify();
     }
 
@@ -861,6 +873,25 @@ mod tests {
         let max = geom_state(WindowBounds::Maximized(bounds), true);
         assert_eq!((max.width, max.height), (1000., 700.));
         assert!(max.maximized);
+    }
+
+    /// The window's geometry goes into the in-memory settings — the one
+    /// writer of the file — so saving any other setting later can't put an
+    /// older geometry back on disk.
+    #[gpui::test]
+    fn geometry_lands_in_the_settings(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| ws.track_window_geometry(window, cx))
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, _| {
+                assert_eq!(ws.settings.window, Some(super::window_geom(window)));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

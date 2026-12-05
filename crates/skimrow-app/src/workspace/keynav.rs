@@ -922,14 +922,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Tests run against the dev machine's real settings file — never write it.
-    pub(super) fn save_settings(&mut self) {
-        #[cfg(not(test))]
-        if let Err(e) = self.settings.save() {
-            self.status = format!("Setting changed (disk write failed: {e})");
-        }
-    }
-
     // ---- grid --------------------------------------------------------------
 
     /// Rows a page key moves: what the grid currently shows, less one for context.

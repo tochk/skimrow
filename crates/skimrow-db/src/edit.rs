@@ -4,9 +4,17 @@
 //! is known ([`EditTarget`]). Values are emitted as escaped SQL string literals;
 //! Postgres types them as `unknown` and coerces to each column's type, matching
 //! the text-everywhere model the rest of the data layer uses (no per-type binary
-//! parameter handling). Changes are applied atomically in one transaction.
+//! parameter handling). Changes are applied atomically: in a transaction of
+//! their own, or as a savepoint inside the one the session already has open.
+//!
+//! Staged edits address a loaded row by its primary key AS LOADED, whatever
+//! its cells were edited to. The statements merge each row's UPDATEs into one
+//! (at the place of its first, so a changed key can't strand the others) and
+//! leave out the UPDATEs of a row that is deleted too.
 
+use crate::quote::{quote_ident, quote_literal};
 use crate::{CellValue, DbError};
+use std::collections::{HashMap, HashSet};
 
 /// A single-table, known-PK target that result rows can be edited against.
 #[derive(Debug, Clone, Default)]
@@ -117,24 +125,112 @@ impl RowEdit {
 }
 
 /// The statements a set of edits runs, in order (no semicolons, and none of
-/// the `BEGIN` / `COMMIT` that [`build_batch`] wraps them in).
+/// the wrapping [`build_batch`] adds): each row's UPDATEs merged into one,
+/// and a row that is also deleted only deleted (see the module docs).
 pub fn edit_statements(target: &EditTarget, edits: &[RowEdit]) -> Result<Vec<String>, DbError> {
-    edits.iter().map(|edit| edit.to_sql(target)).collect()
+    merged(edits)
+        .iter()
+        .map(|edit| edit.to_sql(target))
+        .collect()
 }
 
-/// Build one transactional batch (`BEGIN; … ; COMMIT;`) for a set of edits.
-/// Returns `None` if there is nothing to apply.
-pub fn build_batch(target: &EditTarget, edits: &[RowEdit]) -> Result<Option<String>, DbError> {
+/// `edits` as they run: an UPDATE gathers the later UPDATEs of its row (by
+/// key), a later value for a column replacing an earlier one; the UPDATEs of
+/// a row that also has a DELETE are dropped.
+fn merged(edits: &[RowEdit]) -> Vec<RowEdit> {
+    type Key<'a> = &'a [(String, CellValue)];
+    let deleted: HashSet<Key> = edits
+        .iter()
+        .filter_map(|e| match e {
+            RowEdit::Delete { pk } => Some(pk.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<RowEdit> = Vec::with_capacity(edits.len());
+    let mut update_at: HashMap<Key, usize> = HashMap::new();
+    for edit in edits {
+        let RowEdit::Update { pk, set } = edit else {
+            out.push(edit.clone());
+            continue;
+        };
+        if deleted.contains(pk.as_slice()) {
+            continue;
+        }
+        let Some(&at) = update_at.get(pk.as_slice()) else {
+            update_at.insert(pk, out.len());
+            out.push(edit.clone());
+            continue;
+        };
+        if let RowEdit::Update { set: into, .. } = &mut out[at] {
+            for (col, value) in set {
+                match into.iter_mut().find(|(c, _)| c == col) {
+                    Some(slot) => slot.1 = value.clone(),
+                    None => into.push((col.clone(), value.clone())),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build the batch an Apply of `edits` sends, `None` if there is nothing to
+/// apply: `BEGIN; … ; COMMIT;` — or, `in_transaction` (the session already
+/// has one open), a savepoint inside that transaction, which stays the
+/// user's to COMMIT or ROLLBACK.
+pub fn build_batch(
+    target: &EditTarget,
+    edits: &[RowEdit],
+    in_transaction: bool,
+) -> Result<Option<String>, DbError> {
     if edits.is_empty() {
         return Ok(None);
     }
-    let mut sql = String::from("BEGIN;\n");
-    for stmt in edit_statements(target, edits)? {
-        sql.push_str(&stmt);
+    Ok(Some(batch_sql(
+        &edit_statements(target, edits)?,
+        in_transaction,
+    )))
+}
+
+/// The savepoint an Apply inside the user's transaction runs in.
+const SAVEPOINT: &str = "skimrow_apply";
+
+/// `statements` wrapped as [`build_batch`] does.
+pub(crate) fn batch_sql(statements: &[String], in_transaction: bool) -> String {
+    let (open, close) = if in_transaction {
+        (
+            format!("SAVEPOINT {SAVEPOINT}"),
+            format!("RELEASE SAVEPOINT {SAVEPOINT}"),
+        )
+    } else {
+        ("BEGIN".to_string(), "COMMIT".to_string())
+    };
+    let mut sql = format!("{open};\n");
+    for stmt in statements {
+        sql.push_str(stmt);
         sql.push_str(";\n");
     }
-    sql.push_str("COMMIT;\n");
-    Ok(Some(sql))
+    sql.push_str(&close);
+    sql.push_str(";\n");
+    sql
+}
+
+/// What undoes a failed [`batch_sql`]: the whole transaction, or only the
+/// savepoint (the user's transaction goes on, no longer aborted).
+pub(crate) fn undo_sql(in_transaction: bool) -> String {
+    if in_transaction {
+        format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}; RELEASE SAVEPOINT {SAVEPOINT}")
+    } else {
+        "ROLLBACK".to_string()
+    }
+}
+
+/// What an Apply did ([`crate::DbHandle::apply_edits`]).
+#[derive(Debug)]
+pub struct ApplyOutcome {
+    /// The session had a transaction open, so the changes ran as a savepoint
+    /// inside it: they're in the database only once that one is committed.
+    pub in_transaction: bool,
+    pub result: Result<(), DbError>,
 }
 
 /// PK match clause, e.g. `"id" = '5' AND "k" = 'x'`.
@@ -146,20 +242,6 @@ fn pk_where(pk: &[(String, CellValue)]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" AND ")
-}
-
-/// Quote a SQL identifier: wrap in double quotes, doubling any inner quote.
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-/// Quote a value as a SQL literal. `standard_conforming_strings` is on by
-/// default, so only single quotes need doubling.
-fn quote_literal(value: &CellValue) -> String {
-    match value {
-        CellValue::Null => "NULL".to_string(),
-        CellValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
-    }
 }
 
 #[cfg(test)]
@@ -264,7 +346,7 @@ mod tests {
                 pk: vec![("id".into(), text("2"))],
             },
         ];
-        let batch = build_batch(&target(), &edits).unwrap().unwrap();
+        let batch = build_batch(&target(), &edits, false).unwrap().unwrap();
         assert!(batch.starts_with("BEGIN;\n"));
         assert!(batch.trim_end().ends_with("COMMIT;"));
         assert_eq!(batch.matches(";\n").count(), 4); // begin + 2 stmts + commit
@@ -283,7 +365,7 @@ mod tests {
         let stmts = edit_statements(&target(), &edits).unwrap();
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].starts_with("INSERT INTO") && stmts[1].starts_with("DELETE FROM"));
-        let batch = build_batch(&target(), &edits).unwrap().unwrap();
+        let batch = build_batch(&target(), &edits, false).unwrap().unwrap();
         assert_eq!(
             batch,
             format!("BEGIN;\n{};\n{};\nCOMMIT;\n", stmts[0], stmts[1])
@@ -291,8 +373,91 @@ mod tests {
     }
 
     #[test]
+    fn inside_a_transaction_the_batch_is_a_savepoint() {
+        let edits = vec![RowEdit::Delete {
+            pk: vec![("id".into(), text("2"))],
+        }];
+        let stmts = edit_statements(&target(), &edits).unwrap();
+        let batch = build_batch(&target(), &edits, true).unwrap().unwrap();
+        assert_eq!(
+            batch,
+            format!(
+                "SAVEPOINT skimrow_apply;\n{};\nRELEASE SAVEPOINT skimrow_apply;\n",
+                stmts[0]
+            )
+        );
+        assert!(!batch.contains("BEGIN") && !batch.contains("COMMIT"));
+        assert_eq!(undo_sql(false), "ROLLBACK");
+        assert!(undo_sql(true).starts_with("ROLLBACK TO SAVEPOINT skimrow_apply"));
+    }
+
+    fn update(id: &str, col: &str, value: &str) -> RowEdit {
+        RowEdit::Update {
+            pk: vec![("id".into(), text(id))],
+            set: vec![(col.into(), text(value))],
+        }
+    }
+
+    /// A row's UPDATEs go out as one, keyed by the row's key as loaded and
+    /// in the place of its first — a changed key can't strand the others.
+    #[test]
+    fn a_rows_updates_merge_into_one() {
+        let edits = vec![
+            update("1", "id", "100"),
+            update("2", "name", "b"),
+            update("1", "name", "a"),
+        ];
+        assert_eq!(
+            edit_statements(&target(), &edits).unwrap(),
+            vec![
+                r#"UPDATE "public"."widget" SET "id" = '100', "name" = 'a' WHERE "id" = '1'"#,
+                r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = '2'"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_later_value_for_a_column_wins() {
+        let edits = vec![update("1", "name", "a"), update("1", "name", "b")];
+        assert_eq!(
+            edit_statements(&target(), &edits).unwrap(),
+            vec![r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = '1'"#]
+        );
+    }
+
+    /// Deleted is deleted: the row's edits don't run, whichever came first.
+    #[test]
+    fn a_deleted_row_is_not_updated() {
+        let delete = RowEdit::Delete {
+            pk: vec![("id".into(), text("1"))],
+        };
+        let edits = vec![
+            update("1", "id", "100"),
+            delete.clone(),
+            update("1", "name", "late"),
+            update("2", "name", "b"),
+        ];
+        assert_eq!(
+            edit_statements(&target(), &edits).unwrap(),
+            vec![
+                r#"DELETE FROM "public"."widget" WHERE "id" = '1'"#.to_string(),
+                r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = '2'"#.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn values_with_a_backslash_are_escape_strings() {
+        let e = update("1", "path", r"C:\tmp\");
+        assert_eq!(
+            e.to_sql(&target()).unwrap(),
+            r#"UPDATE "public"."widget" SET "path" = E'C:\\tmp\\' WHERE "id" = '1'"#
+        );
+    }
+
+    #[test]
     fn empty_batch_is_none() {
-        assert!(build_batch(&target(), &[]).unwrap().is_none());
+        assert!(build_batch(&target(), &[], false).unwrap().is_none());
     }
 
     #[test]

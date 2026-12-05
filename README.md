@@ -55,8 +55,17 @@ binaries on Windows (MSVC + the Windows SDK). `make sqls` builds the completion 
 ## Develop
 
 ```bash
-cargo test
-SKIMROW_TEST_HOST=127.0.0.1 SKIMROW_TEST_USER=skimrow SKIMROW_TEST_DB=skimrow SKIMROW_TEST_PASSWORD=skimrow cargo test  # with Postgres
+cargo test --workspace
+# The Postgres tests need a role owning a database, e.g. (as the postgres user):
+#   psql -c "CREATE ROLE skimrow LOGIN PASSWORD 'skimrow'" -c "CREATE DATABASE skimrow OWNER skimrow"
+SKIMROW_TEST_HOST=127.0.0.1 SKIMROW_TEST_USER=skimrow SKIMROW_TEST_DB=skimrow SKIMROW_TEST_PASSWORD=skimrow cargo test --workspace
 make fmt
 make clippy
 ```
+
+Notes on how the code works: [AGENTS.md](AGENTS.md) and [docs/dev](docs/dev).
+
+## License
+
+[Apache-2.0](LICENSE). The bundled `sqls` and the icons have their own licenses:
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

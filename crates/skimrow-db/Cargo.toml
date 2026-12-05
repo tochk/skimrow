@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Test doubles for the UI's tests: `DbHandle::idle` / `DbHandle::unserved`
+# (a handle nothing serves, its requests answered by the test itself). Enabled
+# by skimrow-app's dev-dependency only, so absent from the release binary.
+test-support = []
+
 [dependencies]
 tokio.workspace = true
 tokio-postgres.workspace = true

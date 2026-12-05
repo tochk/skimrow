@@ -82,9 +82,10 @@ async fn introspect_schema_relations_columns() {
 
     // Columns
     let cols = db
-        .columns(conn, "skimrow_introspect", "widget")
+        .relation_detail(conn, "skimrow_introspect", "widget")
         .await
-        .expect("columns");
+        .expect("relation detail")
+        .columns;
     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id", "label", "qty", "note"]);
 
