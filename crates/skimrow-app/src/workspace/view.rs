@@ -2291,7 +2291,7 @@ impl Workspace {
             );
         // The view fills its box with `size_full`; an absolutely inset box has
         // a definite size for those percentages to resolve against at any
-        // scale (see the editor-split note in CLAUDE.md).
+        // scale (see the editor-split note in docs/dev/gpui.md).
         let body = div()
             .flex_1()
             .min_h(px(0.))
