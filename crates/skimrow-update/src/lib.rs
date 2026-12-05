@@ -947,15 +947,20 @@ mod tests {
     #[test]
     fn cleanup_removes_leftovers() {
         let tmp = tempfile::tempdir().unwrap();
-        let target = install_dir(
-            tmp.path(),
-            &[
-                (APP_FILE, "app"),
-                (&format!("{APP_FILE}.old"), "x"),
-                (&format!("{SQLS_FILE}.new"), "x"),
-            ],
-        );
-        fs::create_dir(target.dir.join(format!("{SQLS_FILE}.old"))).unwrap();
+        let dir = tmp.path().join("install");
+        // The install as the platform has it: on macOS a bundle (what
+        // `InstallTarget::locate` looks for), elsewhere the executable.
+        let (exe, app) = if cfg!(target_os = "macos") {
+            (dir.join(MAC_APP).join("Contents/MacOS/skimrow"), MAC_APP)
+        } else {
+            (dir.join(APP_FILE), APP_FILE)
+        };
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "app").unwrap();
+        fs::write(dir.join(format!("{app}.old")), "x").unwrap();
+        fs::write(dir.join(format!("{SQLS_FILE}.new")), "x").unwrap();
+        fs::create_dir(dir.join(format!("{SQLS_FILE}.old"))).unwrap();
+        let target = InstallTarget::locate(&exe).unwrap();
         cleanup(&target);
         assert_eq!(fs::read_dir(&target.dir).unwrap().count(), 1);
         assert!(target.app.exists());
