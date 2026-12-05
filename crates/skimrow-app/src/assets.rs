@@ -158,6 +158,20 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/folder-open.svg",
         include_bytes!("../assets/icons/folder-open.svg"),
     ),
+    // The sidebar's Files view and file tabs.
+    (
+        "icons/folder.svg",
+        include_bytes!("../assets/icons/folder.svg"),
+    ),
+    (
+        "icons/file-code.svg",
+        include_bytes!("../assets/icons/file-code.svg"),
+    ),
+    ("icons/save.svg", include_bytes!("../assets/icons/save.svg")),
+    (
+        "icons/chevrons-down-up.svg",
+        include_bytes!("../assets/icons/chevrons-down-up.svg"),
+    ),
 ];
 
 pub struct Assets;

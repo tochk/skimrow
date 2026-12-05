@@ -16,6 +16,7 @@ gpui_platform.workspace = true
 gpui-component.workspace = true
 alacritty_terminal.workspace = true
 flume.workspace = true
+notify.workspace = true
 portable-pty.workspace = true
 skimrow-db = { path = "../skimrow-db" }
 skimrow-config = { path = "../skimrow-config" }

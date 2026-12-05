@@ -17,6 +17,7 @@ use gpui_component::{
 };
 use skimrow_db::{CellValue, DbError, DbHandle, EditTarget, RowEdit, Session};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -789,6 +790,76 @@ pub(crate) enum TabKind {
     Scratch,
     /// A table browsed from the schema tree: grid + WHERE filter.
     Table { schema: String, table: String },
+    /// A file of the connection's folder (sidebar Files view), edited and
+    /// saved back; `sql` (a `.sql` file) also runs like a Query tab.
+    File { path: PathBuf, sql: bool },
+}
+
+/// A File tab's document: what its editor was loaded from and whether it has
+/// been changed since.
+pub(crate) struct FileDoc {
+    /// The text as last read from / written to disk, `\n` line ends. `None`
+    /// until the first read is in.
+    pub(crate) saved: Option<String>,
+    /// The file has `\r\n` line ends, which a save writes back (the editor
+    /// holds `\n` only).
+    pub(crate) crlf: bool,
+    /// The file starts with a UTF-8 byte-order mark, which a save writes back
+    /// (the editor doesn't show it).
+    pub(crate) bom: bool,
+    /// The editor's text differs from `saved` (the tab's dot, Save, the
+    /// question before it closes).
+    pub(crate) dirty: bool,
+    /// A write is on its way.
+    pub(crate) saving: bool,
+    /// Run the whole file once its text is in (the tree's "Run file").
+    pub(crate) run_on_load: bool,
+    /// The file as last read / written (modified time + size): a check that
+    /// finds it the same skips reading it again.
+    pub(crate) stat: Option<FileStat>,
+    /// The file changed on disk while the tab had unsaved edits: they are
+    /// kept, a badge offers Reload (Save writes over the disk's version).
+    pub(crate) disk_changed: bool,
+    /// The file is gone from disk (Save writes it again).
+    pub(crate) missing: bool,
+}
+
+/// A file's modified time and size, to tell whether it changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) len: u64,
+}
+
+impl FileStat {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+impl FileDoc {
+    pub(crate) fn new() -> Self {
+        Self {
+            saved: None,
+            crlf: false,
+            bom: false,
+            dirty: false,
+            saving: false,
+            run_on_load: false,
+            stat: None,
+            disk_changed: false,
+            missing: false,
+        }
+    }
+}
+
+/// Whether `path` is an SQL file (runs from its tab).
+pub(crate) fn is_sql_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
 }
 
 /// One center tab. Owns its editor, results grid, and all editing state, so
@@ -903,6 +974,8 @@ pub(crate) struct Tab {
     /// What's above the value pane, as a share of the height the two have
     /// (`VALUE_SPLIT` to begin with).
     pub(crate) value_split: f32,
+    /// File tabs: the document behind the editor.
+    pub(crate) doc: Option<FileDoc>,
 
     /// The statement last run from the editor, and its byte offset in the
     /// editor text: where a failure's error position goes back as a mark.
@@ -1251,6 +1324,7 @@ impl Tab {
             plan_analyze: false,
             editor_split: EDITOR_SPLIT,
             value_split: VALUE_SPLIT,
+            doc: None,
             editor_run: None,
             clause_error: None,
             run_error: None,
@@ -1337,6 +1411,79 @@ impl Tab {
             table,
             cx,
         )
+    }
+
+    /// A file of the connection's folder. Its text arrives later
+    /// (`Workspace::load_file`); every edit decides whether it differs from
+    /// what is on disk. A `.sql` file gets the SQL editor (highlighting,
+    /// completion, Run); anything else plain text.
+    pub(crate) fn file(
+        id: u64,
+        path: PathBuf,
+        slot: LspSlot,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let weak = cx.weak_entity();
+        let sql = is_sql_path(&path);
+        let editor = if sql {
+            make_sql_editor("", slot, id, window, cx)
+        } else {
+            cx.new(|cx| EditorState::new(window, cx).line_number(true))
+        };
+        cx.subscribe(&editor, move |this, input, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                clear_marks(&input, cx);
+                this.forget_error_spot(id);
+                this.file_changed(id, cx);
+            }
+        })
+        .detach();
+        let where_input = cx.new(|cx| one_line_editor(window, cx));
+        let order_input = cx.new(|cx| one_line_editor(window, cx));
+        let limit_input = cx.new(|cx| one_line_editor(window, cx));
+        let table = make_grid(weak, id, window, cx);
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let mut tab = Tab::base(
+            id,
+            TabKind::File { path, sql },
+            title,
+            editor,
+            where_input,
+            order_input,
+            limit_input,
+            table,
+            cx,
+        );
+        tab.doc = Some(FileDoc::new());
+        tab
+    }
+
+    /// The file a File tab shows.
+    pub(crate) fn file_path(&self) -> Option<&std::path::Path> {
+        match &self.kind {
+            TabKind::File { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// A File tab with changes not saved yet.
+    pub(crate) fn file_dirty(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.dirty)
+    }
+
+    /// A File tab Save has something to do for: unsaved changes, or its file
+    /// deleted on disk (Save writes it again).
+    pub(crate) fn file_needs_save(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.dirty || d.missing)
+    }
+
+    /// Whether Run / Explain / Format apply: everything but a non-SQL file.
+    pub(crate) fn runs_sql(&self) -> bool {
+        !matches!(self.kind, TabKind::File { sql: false, .. })
     }
 
     /// A table-browse tab; the WHERE / ORDER BY / LIMIT inputs re-run the query

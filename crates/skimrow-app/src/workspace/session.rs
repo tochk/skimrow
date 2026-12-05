@@ -170,6 +170,9 @@ impl Workspace {
                         order_by: tab.order_input.read(cx).value().to_string(),
                         limit: Some(tab.limit_input.read(cx).value().to_string()),
                     },
+                    TabKind::File { path, .. } => SavedTabKind::File {
+                        path: path.to_string_lossy().into_owned(),
+                    },
                 },
             })
             .collect();
@@ -216,7 +219,9 @@ impl Workspace {
 
     /// Reopen the connection's saved tabs (once per connect; called from
     /// `render`, which has the window). Tabs opened while not connected belong
-    /// to no connection and are replaced.
+    /// to no connection and are replaced — except File tabs: they come from
+    /// this connection's folder (opened while it was connecting) and may hold
+    /// unsaved changes, so they stay, after the restored ones.
     pub(super) fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The selftest opens its own tab and must start from a known state.
         if self.session_ready || std::env::var_os("SKIMROW_SELFTEST").is_some() {
@@ -228,8 +233,14 @@ impl Workspace {
         if !self.settings.restore_tabs {
             return;
         }
-        self.close_all_tabs(cx);
+        let was_active = self.active_id();
+        let (kept, dropped): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .partition(|t| t.doc.is_some());
+        drop(dropped);
+        self.active = None;
         let saved = store::load_tabs(&key);
+        let mut file_loads = Vec::new();
         for tab in saved.iter().flat_map(|s| &s.tabs) {
             let id = self.next_tab_id;
             let slot = self.lsp_slot.clone();
@@ -273,16 +284,34 @@ impl Workspace {
                     t.needs_load = true;
                     t
                 }
+                SavedTabKind::File { path } => {
+                    let path = std::path::PathBuf::from(path);
+                    if kept.iter().any(|t| t.file_path() == Some(path.as_path())) {
+                        continue;
+                    }
+                    file_loads.push(id);
+                    Tab::file(id, path, slot, window, cx)
+                }
             };
             self.next_tab_id += 1;
             self.tabs.push(restored);
         }
+        // Read off the UI thread; one that's gone by now closes again.
+        for id in file_loads {
+            self.load_file(id, window, cx);
+        }
+        self.sync_watches();
         self.session_ready = true;
         let active = saved
             .as_ref()
             .and_then(|s| s.active)
             .filter(|&i| i < self.tabs.len())
             .or((!self.tabs.is_empty()).then_some(0));
+        // A file being worked on stays in front.
+        let n_restored = self.tabs.len();
+        let kept_active = kept.iter().position(|t| Some(t.id) == was_active);
+        self.tabs.extend(kept);
+        let active = kept_active.map(|i| n_restored + i).or(active);
         self.last_saved = saved;
         if let Some(idx) = active {
             self.activate_tab(idx, window, cx);

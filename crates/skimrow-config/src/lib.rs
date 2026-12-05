@@ -117,6 +117,9 @@ pub struct Settings {
     /// Look for a new release at startup and hourly, download it in the
     /// background and offer "Restart to update" (release builds only).
     pub auto_update: bool,
+    /// Largest file (MB) the Files view opens in a tab: the editor holds all
+    /// of it, and completion sends the whole text on every keystroke.
+    pub max_file_mb: u64,
 }
 
 /// `Settings::pool_size` range the UI allows.
@@ -124,6 +127,9 @@ pub const POOL_SIZE_MAX: usize = 32;
 
 /// Largest `Settings::connect_timeout_secs` the UI allows.
 pub const CONNECT_TIMEOUT_MAX: u64 = 600;
+
+/// `Settings::max_file_mb` range the UI allows.
+pub const FILE_SIZE_MAX_MB: u64 = 512;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -145,6 +151,7 @@ impl Default for Settings {
             terminal_shell: String::new(),
             terminal_ctrl_clipboard: true,
             auto_update: true,
+            max_file_mb: 8,
         }
     }
 }
@@ -187,6 +194,10 @@ pub struct ConnectionEntry {
     /// database as that server sees it. `None` = directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshEntry>,
+    /// The folder the sidebar's Files view shows for this connection (its SQL
+    /// files, say); empty = none chosen yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 /// The SSH server a saved connection goes through. Its password or key
@@ -460,6 +471,7 @@ mod tests {
                     auth: SshAuthKind::Agent,
                     key_file: String::new(),
                 }),
+                folder: "/home/me/app/sql".into(),
             }],
             theme: Theme::Light,
             keymap: vec![KeyBindingEntry {
@@ -486,6 +498,7 @@ mod tests {
             terminal_shell: r#""C:\Program Files\Git\bin\bash.exe" -l"#.into(),
             terminal_ctrl_clipboard: false,
             auto_update: false,
+            max_file_mb: 32,
         };
         let json = serde_json::to_string_pretty(&settings).unwrap();
         assert!(json.contains(r#""export_format": "inserts""#));
@@ -501,9 +514,11 @@ mod tests {
         assert!(!back.auto_update);
         assert_eq!(back.pool_size, 7);
         assert_eq!(back.connect_timeout_secs, 0);
+        assert_eq!(back.max_file_mb, 32);
         assert_eq!(back.connections[0].id, "abc");
         assert_eq!(back.connections[0].params, ["application_name=x"]);
         assert_eq!(back.connections[0].init_sql, "SET search_path TO app");
+        assert_eq!(back.connections[0].folder, "/home/me/app/sql");
         let ssh = back.connections[0].ssh.as_ref().unwrap();
         assert_eq!((ssh.host.as_str(), ssh.port), ("bastion", 2222));
         assert_eq!(ssh.auth, SshAuthKind::Agent);
@@ -583,6 +598,8 @@ mod tests {
         assert!(s.connections[0].params.is_empty() && s.connections[0].init_sql.is_empty());
         assert!(s.connections[0].ssh.is_none());
         assert_eq!(s.theme, Theme::Light); // default is white scheme
+                                           // Files from before the setting: the 8 MB it used to be fixed at.
+        assert_eq!(s.max_file_mb, 8);
     }
 
     #[test]
@@ -610,8 +627,11 @@ mod tests {
         assert_eq!(ssh.port, 22);
         assert_eq!(ssh.auth, SshAuthKind::Key);
         assert!(ssh.key_file.is_empty());
-        // Written back without the empty key file.
+        // No folder chosen yet.
+        assert!(s.connections[0].folder.is_empty());
+        // Written back without the empty key file and folder.
         let back = serde_json::to_string(&s).unwrap();
         assert!(!back.contains("key_file"), "{back}");
+        assert!(!back.contains("folder"), "{back}");
     }
 }

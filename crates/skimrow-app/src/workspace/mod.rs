@@ -38,6 +38,7 @@ pub(crate) mod colors;
 mod conn;
 mod edit;
 mod export;
+mod files;
 mod grid;
 mod keynav;
 mod modal;
@@ -53,6 +54,7 @@ mod view;
 use autoscroll::AutoScroll;
 use colors::{palette, Colors};
 use conn::ConnForm;
+use files::{FileTree, SidebarView};
 use grid::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 pub use keynav::bind_nav_keys;
 use keynav::*;
@@ -98,6 +100,9 @@ enum PaletteCmd {
     Settings,
     Shortcuts,
     FocusTree,
+    FocusFiles,
+    OpenFolder,
+    SaveFile,
     FocusEditor,
     FocusGrid,
     NextTab,
@@ -132,6 +137,9 @@ const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
     ("Toggle query log", PaletteCmd::QueryLog),
     ("Toggle messages", PaletteCmd::Messages),
     ("Focus schema tree", PaletteCmd::FocusTree),
+    ("Focus file tree", PaletteCmd::FocusFiles),
+    ("Open folder for this connection…", PaletteCmd::OpenFolder),
+    ("Save file", PaletteCmd::SaveFile),
     ("Focus editor / filter", PaletteCmd::FocusEditor),
     ("Focus result grid", PaletteCmd::FocusGrid),
     ("Next tab", PaletteCmd::NextTab),
@@ -162,6 +170,15 @@ pub struct Workspace {
 
     /// Sidebar schema tree (model + widget state; see `tree.rs`).
     tree: SchemaTree,
+    /// The sidebar's other view: the connection's folder (see `files.rs`).
+    files: FileTree,
+    /// Which of the two the sidebar shows.
+    sidebar: SidebarView,
+    /// The env connection's folder (it has no saved entry to keep one in).
+    env_folder: Option<PathBuf>,
+    /// The unsaved-changes question while its dialog is up: which File tabs,
+    /// and what to do once they're saved or let go.
+    unsaved: Option<files::Unsaved>,
 
     /// Open center tabs and the index of the active one (None = welcome pane).
     tabs: Vec<Tab>,
@@ -361,6 +378,15 @@ impl Workspace {
 
         let form = ConnForm::new(window, cx);
         let tree = SchemaTree::new(window, cx);
+        let files = FileTree::new(cx);
+        // Back from another app: the files may have changed meanwhile (the
+        // watcher may have missed it, e.g. on a network drive).
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.recheck_disk(window, cx);
+            }
+        })
+        .detach();
 
         // The terminal's shell (Settings): empty runs the platform default,
         // which the placeholder names. Saved as typed; the next terminal
@@ -398,8 +424,16 @@ impl Workspace {
         // title-bar button calls `save_window_geometry` itself before removing
         // the window.
         // Quitting also installs a downloaded update (`update.rs`).
+        // Unsaved file changes are asked about first (the dialog then closes
+        // the window itself).
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            let go = weak
+                .update(cx, |this, cx| this.request_close_window(cx))
+                .unwrap_or(true);
+            if !go {
+                return false;
+            }
             save_window_geometry(window);
             let _ = weak.update(cx, |this, cx| {
                 this.flush_session(cx);
@@ -421,6 +455,11 @@ impl Workspace {
             conn: None,
             status: "Not connected".into(),
             tree,
+            files,
+            sidebar: SidebarView::default(),
+            // Handy for the env connection, which has nowhere to save one.
+            env_folder: std::env::var_os("SKIMROW_FOLDER").map(PathBuf::from),
+            unsaved: None,
             tabs: Vec::new(),
             active: None,
             next_tab_id: 1,
@@ -481,6 +520,10 @@ impl Workspace {
         // Never under test: no network, no timers left running.
         #[cfg(not(test))]
         this.start_update_checks(cx);
+        // Nor the file watcher: its events come from another thread, which the
+        // test scheduler refuses (tests call `disk_changed` themselves).
+        #[cfg(not(test))]
+        this.start_watcher(window, cx);
         this
     }
 
@@ -608,12 +651,28 @@ impl Workspace {
             PaletteCmd::Settings => self.toggle_settings(cx),
             PaletteCmd::Shortcuts => self.toggle_shortcuts(cx),
             PaletteCmd::FocusTree => self.focus_tree(window, cx),
+            PaletteCmd::FocusFiles => self.focus_files(window, cx),
+            PaletteCmd::OpenFolder => {
+                if self.conn_key.is_none() {
+                    self.status = "Pick a connection first: each has its own folder".into();
+                } else {
+                    self.sidebar = SidebarView::Files;
+                    self.choose_folder(cx);
+                }
+            }
+            PaletteCmd::SaveFile => match self.active_tab() {
+                Some(tab) if tab.doc.is_some() => {
+                    let id = tab.id;
+                    self.save_file(id, window, cx)
+                }
+                _ => self.status = "Not a file tab".into(),
+            },
             PaletteCmd::FocusEditor => self.focus_editor(window, cx),
             PaletteCmd::FocusGrid => self.focus_grid(window, cx),
             PaletteCmd::NextTab => self.cycle_tab(true, window, cx),
             PaletteCmd::PrevTab => self.cycle_tab(false, window, cx),
             PaletteCmd::CloseTab => self.close_active_tab(window, cx),
-            PaletteCmd::ApplyEdits => self.apply_active(cx),
+            PaletteCmd::ApplyEdits => self.apply_active(window, cx),
             PaletteCmd::Undo => self.undo_active(false, cx),
             PaletteCmd::Redo => self.undo_active(true, cx),
             PaletteCmd::DuplicateRow => {

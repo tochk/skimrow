@@ -46,6 +46,10 @@ pub enum SavedTabKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
     },
+    /// A file of the connection's folder; its text is read from disk again.
+    File {
+        path: String,
+    },
 }
 
 impl SavedTabs {
@@ -178,6 +182,12 @@ mod tests {
                 SavedTab {
                     title: "Scratch".into(),
                     kind: SavedTabKind::Scratch,
+                },
+                SavedTab {
+                    title: "seed.sql".into(),
+                    kind: SavedTabKind::File {
+                        path: "/home/me/app/sql/seed.sql".into(),
+                    },
                 },
             ],
         )

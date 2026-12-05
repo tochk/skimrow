@@ -33,6 +33,7 @@ actions!(
     [
         ToggleShortcuts,
         FocusTree,
+        FocusFiles,
         FocusEditor,
         FocusGrid,
         NextTab,
@@ -156,6 +157,10 @@ pub fn bind_nav_keys(cx: &mut App) {
     const GRID_VIM: Option<&str> = Some("Grid && vim");
     const TREE: Option<&str> = Some("SchemaTree");
     const TREE_VIM: Option<&str> = Some("SchemaTree && vim");
+    // The Files view's tree: the same keys (their handlers act on the tree
+    // that shows), minus the filter box it doesn't have.
+    const FILES: Option<&str> = Some("FileTree");
+    const FILES_VIM: Option<&str> = Some("FileTree && vim");
     // Undo / redo of the active tab's staged changes: anywhere but a text
     // field, which undoes its own typing, and the terminal (Ctrl+Z suspends,
     // Ctrl+Y yanks there). On the root, not context-less: that would outrank
@@ -249,6 +254,18 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("g g", TreeFirst, TREE_VIM),
         KeyBinding::new("shift-g", TreeLast, TREE_VIM),
         KeyBinding::new("/", TreeFocusFilter, TREE_VIM),
+        KeyBinding::new("home", TreeFirst, FILES),
+        KeyBinding::new("end", TreeLast, FILES),
+        KeyBinding::new("pageup", TreePageUp, FILES),
+        KeyBinding::new("pagedown", TreePageDown, FILES),
+        KeyBinding::new("shift-f10", TreeMenu, FILES),
+        KeyBinding::new("menu", TreeMenu, FILES),
+        KeyBinding::new("h", TreeLeft, FILES_VIM),
+        KeyBinding::new("j", TreeDown, FILES_VIM),
+        KeyBinding::new("k", TreeUp, FILES_VIM),
+        KeyBinding::new("l", TreeRight, FILES_VIM),
+        KeyBinding::new("g g", TreeFirst, FILES_VIM),
+        KeyBinding::new("shift-g", TreeLast, FILES_VIM),
         KeyBinding::new("down", FilterToTree, Some("TreeFilter")),
         // Grid rows: Delete stages the selected rows' removal (the − button).
         KeyBinding::new("delete", GridRemoveRows, GRID),
@@ -279,6 +296,7 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new(primary!("shift-l"), ToggleQueryLog, None),
         KeyBinding::new(primary!("shift-m"), ToggleMessages, None),
         KeyBinding::new(primary!("shift-r"), RefreshSchemas, None),
+        KeyBinding::new(primary!("shift-b"), FocusFiles, None),
     ]);
     // Undo / redo, per OS (the platform's own redo last: the one a menu or
     // tooltip would show).
@@ -354,7 +372,7 @@ pub fn bind_nav_keys(cx: &mut App) {
     // Arrows + Enter in the tree, twice: `"SchemaTree"` is our wrapper (focused
     // from the keyboard), `"Tree"` the widget inside it (focused by a click),
     // whose own arrow bindings would otherwise win there.
-    for ctx in [TREE, Some("Tree")] {
+    for ctx in [TREE, FILES, Some("Tree")] {
         keys.extend([
             KeyBinding::new("up", TreeUp, ctx),
             KeyBinding::new("down", TreeDown, ctx),
@@ -396,6 +414,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         "PANES AND TABS",
         &[
             ("Focus schema tree", "Ctrl+1"),
+            ("Focus file tree (the connection's folder)", "Ctrl+Shift+B"),
             ("Focus editor / filter", "Ctrl+2"),
             ("Focus result grid", "Ctrl+3"),
             ("Next / previous field", "Tab / Shift+Tab"),
@@ -413,7 +432,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Accept completion", "Enter / Tab"),
             ("Format SQL", "Ctrl+Shift+I"),
             ("Explain / Explain Analyze", "F7 / Shift+F7"),
-            ("Apply staged changes", "Ctrl+S"),
+            ("Apply staged changes / save the file", "Ctrl+S"),
             ("Refresh data (drops staged changes)", "Ctrl+R / F5"),
             (
                 "First / previous / next / last page",
@@ -474,6 +493,14 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Context menu", "Shift+F10"),
             ("Filter box to tree", "Down"),
             ("Clear filter / to filter box", "Esc"),
+        ],
+    ),
+    (
+        "FILE TREE",
+        &[
+            ("Move / collapse / expand", "Arrows"),
+            ("Open file (into its editor) / open folder", "Enter"),
+            ("Context menu: open, run, copy path", "Shift+F10"),
         ],
     ),
     (
@@ -668,7 +695,10 @@ impl Workspace {
         self.toggle_modal(Modal::Shortcuts, cx);
     }
 
+    /// `ctrl-1`: the schema tree (switching the sidebar back to it), with the
+    /// keyboard in it.
     pub(super) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_sidebar(SidebarView::Schema, cx);
         if self.conn.is_none() {
             return;
         }
@@ -754,10 +784,18 @@ impl Workspace {
         }
     }
 
-    /// `ctrl-s`: apply the active tab's staged changes, as its toolbar button
-    /// does (after showing them, unless that's turned off).
-    pub(super) fn apply_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.active_id() {
+    /// `ctrl-s`: save a File tab with unsaved changes (or whose file was
+    /// deleted on disk); else apply the active
+    /// tab's staged changes, as its toolbar button does (after showing them,
+    /// unless that's turned off).
+    pub(super) fn apply_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let id = tab.id;
+        if tab.file_needs_save() {
+            self.save_file(id, window, cx);
+        } else {
             self.request_apply(id, cx);
         }
     }
@@ -814,6 +852,18 @@ impl Workspace {
             return;
         }
         self.settings.connect_timeout_secs = secs;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Settings → largest file the Files view opens (MB), kept within
+    /// `1..=FILE_SIZE_MAX_MB`. Applies to the next file read.
+    pub(super) fn set_max_file_mb(&mut self, mb: u64, cx: &mut Context<Self>) {
+        let mb = mb.clamp(1, skimrow_config::FILE_SIZE_MAX_MB);
+        if mb == self.settings.max_file_mb {
+            return;
+        }
+        self.settings.max_file_mb = mb;
         self.save_settings();
         cx.notify();
     }
@@ -1177,7 +1227,16 @@ impl Workspace {
         });
     }
 
+    /// The tree keys act on the tree the sidebar shows (the widget's own
+    /// `"Tree"` context is the same for both).
+    fn files_shown(&self) -> bool {
+        self.sidebar == SidebarView::Files
+    }
+
     pub(super) fn tree_move(&mut self, m: TreeMove, cx: &mut Context<Self>) {
+        if self.files_shown() {
+            return self.file_tree_move(m, cx);
+        }
         let len = flatten(&self.tree.items).len();
         let cur = self.tree.state.read(cx).selected_index();
         if let Some(ix) = tree_step(cur, len, m) {
@@ -1188,6 +1247,9 @@ impl Workspace {
     /// Left: collapse the selected node, or step out to its parent. Right:
     /// expand it, or step into its first child.
     pub(super) fn tree_expand(&mut self, expand: bool, cx: &mut Context<Self>) {
+        if self.files_shown() {
+            return self.file_tree_expand(expand, cx);
+        }
         let nodes = flatten(&self.tree.items);
         let Some(ix) = self.tree.state.read(cx).selected_index() else {
             return;
@@ -1223,6 +1285,10 @@ impl Workspace {
     /// Esc in the tree: drop the filter if there is one, else step back to the
     /// filter box.
     pub(super) fn tree_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The file tree has no filter box.
+        if self.files_shown() {
+            return;
+        }
         if self.tree.filter.is_empty() {
             self.focus_tree_filter(window, cx);
             return;
@@ -1235,7 +1301,10 @@ impl Workspace {
     }
 
     pub(super) fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.conn.is_none() || window.root::<gpui_component::Root>().flatten().is_none() {
+        if self.files_shown()
+            || self.conn.is_none()
+            || window.root::<gpui_component::Root>().flatten().is_none()
+        {
             return;
         }
         self.tree
@@ -1246,6 +1315,9 @@ impl Workspace {
     /// Shift+F10 / Menu key: the selected node's context menu, anchored under
     /// its row.
     pub(super) fn open_tree_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_shown() {
+            return self.open_file_menu(window, cx);
+        }
         let Some(meta) = self
             .tree
             .state
@@ -1265,6 +1337,38 @@ impl Workspace {
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             // Dismissing hands focus back to the tree.
             view::node_menu(menu.action_context(focus), &meta, &weak)
+        });
+        cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.tree.menu = None;
+            cx.notify();
+        })
+        .detach();
+        menu.focus_handle(cx).focus(window, cx);
+        self.tree.menu = Some((menu, at));
+        cx.notify();
+    }
+
+    /// Shift+F10 / Menu key on the file tree: the selected row's menu.
+    fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(meta) = self
+            .files
+            .state
+            .read(cx)
+            .selected_entry()
+            .and_then(|e| self.files.meta.get(&e.item().id).cloned())
+            .filter(view::has_file_menu)
+        else {
+            return;
+        };
+        let Some(bounds) = self.files.sel_bounds.get() else {
+            return;
+        };
+        let at: Point<Pixels> = gpui::point(bounds.left() + px(24.), bounds.bottom());
+        let weak = cx.weak_entity();
+        let focus = self.files.focus.clone();
+        let root = self.files.root.clone();
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.tree.menu = None;
@@ -1322,7 +1426,7 @@ mod tests {
                     let shown = shown_key(window, action, "Grid");
                     assert_eq!(shown, Some(spelled(keys)), "{}", action.name());
                 }
-                let global: [(&dyn gpui::Action, &str); 17] = [
+                let global: [(&dyn gpui::Action, &str); 18] = [
                     (&NewQueryTab, primary!("n")),
                     (&CloseTab, primary!("w")),
                     (&ApplyEdits, primary!("s")),
@@ -1340,6 +1444,7 @@ mod tests {
                     (&ToggleMessages, primary!("shift-m")),
                     (&RefreshSchemas, primary!("shift-r")),
                     (&FocusTree, primary!("1")),
+                    (&FocusFiles, primary!("shift-b")),
                 ];
                 for (action, keys) in global {
                     let shown = shown_key(window, action, "skimrow");
@@ -1481,6 +1586,29 @@ mod tests {
             };
             assert_eq!(action_for(cx, redo, &grid), ours("RedoEdit"));
             assert_eq!(action_for(cx, redo, &terminal), None);
+        });
+    }
+
+    /// The tree keys reach the file tree too — from our wrapper (keyboard
+    /// focus) and from the widget inside it (a click) — vim ones only with
+    /// vim on, and Esc / `/` (the schema tree's filter box) not at all.
+    #[gpui::test]
+    fn file_tree_keys_resolve(cx: &mut TestAppContext) {
+        new_workspace(cx);
+        cx.update(bind_nav_keys);
+        cx.update(|cx| {
+            let ours = |a: &str| Some(format!("skimrow::{a}"));
+            let files = ["skimrow", "FileTree"];
+            let clicked = ["skimrow", "FileTree", "Tree"];
+            let vim = ["skimrow", "FileTree vim"];
+            assert_eq!(action_for(cx, "down", &files), ours("TreeDown"));
+            assert_eq!(action_for(cx, "down", &clicked), ours("TreeDown"));
+            assert_eq!(action_for(cx, "enter", &clicked), ours("TreeOpenSelected"));
+            assert_eq!(action_for(cx, "home", &files), ours("TreeFirst"));
+            assert_eq!(action_for(cx, "shift-f10", &files), ours("TreeMenu"));
+            assert_eq!(action_for(cx, "j", &vim), ours("TreeDown"));
+            assert_eq!(action_for(cx, "j", &files), None);
+            assert_eq!(action_for(cx, "/", &vim), None);
         });
     }
 

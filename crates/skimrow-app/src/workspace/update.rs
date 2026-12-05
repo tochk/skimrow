@@ -354,6 +354,9 @@ impl Workspace {
             .iter()
             .filter_map(|t| {
                 let mut what = Vec::new();
+                if t.file_dirty() {
+                    what.push("unsaved file changes".to_string());
+                }
                 if t.editing.is_some() {
                     what.push("a cell being edited".to_string());
                 }

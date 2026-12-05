@@ -42,6 +42,7 @@ fn loader_icon() -> Icon {
 impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
+        let files_view = self.sidebar == SidebarView::Files;
         let connected = self.conn.is_some();
         let title = self
             .cfg
@@ -78,7 +79,7 @@ impl Workspace {
                     .tooltip_with_action("Keyboard shortcuts", &ToggleShortcuts, None)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_shortcuts(cx))),
             );
-        if connected {
+        if connected && !files_view {
             actions = actions.child(
                 Button::new("refresh")
                     .ghost()
@@ -109,6 +110,59 @@ impl Workspace {
                     .child(title),
             )
             .child(actions);
+
+        // The two views: the database's schema tree, the connection's folder.
+        let view_tab = |id: &'static str,
+                        icon: &'static str,
+                        label: &'static str,
+                        tip: &'static str,
+                        action: &dyn Action,
+                        view: SidebarView| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .tab_stop(false)
+                .icon(Icon::empty().path(icon))
+                .label(label)
+                .selected(self.sidebar == view)
+                .tooltip_with_action(tip, action, None)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.show_sidebar(view, cx)),
+                )
+        };
+        let views = h_flex()
+            .px_1()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(c.border)
+            .child(view_tab(
+                "sidebar-schema",
+                "icons/database.svg",
+                "Schema",
+                "Schema tree",
+                &FocusTree,
+                SidebarView::Schema,
+            ))
+            .child(view_tab(
+                "sidebar-files",
+                "icons/folder.svg",
+                "Files",
+                "Files — this connection's folder",
+                &FocusFiles,
+                SidebarView::Files,
+            ));
+        if files_view {
+            return v_flex()
+                .size_full()
+                .bg(c.sidebar)
+                .border_r_1()
+                .border_color(c.border)
+                .child(header)
+                .child(views)
+                .children(self.render_files(c, cx));
+        }
 
         // Zed-style filter box: narrows the tree to matching relations.
         let filter = connected.then(|| {
@@ -202,8 +256,126 @@ impl Workspace {
             .border_r_1()
             .border_color(c.border)
             .child(header)
+            .child(views)
             .children(filter)
             .child(body)
+    }
+
+    /// The sidebar's Files view: the folder's name and buttons over its tree;
+    /// without a folder, why not and a way to choose one.
+    fn render_files(&self, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let note = |text: &'static str| div().text_sm().text_color(c.fg_dim).child(text);
+        if self.conn_key.is_none() {
+            return vec![v_flex()
+                .p_3()
+                .gap_2()
+                .child(note("Not connected"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.fg_dim)
+                        .child("Each connection has its own folder of files."),
+                )
+                .into_any_element()];
+        }
+        let Some(root) = self.files.root.clone() else {
+            return vec![v_flex()
+                .p_3()
+                .gap_2()
+                .child(note("No folder for this connection"))
+                .child(
+                    h_flex().child(
+                        Button::new("files-open-folder")
+                            .small()
+                            .tab_stop(false)
+                            .icon(Icon::empty().path("icons/folder-open.svg"))
+                            .label("Open folder…")
+                            .loading(self.files.picking)
+                            .loading_icon(loader_icon())
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)),
+                            ),
+                    ),
+                )
+                .into_any_element()];
+        };
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        let full = root.display().to_string();
+        let button = |id: &'static str, icon: &'static str, tip: &'static str| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .tab_stop(false)
+                .icon(Icon::empty().path(icon))
+                .tooltip(tip)
+        };
+        let bar = h_flex()
+            .pl_3()
+            .pr_1()
+            .py(px(2.))
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .id("files-root")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.fg_dim)
+                    .truncate()
+                    .child(name)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                    }),
+            )
+            .child(
+                button(
+                    "files-choose",
+                    "icons/folder-open.svg",
+                    "Open another folder",
+                )
+                .loading(self.files.picking)
+                .loading_icon(loader_icon())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
+            )
+            .child(
+                button(
+                    "files-collapse",
+                    "icons/chevrons-down-up.svg",
+                    "Collapse all",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_files(cx))),
+            )
+            .child(
+                button("files-refresh", "icons/refresh-cw.svg", "Refresh files")
+                    .loading(self.files.loading())
+                    .loading_icon(loader_icon())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_files(cx))),
+            );
+        let weak = cx.weak_entity();
+        let body = div()
+            .flex_grow(1.)
+            .min_h(px(0.))
+            // As the schema tree: our focus + key context around the widget.
+            .track_focus(&self.files.focus)
+            .key_context(if self.settings.vim_navigation {
+                "FileTree vim"
+            } else {
+                "FileTree"
+            })
+            .child(tree(
+                &self.files.state,
+                move |ix, entry, selected, window, cx| {
+                    file_tree_row(ix, entry, selected, &weak, window, cx)
+                },
+            ));
+        vec![bar.into_any_element(), body.into_any_element()]
     }
 
     /// The sidebar while a connect is on: a spinner, what it's doing once that
@@ -292,8 +464,11 @@ impl Workspace {
             let group = SharedString::from(format!("tabgroup-{id}"));
             let kind_icon = match tab.kind {
                 TabKind::Table { .. } => "icons/table.svg",
+                TabKind::File { sql: true, .. } => "icons/file-code.svg",
                 _ => "icons/file.svg",
             };
+            // A File tab's whole path on hover (the chip shows its name).
+            let path = tab.file_path().map(|p| p.display().to_string());
             let tint = if is_active { c.fg } else { c.fg_dim };
             // Separate clickable regions (title = activate, x = close) so a close
             // click doesn't also re-activate a just-removed tab.
@@ -315,13 +490,18 @@ impl Workspace {
                     tree_icon(kind_icon, tint).into_any_element()
                 })
                 .child(div().max_w(px(180.)).truncate().child(tab.title.clone()))
+                .when_some(path, |d, path| {
+                    d.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                    })
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.activate_tab(idx, window, cx)
                 }));
             // Zed's "modified" dot, in the ×'s place until the chip is hovered.
             let dot = if tab.in_transaction {
                 Some(TX_AMBER)
-            } else if !tab.pending.is_empty() {
+            } else if !tab.pending.is_empty() || tab.file_dirty() {
                 Some(PENDING_BLUE)
             } else {
                 None
@@ -525,6 +705,36 @@ impl Workspace {
             (false, true) => "Grid vim",
             (false, false) => "Grid",
         };
+        // A file that isn't SQL: its editor under a Save button, nothing else.
+        if !tab.runs_sql() {
+            let toolbar = h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .bg(c.center)
+                .border_b_1()
+                .border_color(c.border)
+                .children(Self::save_button(tab, cx))
+                .children(Self::disk_badge(tab, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(c.fg_dim)
+                        .children(tab.file_path().map(|p| p.display().to_string())),
+                );
+            return v_flex()
+                .debug_selector(|| "tab-body".into())
+                .size_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .bg(c.center)
+                .child(toolbar)
+                .child(Self::editor_split(tab, None, c, cx));
+        }
         let is_editor = !matches!(tab.kind, TabKind::Table { .. });
         let has_result = !tab.headers.is_empty();
         let has_sql = match &tab.kind {
@@ -600,6 +810,7 @@ impl Workspace {
                         this.request_apply(tab_id, cx)
                     })),
             )
+            .children(Self::save_button(tab, cx))
             .child(divider())
             .child(
                 Button::new("add-row")
@@ -763,6 +974,9 @@ impl Workspace {
                     }),
             );
         }
+        if let Some(badge) = Self::disk_badge(tab, cx) {
+            toolbar = toolbar.child(divider()).child(badge);
+        }
         if tab.new_row_idx.is_some() {
             toolbar = toolbar.child(
                 Button::new("save-row")
@@ -858,6 +1072,79 @@ impl Workspace {
             .bg(c.center)
             .child(toolbar)
             .child(body)
+    }
+
+    /// A File tab's Save: lit while it has unsaved changes, spinning while
+    /// they're written.
+    fn save_button(tab: &Tab, cx: &mut Context<Self>) -> Option<Button> {
+        let doc = tab.doc.as_ref()?;
+        let tab_id = tab.id;
+        Some(
+            Button::new("save-file")
+                .ghost()
+                .tab_stop(false)
+                .icon(Icon::empty().path("icons/save.svg"))
+                .loading(doc.saving)
+                .loading_icon(loader_icon())
+                .tooltip_with_action("Save file", &ApplyEdits, None)
+                .disabled(!tab.file_needs_save() || doc.saving)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.save_file(tab_id, window, cx)
+                })),
+        )
+    }
+
+    /// A File tab whose file changed on disk under unsaved edits (with
+    /// Reload), or was deleted there.
+    fn disk_badge(tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let doc = tab.doc.as_ref()?;
+        let tab_id = tab.id;
+        let pill = |id: &'static str, text: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(2.))
+                .rounded_md()
+                .bg(rgba(TX_AMBER & 0xffffff00 | 0x26))
+                .text_xs()
+                .text_color(rgba(TX_AMBER))
+                .child(text)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+        };
+        if doc.disk_changed {
+            return Some(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(pill(
+                        "disk-changed",
+                        "Changed on disk",
+                        "The file changed on disk while you edited it. Save writes your \
+                         version over it; Reload takes the disk's (your edits are lost).",
+                    ))
+                    .child(
+                        Button::new("disk-reload")
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(false)
+                            .label("Reload")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.reload_file(tab_id, window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        doc.missing.then(|| {
+            pill(
+                "disk-missing",
+                "Deleted on disk",
+                "The file was deleted or moved on disk. Save writes it again.",
+            )
+            .into_any_element()
+        })
     }
 
     /// A Query / Scratch tab under its toolbar: the SQL editor over the
@@ -2260,6 +2547,34 @@ impl Workspace {
                         .child(field("SSL mode", &self.form.ssl))
                         .child(div().pl(label_w + px(8.)).py(px(4.)).child(ssh_on))
                         .when(self.form.ssh, |d| d.child(ssh_fields))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(label("Folder"))
+                                .child(
+                                    h_flex()
+                                        .w(px(380.))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .child(Input::new(&self.form.folder)),
+                                        )
+                                        .child(
+                                            Button::new("conn-folder-browse")
+                                                .icon(Icon::empty().path("icons/folder-open.svg"))
+                                                .tooltip("Choose the folder")
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.browse_conn_folder(cx)
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(hint("The sidebar's Files view shows this folder."))
                         .child(div().h(px(4.)))
                         .child(lines(
                             "Parameters",
@@ -2501,6 +2816,10 @@ impl Workspace {
                 "Connect timeout",
                 self.render_connect_timeout(c, cx).into_any_element(),
             ))
+            .child(setting_row(
+                "Largest file the Files view opens",
+                self.render_file_size(c, cx).into_any_element(),
+            ))
             .child(self.render_shell_setting(c, cx))
             // macOS copies and pastes with Cmd; Ctrl+C / Ctrl+V are the shell's.
             .when(!cfg!(target_os = "macos"), |d| {
@@ -2701,8 +3020,8 @@ impl Workspace {
                     ),
                 )
                 .child(div().text_xs().text_color(c.fg_dim).child(
-                    "Restarting discards staged changes and rolls back open transactions. \
-                 Otherwise the update installs when you quit.",
+                    "Restarting discards staged changes and unsaved file edits, and rolls \
+                 back open transactions. Otherwise the update installs when you quit.",
                 ))
                 .child(
                     h_flex()
@@ -2718,6 +3037,81 @@ impl Workspace {
                                 .danger()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.install_and_restart(window, cx)
+                                })),
+                        ),
+                );
+        self.modal_layer(v_flex().mt(px(120.)).w(px(460.)).child(body), cx)
+    }
+
+    /// "Save changes to …?" before a step drops File tabs with unsaved
+    /// changes (closing them, switching connections, closing the window).
+    fn render_confirm_unsaved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = palette(cx);
+        let names: Vec<String> = self
+            .unsaved
+            .iter()
+            .flat_map(|u| &u.tabs)
+            .filter_map(|&id| self.tab(id))
+            .map(|t| {
+                t.file_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| t.title.clone())
+            })
+            .collect();
+        let title = match self.unsaved.iter().flat_map(|u| &u.tabs).count() {
+            1 => format!(
+                "Save changes to {}?",
+                self.unsaved
+                    .as_ref()
+                    .and_then(|u| self.tab(u.tabs[0]))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default()
+            ),
+            n => format!("Save changes to {n} files?"),
+        };
+        let body =
+            v_flex()
+                .p_4()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.fg)
+                        .child(title),
+                )
+                .child(
+                    v_flex().gap_1().children(
+                        names
+                            .into_iter()
+                            .map(|n| div().text_xs().text_color(c.fg_dim).truncate().child(n)),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c.fg_dim)
+                        .child("Your changes are lost if you don't save them."),
+                )
+                .child(
+                    h_flex()
+                        .pt_1()
+                        .gap_2()
+                        .child(Button::new("unsaved-discard").label("Don't save").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.unsaved_discard(window, cx)
+                            }),
+                        ))
+                        .child(div().flex_1())
+                        .child(Button::new("unsaved-cancel").label("Cancel").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
+                        ))
+                        .child(
+                            Button::new("unsaved-save")
+                                .label("Save")
+                                .primary()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.unsaved_save(window, cx)
                                 })),
                         ),
                 );
@@ -2867,6 +3261,36 @@ impl Workspace {
                     }),
             )
             .child(step("timeout-more", "icons/plus.svg", more))
+    }
+
+    /// Settings' largest-file stepper: through `util::FILE_SIZE_STEPS` (MB).
+    fn render_file_size(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.settings.max_file_mb;
+        let (less, more) = util::file_size_steps(n);
+        let step = |id: &'static str, icon: &'static str, to: Option<u64>| {
+            Button::new(id)
+                .small()
+                .icon(Icon::empty().path(icon))
+                .disabled(to.is_none())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(to) = to {
+                        this.set_max_file_mb(to, cx)
+                    }
+                }))
+        };
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(step("file-size-less", "icons/minus.svg", less))
+            .child(
+                div()
+                    .w(px(64.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(c.fg)
+                    .child(format!("{n} MB")),
+            )
+            .child(step("file-size-more", "icons/plus.svg", more))
     }
 
     /// The keyboard-shortcut reference (F1): every section of
@@ -3216,12 +3640,11 @@ impl Workspace {
                 "win-max" => window.zoom_window(),
                 _ => {
                     // `remove_window` bypasses the OS close path, so the hook in
-                    // `Workspace::new` never runs — save geometry and tabs here.
-                    super::save_window_geometry(window);
-                    this.flush_session(cx);
-                    this.install_on_quit();
-                    session::store::flush_scratch();
-                    window.remove_window()
+                    // `Workspace::new` never runs — ask about unsaved files and
+                    // save geometry and tabs here.
+                    if this.request_close_window(cx) {
+                        this.close_window_now(window, cx)
+                    }
                 }
             }),
         );
@@ -3259,6 +3682,10 @@ impl Render for Workspace {
             self.restore_session(window, cx);
         }
         self.load_restored_tab(cx);
+        // The Files view follows the connection's folder.
+        if self.sidebar == SidebarView::Files {
+            self.sync_file_root(cx);
+        }
         self.flush_pending_shell(window, cx);
         self.tick_wait_labels(cx);
         self.flush_pending_key(window, cx);
@@ -3477,6 +3904,18 @@ impl Render for Workspace {
                 self.modal = None;
             }
         }
+        // The unsaved-changes question lives only as long as its dialog (Esc /
+        // the backdrop = Cancel), and goes once none of its files is changed.
+        if self.modal != Some(Modal::ConfirmUnsaved) {
+            self.unsaved = None;
+        } else if self
+            .unsaved
+            .as_ref()
+            .is_none_or(|u| self.dirty_files(&u.tabs).is_empty())
+        {
+            self.modal = None;
+            self.unsaved = None;
+        }
         // Nothing to restart into any more (installing, or it failed).
         if self.modal == Some(Modal::ConfirmRestart)
             && !matches!(self.update, UpdateState::Ready { .. })
@@ -3497,6 +3936,7 @@ impl Render for Workspace {
                 Some(self.render_confirm_apply(id, window, cx).into_any_element())
             }
             Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
+            Some(Modal::ConfirmUnsaved) => Some(self.render_confirm_unsaved(cx).into_any_element()),
             Some(Modal::TrustHostKey) => self
                 .host_key
                 .as_ref()
@@ -3545,7 +3985,10 @@ impl Workspace {
             .on_action(unless_terminal!(FocusGrid, |this, window, cx| this.focus_grid(window, cx)))
             .on_action(unless_terminal!(CloseTab, |this, window, cx| this
                 .close_active_tab(window, cx)))
-            .on_action(unless_terminal!(ApplyEdits, |this, window, cx| this.apply_active(cx)))
+            .on_action(unless_terminal!(ApplyEdits, |this, window, cx| this
+                .apply_active(window, cx)))
+            .on_action(unless_terminal!(FocusFiles, |this, window, cx| this
+                .focus_files(window, cx)))
             // The toolbar's buttons.
             .on_action(unless_terminal!(NewQueryTab, |this, window, cx| this
                 .open_query_tab(window, cx)))
@@ -3814,7 +4257,7 @@ fn welcome_pane(c: Colors) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(c.fg_dim)
-                .child("Open a table from the sidebar, or press + for a new query"),
+                .child("Open a table or a file from the sidebar, or press + for a new query"),
         )
 }
 
@@ -4094,6 +4537,232 @@ pub(super) fn node_menu(
             .item(copy_name(name.clone()))
         }
         NodeMeta::Leaf { name, .. } => menu.item(copy_name(name.clone())),
+        _ => menu,
+    }
+}
+
+/// One row of the file tree, as the schema tree's: indent guides, a chevron
+/// for directories, an icon (`.sql` files get the code one), the name. A
+/// file's name area opens it on mouse-down (stopping the widget's own
+/// select+toggle; a double click goes into its editor); right click = menu.
+fn file_tree_row(
+    ix: usize,
+    entry: &TreeEntry,
+    selected: bool,
+    weak: &WeakEntity<Workspace>,
+    _window: &mut Window,
+    cx: &mut App,
+) -> ListItem {
+    let c = palette(cx);
+    // The open file's icon (the theme's accent is too pale on the selection).
+    let blue = cx.theme().blue;
+    let item = entry.item();
+    let (meta, tree_state, sel_bounds, root, open) = match weak.upgrade() {
+        Some(ws) => {
+            let ws = ws.read(cx);
+            let meta = ws.files.meta.get(&item.id).cloned();
+            // The active tab's file, as Zed marks it.
+            let open = match (&meta, ws.active_tab().and_then(|t| t.file_path())) {
+                (Some(files::FileMeta::File(p)), Some(active)) => p.as_path() == active,
+                _ => false,
+            };
+            (
+                meta,
+                Some(ws.files.state.clone()),
+                Some(ws.files.sel_bounds.clone()),
+                ws.files.root.clone(),
+                open,
+            )
+        }
+        None => (None, None, None, None, false),
+    };
+
+    let mut guides = h_flex().h_full().flex_shrink_0();
+    for _ in 0..entry.depth() {
+        guides = guides.child(
+            div()
+                .w(px(12.))
+                .h_full()
+                .flex_shrink_0()
+                .child(div().w(px(1.)).h_full().ml(px(5.)).bg(c.border)),
+        );
+    }
+    let mut row = h_flex()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.))
+        .items_center()
+        .gap_1p5()
+        .overflow_hidden();
+    row = row.child(if entry.is_folder() {
+        tree_icon(chevron_icon(entry.is_expanded()), c.fg_dim).into_any_element()
+    } else {
+        div().w(px(14.)).flex_shrink_0().into_any_element()
+    });
+    row = match &meta {
+        Some(files::FileMeta::Dir(_)) => row
+            .child(tree_icon(
+                if entry.is_expanded() {
+                    "icons/folder-open.svg"
+                } else {
+                    "icons/folder.svg"
+                },
+                c.fg_dim,
+            ))
+            .child(div().truncate().child(item.label.clone())),
+        Some(files::FileMeta::File(path)) => {
+            let icon = if grid::is_sql_path(path) {
+                "icons/file-code.svg"
+            } else {
+                "icons/file.svg"
+            };
+            let pick = {
+                let weak = weak.clone();
+                let ts = tree_state.clone();
+                let path = path.clone();
+                move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    if let Some(ts) = &ts {
+                        ts.update(cx, |ts, cx| ts.set_selected_index(Some(ix), cx));
+                    }
+                    let double = ev.click_count >= 2;
+                    weak.update(cx, |this, cx| {
+                        this.click_tree_file(path.clone(), double, window, cx)
+                    })
+                    .ok();
+                }
+            };
+            row.child(
+                h_flex()
+                    .id(("file-open", ix))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .child(tree_icon(icon, if open { blue } else { c.fg_dim }))
+                    .child(
+                        div()
+                            .truncate()
+                            .when(open, |d| d.text_color(c.fg))
+                            .child(item.label.clone()),
+                    )
+                    .on_mouse_down(MouseButton::Left, pick),
+            )
+        }
+        Some(files::FileMeta::Loading) => row
+            .child(spinner().color(c.fg_dim).small())
+            .child(item.label.clone()),
+        Some(files::FileMeta::Failed { dir, message }) => {
+            let (weak, dir, message) = (weak.clone(), dir.clone(), message.clone());
+            row.child(
+                h_flex()
+                    .id(("file-retry", ix))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_color(c.danger)
+                    .child(tree_icon("icons/refresh-cw.svg", c.danger))
+                    .child(div().truncate().child(item.label.clone()))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(message.clone()).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        let dir = dir.clone();
+                        weak.update(cx, |this, cx| this.retry_dir(dir, cx)).ok();
+                    }),
+            )
+        }
+        _ => row.child(item.label.clone()),
+    };
+
+    let content = h_flex()
+        .h(px(24.))
+        .items_center()
+        .child(guides)
+        .child(row)
+        .children(sel_bounds.filter(|_| selected).map(|cell| {
+            canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                .absolute()
+                .size_full()
+        }));
+    let content: AnyElement = match meta.filter(has_file_menu) {
+        Some(meta) => {
+            let weak = weak.clone();
+            div()
+                .w_full()
+                .child(content)
+                .context_menu(move |menu, _, _| file_menu(menu, &meta, root.as_deref(), &weak))
+                .into_any_element()
+        }
+        None => content.into_any_element(),
+    };
+    ListItem::new(ix)
+        .h(px(24.))
+        .py_0()
+        .px_1()
+        .text_sm()
+        .rounded_md()
+        .child(content)
+}
+
+/// Whether a file-tree row has a context menu.
+pub(super) fn has_file_menu(meta: &files::FileMeta) -> bool {
+    matches!(meta, files::FileMeta::Dir(_) | files::FileMeta::File(_))
+}
+
+/// A file-tree row's menu (right click and Shift+F10): open / run a file,
+/// refresh a directory, copy either's path.
+pub(super) fn file_menu(
+    menu: PopupMenu,
+    meta: &files::FileMeta,
+    root: Option<&std::path::Path>,
+    weak: &WeakEntity<Workspace>,
+) -> PopupMenu {
+    let copy = |label: &'static str, text: String| {
+        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
+    };
+    let paths = |menu: PopupMenu, path: &std::path::Path| {
+        let menu = menu.item(copy("Copy path", path.display().to_string()));
+        match root.and_then(|r| files::relative_to(path, r)) {
+            Some(rel) => menu.item(copy("Copy relative path", rel.display().to_string())),
+            None => menu,
+        }
+    };
+    match meta {
+        files::FileMeta::File(path) => {
+            let (p, w) = (path.clone(), weak.clone());
+            let mut menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+                w.update(cx, |this, cx| {
+                    this.open_file_tab(p.clone(), window, cx);
+                })
+                .ok();
+            }));
+            if grid::is_sql_path(path) {
+                let (p, w) = (path.clone(), weak.clone());
+                menu = menu.item(
+                    PopupMenuItem::new("Run file").on_click(move |_, window, cx| {
+                        w.update(cx, |this, cx| this.run_file_path(p.clone(), window, cx))
+                            .ok();
+                    }),
+                );
+            }
+            paths(menu.separator(), path)
+        }
+        files::FileMeta::Dir(dir) => {
+            let (d, w) = (dir.clone(), weak.clone());
+            let menu = menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
+                w.update(cx, |this, cx| this.load_dir(d.clone(), cx)).ok();
+            }));
+            paths(menu.separator(), dir)
+        }
         _ => menu,
     }
 }

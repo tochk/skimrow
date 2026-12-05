@@ -1946,7 +1946,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("b", window, cx));
 
-                ws.apply_active(cx);
+                ws.apply_active(window, cx);
                 assert_eq!(ws.tab(id).unwrap().editing, None);
                 assert_eq!(ws.pending_statements(id).len(), 1);
                 assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));

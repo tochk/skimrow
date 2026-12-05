@@ -37,9 +37,17 @@ impl Workspace {
         self.commit_cell_edit(cx);
         self.active = Some(idx);
         // Auto-reveal: a Table tab selects + scrolls to its node in the sidebar.
-        if let TabKind::Table { schema, table } = &self.tabs[idx].kind {
-            let (s, t) = (schema.clone(), table.clone());
-            self.reveal_relation(&s, &t, cx);
+        // A File tab, its file in the Files view.
+        match &self.tabs[idx].kind {
+            TabKind::Table { schema, table } => {
+                let (s, t) = (schema.clone(), table.clone());
+                self.reveal_relation(&s, &t, cx);
+            }
+            TabKind::File { path, .. } => {
+                let path = path.clone();
+                self.reveal_file(&path, cx);
+            }
+            _ => {}
         }
         self.focus_editor(window, cx);
         self.mark_session_dirty(cx);
@@ -188,23 +196,9 @@ impl Workspace {
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
 
+    /// Close tab `id` (asking first if it is a file with unsaved changes).
     pub(super) fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let active_id = self.active_id();
-        self.tabs.remove(idx);
-        if self.tabs.is_empty() {
-            self.active = None;
-        } else if active_id == Some(id) {
-            // Closed the active tab: focus the neighbor at the same slot (clamped).
-            self.active = Some(idx.min(self.tabs.len() - 1));
-        } else {
-            // Some other tab closed: keep the same active tab (index may have shifted).
-            self.active = active_id.and_then(|aid| self.tabs.iter().position(|t| t.id == aid));
-        }
-        self.mark_session_dirty(cx);
-        cx.notify();
+        self.close_tabs(vec![id], cx);
     }
 
     /// Keep only `id` (tab-strip context menu "Close Others").
@@ -212,10 +206,13 @@ impl Workspace {
         if !self.tabs.iter().any(|t| t.id == id) {
             return;
         }
-        self.tabs.retain(|t| t.id == id);
-        self.active = Some(0);
-        self.mark_session_dirty(cx);
-        cx.notify();
+        let others = self
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .filter(|&t| t != id)
+            .collect();
+        self.close_tabs(others, cx);
     }
 
     /// Drop every tab after `id` (tab-strip context menu "Close to the Right").
@@ -223,22 +220,48 @@ impl Workspace {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        if idx + 1 >= self.tabs.len() {
-            return;
-        }
-        self.tabs.truncate(idx + 1);
-        // Only move focus if the active tab was one of the closed ones.
-        if self.active.is_none_or(|a| a > idx) {
-            self.active = Some(idx);
-        }
-        self.mark_session_dirty(cx);
-        cx.notify();
+        let right = self.tabs[idx + 1..].iter().map(|t| t.id).collect();
+        self.close_tabs(right, cx);
     }
 
-    /// Drop every tab (e.g. on connection switch — old results are invalid).
+    /// Drop every tab (tab-strip context menu "Close All").
     pub(super) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        self.tabs.clear();
-        self.active = None;
+        let all = self.tabs.iter().map(|t| t.id).collect();
+        self.close_tabs(all, cx);
+    }
+
+    /// Close these tabs — after asking, when files among them have unsaved
+    /// changes (the dialog then closes them, or not).
+    fn close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        if ids.is_empty() || self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
+        {
+            return;
+        }
+        self.remove_tabs(&ids, cx);
+    }
+
+    /// Drop these tabs, no questions asked. The active tab stays if it is
+    /// kept; else the first kept one at or after its place takes over (the
+    /// neighbour sliding into the slot), else the last kept one.
+    pub(super) fn remove_tabs(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|t| ids.contains(&t.id)) {
+            return;
+        }
+        let active = self.active.unwrap_or(0);
+        let next = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !ids.contains(&t.id))
+            .find(|&(i, _)| i >= active)
+            .map(|(_, t)| t.id);
+        self.tabs.retain(|t| !ids.contains(&t.id));
+        self.active = match next {
+            Some(id) => self.tabs.iter().position(|t| t.id == id),
+            None => self.tabs.len().checked_sub(1),
+        };
+        // A closed file's directory may not need watching any more.
+        self.sync_watches();
         self.mark_session_dirty(cx);
         cx.notify();
     }

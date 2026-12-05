@@ -214,6 +214,11 @@ impl Workspace {
         }
         let Some(tab) = self.active_tab() else { return };
         let id = tab.id;
+        if !tab.runs_sql() {
+            self.status = "Only .sql files run".into();
+            cx.notify();
+            return;
+        }
         if matches!(tab.kind, TabKind::Table { .. }) {
             self.apply_where(id, cx);
         } else if let Some(stmt) = self.editor_statement(id, cx) {
@@ -260,6 +265,11 @@ impl Workspace {
         }
         let Some(id) = self.active_id() else { return };
         if self.refuse_if_running(id, cx) {
+            return;
+        }
+        if self.active_tab().is_some_and(|t| !t.runs_sql()) {
+            self.status = "Only .sql files run".into();
+            cx.notify();
             return;
         }
         // Like Run: the selection or the statement under the cursor, which an
@@ -733,7 +743,7 @@ impl Workspace {
     /// text would leave it.
     pub(super) fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else { return };
-        if matches!(tab.kind, TabKind::Table { .. }) {
+        if matches!(tab.kind, TabKind::Table { .. }) || !tab.runs_sql() {
             self.status = "Nothing to format".into();
             cx.notify();
             return;
