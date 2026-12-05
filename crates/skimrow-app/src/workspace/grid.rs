@@ -382,6 +382,7 @@ impl TableDelegate for ResultDelegate {
                 item(remove.into(), whole, |w, id, _, _, cx| {
                     w.delete_current_row(id, cx)
                 })
+                .action(Box::new(super::keynav::GridRemoveRows))
                 .disabled(!row_ok),
             )
             .item(

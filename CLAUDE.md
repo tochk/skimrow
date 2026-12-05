@@ -666,7 +666,8 @@ The WSL host can run Windows exes directly:
   `base_sql` under its header sort. (`render_center` = tab strip + active tab body |
   welcome pane.) Groups, divided by 1px rules: Run + Apply ✓ / Revert ↶ (enabled with staged
   changes) | row actions | pager (Table tabs) | Explain / Explain Analyze / Export + ▾ /
-  Copy (/ Format) as ICON buttons, then the staged-changes and transaction badges. Toolbar
+  Copy (/ Format) as ICON buttons, then the staged-changes and transaction badges. Its bg is
+  `c.center` (Zed's toolbar = editor color) so the active tab chip runs on into it. Toolbar
   icons get NO explicit
   `text_color` (except the semantic red/green ones): inside a gpui-component `Button`
   the icon inherits the button's text color, which is what dims it when disabled — a
@@ -727,9 +728,19 @@ The WSL host can run Windows exes directly:
   `TableSql.reversed` says so; `run_sql` flips the rows back (`table_page_of` →
   `Tab.last_page`, so a reload of `last_sql` after Apply still knows). No ORDER BY = no
   reversal: an unordered table has no "end" to read from, so Last = count + OFFSET.
-- **Tab strip scrolls** (`render_tab_strip`): the chips sit in an `overflow_x_scroll`
-  container (a vertical wheel scrolls it — gpui maps it onto an x-only scroller), with `+` /
-  scratch right after it, never scrolled away. The active chip is revealed by
+- **Tab bar = Zed's** (`render_tab_strip`, the user's ask — the old chips "looked cheap"):
+  bar + inactive chips in `c.header`, the active chip in `c.center` with NO rule under it
+  (runs on into the toolbar), 1px rules between chips via `view.rs::tab_edges` (Zed's
+  `ui::Tab` position logic: left edge before the active chip, right edge after it, both on
+  it, 1px padding for each missing edge), bar's bottom rule = an absolute overlay UNDER the
+  chips. The × shows on hover only (`group_hover` → `visible`); otherwise that slot holds a
+  dot: amber = open transaction, blue = staged changes (Zed's "modified" dot). Middle click
+  closes (skipped while autoscroll runs — its release would land there); a double click on
+  the empty bar end (`tab-strip-end`, the LAST child so chip scroll indices stay theirs)
+  opens a query. `+` / scratch are pinned at the bar's right end (`border_l`).
+- **Tab strip scrolls**: the chips sit in an `overflow_x_scroll`
+  container (a vertical wheel scrolls it — gpui maps it onto an x-only scroller), the
+  buttons outside it, never scrolled away. The active chip is revealed by
   `tabs.rs::reveal_active_chip`, NOT `ScrollHandle::scroll_to_item`: gpui applies that in
   prepaint BEFORE refreshing the scroller's own bounds, so on the first frame with chips it
   measured against the empty (0-wide) strip and scrolled a chip too far (the restored active
@@ -1024,6 +1035,26 @@ The WSL host can run Windows exes directly:
   - **Shortcut reference** (F1, keyboard button in the sidebar header, palette,
     Settings → "Show"): `render_shortcuts` draws `keynav::SHORTCUTS`, a hand-kept
     table — add a row there whenever a binding is added or changed.
+  - **Every toolbar / tab-bar / sidebar / status-bar button has a key** (the user's ask), shown
+    in its tooltip by `Button::tooltip_with_action(text, &Action, context)` (gpui-component
+    draws the key, muted, at the right — never write keys into the text). The tooltip shows
+    the action's HIGHEST-PRECEDENCE = LAST-bound binding, so chords bound under both Ctrl and
+    Cmd go through `keynav::ctrl_and_cmd!` (platform's own last; `cmd-*` off macOS reads
+    "Win+…") and new ones through `primary!` (one per OS). Both are macros because
+    `KeyBinding::new` wants a `&'static str`. Grid-row keys (Insert / Delete / Ctrl+D, on
+    `"Grid"`) pass `Some("Grid")` / `Some("Grid vim")` so the lookup finds them without focus
+    (under vim Ctrl+D pages → no key shown for duplicate). Chosen chords (Zed / DataGrip /
+    pgAdmin, avoiding the editor's own): Ctrl+N new query, Ctrl+. Stop (the editor's
+    code-actions chord — handed on when nothing runs), Ctrl+Alt+Z revert, Ctrl+R / F5
+    refresh, F7 / Shift+F7 explain, Alt+Home/PgUp/PgDn/End pager (`page_key` obeys
+    `tabs::page_moves`, the buttons' rule), Ctrl+Shift+S export, Ctrl+Alt+C copy TSV,
+    Ctrl+Shift+I format (Zed's; takes over gpui-component's debug-build inspector),
+    Ctrl+Shift+L / M log / messages, Ctrl+Shift+R schemas; Insert (Cmd+I) add row, Delete
+    (Cmd+Backspace) stage removal of the selected rows. Save row has none.
+    `keynav::tests::toolbar_tooltips_show_the_platform_keys` checks what each tooltip shows.
+  - **Dialog close with nothing to hand focus back to** (the connections dialog at startup:
+    nothing was focused when it opened) → `root_focus`. Left on the gone panel, keys
+    dispatched from the window root only and every chord was dead until a click.
   - Verifying: synthetic `xdotool key` DOES reach the app on WSL X11 once the window
     is activated + focused (`xdotool windowactivate/windowfocus`); the whole feature
     was checked that way with `import -window` screenshots.
@@ -1205,8 +1236,10 @@ The WSL host can run Windows exes directly:
   LAST result set (a `Columns` event clears earlier rows; it used to append them under the
   last headers) and a `Finished` per statement; above a grid the messages keep to a few
   scrolling lines. Cleared by the next result / error (not at run start) or their ×. A grid
-  that stops being drawn while focused hands focus to the editor (`flush_pending_focus`),
-  else no key would reach anything.
+  that stops being drawn while focused — messages in its place, or EXPLAIN's plan (F7 from
+  the grid) — hands focus to the editor / a Table tab's WHERE (`flush_pending_focus`): gpui
+  dispatches keys for a focus that isn't in the rendered frame from the window ROOT, so no
+  key would reach anything.
 
 - **Schema-aware completion = the bundled `sqls` LSP server, driven in-process** (`src/lsp.rs`).
   NOT a homegrown completer and NOT a hand-rolled protocol server — it's a real LSP client to

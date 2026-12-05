@@ -17,8 +17,8 @@ use gpui::{
 use gpui_component::TitleBar;
 use skimrow_db::{ConnectionConfig, DbHandle, SslMode};
 use workspace::{
-    ClosePalette, RunQuery, ToggleConnections, TogglePalette, ToggleScratch, ToggleSettings,
-    ToggleTerminal, Workspace,
+    CancelQuery, ClosePalette, RunQuery, ToggleConnections, TogglePalette, ToggleScratch,
+    ToggleSettings, ToggleTerminal, Workspace,
 };
 
 fn main() {
@@ -83,21 +83,20 @@ fn main() {
         // light/dark switch) only touches colors, so this survives a theme swap.
         workspace::colors::show_scrollbars_always(cx);
 
-        cx.bind_keys([
-            KeyBinding::new("ctrl-enter", RunQuery, None),
-            KeyBinding::new("cmd-enter", RunQuery, None),
-            KeyBinding::new("ctrl-shift-p", TogglePalette, None),
-            KeyBinding::new("cmd-shift-p", TogglePalette, None),
-            KeyBinding::new("escape", ClosePalette, None),
-            KeyBinding::new("ctrl-`", ToggleTerminal, None),
-            KeyBinding::new("cmd-`", ToggleTerminal, None),
-            KeyBinding::new("ctrl-shift-o", ToggleConnections, None),
-            KeyBinding::new("cmd-shift-o", ToggleConnections, None),
-            KeyBinding::new("ctrl-shift-e", ToggleScratch, None),
-            KeyBinding::new("cmd-shift-e", ToggleScratch, None),
-            KeyBinding::new("ctrl-,", ToggleSettings, None),
-            KeyBinding::new("cmd-,", ToggleSettings, None),
-        ]);
+        // Ctrl and Cmd both, the platform's own last: tooltips show an
+        // action's last-bound keys.
+        let mut keys = vec![KeyBinding::new("escape", ClosePalette, None)];
+        keys.extend(workspace::ctrl_and_cmd!("enter", RunQuery, None));
+        keys.extend(workspace::ctrl_and_cmd!("shift-p", TogglePalette, None));
+        keys.extend(workspace::ctrl_and_cmd!("`", ToggleTerminal, None));
+        keys.extend(workspace::ctrl_and_cmd!("shift-o", ToggleConnections, None));
+        keys.extend(workspace::ctrl_and_cmd!("shift-e", ToggleScratch, None));
+        keys.extend(workspace::ctrl_and_cmd!(",", ToggleSettings, None));
+        // Stop: Cmd+. is macOS's own "cancel"; the editor's code-actions
+        // chord, which skimrow doesn't use (the handler passes it on when
+        // nothing runs).
+        keys.push(KeyBinding::new(workspace::primary!("."), CancelQuery, None));
+        cx.bind_keys(keys);
         // Grid / tree / pane navigation. After `gpui_component::init` on purpose:
         // these override some of the widgets' own bindings.
         workspace::bind_nav_keys(cx);

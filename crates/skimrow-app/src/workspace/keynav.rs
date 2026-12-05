@@ -67,6 +67,23 @@ actions!(
         GridCopyCell,
         GridDuplicateRow,
         GridPasteCell,
+        GridAddRow,
+        GridRemoveRows,
+        NewQueryTab,
+        RevertEdits,
+        RefreshData,
+        ExplainQuery,
+        ExplainAnalyze,
+        ExportResult,
+        CopyResult,
+        FormatSql,
+        PageFirst,
+        PagePrev,
+        PageNext,
+        PageLast,
+        ToggleQueryLog,
+        ToggleMessages,
+        RefreshSchemas,
         TreeUp,
         TreeDown,
         TreeLeft,
@@ -88,6 +105,37 @@ actions!(
 /// Rows a page key moves in the tree (its scroll handle is private, so the
 /// real viewport height isn't available).
 const TREE_PAGE: usize = 15;
+
+/// `"cmd-<key>"` on macOS, `"ctrl-<key>"` elsewhere: the platform's command
+/// modifier.
+macro_rules! primary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+pub(crate) use primary;
+
+/// `$key` bound under both Ctrl and Cmd, the platform's own modifier LAST: a
+/// tooltip or menu shows an action's last-bound keys, and Cmd off macOS reads
+/// "Win+…".
+macro_rules! ctrl_and_cmd {
+    ($key:literal, $action:expr, $context:expr) => {{
+        let (other, own) = if cfg!(target_os = "macos") {
+            (concat!("ctrl-", $key), concat!("cmd-", $key))
+        } else {
+            (concat!("cmd-", $key), concat!("ctrl-", $key))
+        };
+        [
+            gpui::KeyBinding::new(other, $action, $context),
+            gpui::KeyBinding::new(own, $action, $context),
+        ]
+    }};
+}
+pub(crate) use ctrl_and_cmd;
 
 /// Register the navigation bindings. Must run AFTER `gpui_component::init`:
 /// the arrow keys override the widgets' own bindings in the same contexts.
@@ -112,18 +160,8 @@ pub fn bind_nav_keys(cx: &mut App) {
         // Panes, tabs, apply. Handled on the workspace root, which hands them
         // back to the terminal when that has focus (they are shell keys there).
         KeyBinding::new("f1", ToggleShortcuts, None),
-        KeyBinding::new("ctrl-1", FocusTree, None),
-        KeyBinding::new("cmd-1", FocusTree, None),
-        KeyBinding::new("ctrl-2", FocusEditor, None),
-        KeyBinding::new("cmd-2", FocusEditor, None),
-        KeyBinding::new("ctrl-3", FocusGrid, None),
-        KeyBinding::new("cmd-3", FocusGrid, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("ctrl-s", ApplyEdits, None),
-        KeyBinding::new("cmd-s", ApplyEdits, None),
         // Field to field (see the module docs).
         KeyBinding::new("tab", FocusNextField, Some("skimrow")),
         // Tab takes the highlighted completion, as in Zed. Same context as the
@@ -205,7 +243,37 @@ pub fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("shift-g", TreeLast, TREE_VIM),
         KeyBinding::new("/", TreeFocusFilter, TREE_VIM),
         KeyBinding::new("down", FilterToTree, Some("TreeFilter")),
+        // Grid rows: Delete stages the selected rows' removal (the − button).
+        KeyBinding::new("delete", GridRemoveRows, GRID),
+        // The toolbar's buttons (their tooltips show these). No context:
+        // handled on the workspace root, handed back inside the terminal.
+        KeyBinding::new("f5", RefreshData, None),
+        KeyBinding::new("f7", ExplainQuery, None),
+        KeyBinding::new("shift-f7", ExplainAnalyze, None),
+        KeyBinding::new("alt-home", PageFirst, None),
+        KeyBinding::new("alt-pageup", PagePrev, None),
+        KeyBinding::new("alt-pagedown", PageNext, None),
+        KeyBinding::new("alt-end", PageLast, None),
     ];
+    keys.extend(ctrl_and_cmd!("1", FocusTree, None));
+    keys.extend(ctrl_and_cmd!("2", FocusEditor, None));
+    keys.extend(ctrl_and_cmd!("3", FocusGrid, None));
+    keys.extend(ctrl_and_cmd!("w", CloseTab, None));
+    keys.extend(ctrl_and_cmd!("s", ApplyEdits, None));
+    keys.extend([
+        // After F5, so tooltips show this one.
+        KeyBinding::new(primary!("r"), RefreshData, None),
+        KeyBinding::new(primary!("n"), NewQueryTab, None),
+        KeyBinding::new(primary!("alt-z"), RevertEdits, None),
+        KeyBinding::new(primary!("shift-s"), ExportResult, None),
+        KeyBinding::new(primary!("alt-c"), CopyResult, None),
+        // Zed's Format chord (it takes over gpui-component's debug-build
+        // inspector toggle).
+        KeyBinding::new(primary!("shift-i"), FormatSql, None),
+        KeyBinding::new(primary!("shift-l"), ToggleQueryLog, None),
+        KeyBinding::new(primary!("shift-m"), ToggleMessages, None),
+        KeyBinding::new(primary!("shift-r"), RefreshSchemas, None),
+    ]);
     // Grid cell clipboard + duplicate row (DataGrip's clone-row chord), per OS:
     // the row menu shows each action's LAST-bound keys, and `cmd` off macOS is
     // the Windows / Super key. Off macOS Ctrl+D stays vim's half page down.
@@ -215,6 +283,10 @@ pub fn bind_nav_keys(cx: &mut App) {
             KeyBinding::new("cmd-v", GridPasteCell, GRID),
             KeyBinding::new("cmd-d", GridDuplicateRow, GRID),
             KeyBinding::new("cmd-a", GridSelectAll, GRID),
+            // A Mac keyboard has no Insert, and its Delete is Backspace.
+            KeyBinding::new("insert", GridAddRow, GRID),
+            KeyBinding::new("cmd-i", GridAddRow, GRID),
+            KeyBinding::new("cmd-backspace", GridRemoveRows, GRID),
         ]);
     } else {
         keys.extend([
@@ -222,6 +294,7 @@ pub fn bind_nav_keys(cx: &mut App) {
             KeyBinding::new("ctrl-v", GridPasteCell, GRID),
             KeyBinding::new("ctrl-d", GridDuplicateRow, Some("Grid && !vim")),
             KeyBinding::new("ctrl-a", GridSelectAll, GRID),
+            KeyBinding::new("insert", GridAddRow, GRID),
         ]);
     }
     // Clipboard keys in the terminal, per OS because a menu shows an action's
@@ -279,6 +352,8 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Settings", "Ctrl+,"),
             ("Connections", "Ctrl+Shift+O"),
             ("Terminal", "Ctrl+`"),
+            ("Query log / messages panel", "Ctrl+Shift+L / Ctrl+Shift+M"),
+            ("Refresh schemas", "Ctrl+Shift+R"),
             (
                 "Copy in the terminal",
                 "Ctrl+C with a selection / Ctrl+Shift+C",
@@ -296,6 +371,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Focus result grid", "Ctrl+3"),
             ("Next / previous field", "Tab / Shift+Tab"),
             ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            ("New query tab", "Ctrl+N"),
             ("Close tab", "Ctrl+W"),
             ("Scratch editor", "Ctrl+Shift+E"),
         ],
@@ -304,8 +380,19 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         "QUERY",
         &[
             ("Run selection, or statement under cursor", "Ctrl+Enter"),
+            ("Stop the running query", "Ctrl+."),
             ("Accept completion", "Enter / Tab"),
+            ("Format SQL", "Ctrl+Shift+I"),
+            ("Explain / Explain Analyze", "F7 / Shift+F7"),
             ("Apply staged changes", "Ctrl+S"),
+            ("Revert staged changes", "Ctrl+Alt+Z"),
+            ("Refresh data", "Ctrl+R / F5"),
+            (
+                "First / previous / next / last page",
+                "Alt+Home / PgUp / PgDn / End",
+            ),
+            ("Export result (format: Settings)", "Ctrl+Shift+S"),
+            ("Copy result as TSV", "Ctrl+Alt+C"),
         ],
     ),
     (
@@ -323,7 +410,12 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("Select all rows", "Ctrl+A"),
             ("Copy cell", "Ctrl+C"),
             ("Paste into cell (staged)", "Ctrl+V"),
+            ("Add row", "Insert (Cmd+I on macOS)"),
             ("Duplicate selected rows (staged)", "Ctrl+D"),
+            (
+                "Remove selected rows (staged)",
+                "Delete (Cmd+Backspace on macOS)",
+            ),
             ("Row menu: remove, duplicate, copy, paste", "Right click"),
         ],
     ),
@@ -573,22 +665,28 @@ impl Workspace {
     /// edit without a `&mut Window` at hand (the input's own events). The input
     /// unmounts with the edit, and focus would otherwise fall off the grid.
     ///
-    /// Also: a Query / Scratch tab's grid isn't drawn once a run returned no
-    /// rows — focus left on it would reach nothing (no key would work), so it
-    /// goes to the editor.
+    /// Also: a grid isn't drawn while EXPLAIN's plan is up, nor (Query /
+    /// Scratch tabs) once a run returned no rows — focus left on it would
+    /// reach nothing (no key would work), so it goes to the editor (a Table
+    /// tab's WHERE box).
     pub(super) fn flush_pending_focus(&mut self, window: &mut Window, cx: &mut App) {
         let pending = std::mem::take(&mut self.pending_grid_focus);
         let Some(tab) = self.active_tab() else {
             return;
         };
-        if !tab.shows_grid() {
-            let lost = !matches!(tab.kind, TabKind::Table { .. })
-                && tab.grid_focus.is_focused(window)
+        // Messages or a query plan (F7 from the grid) in its place: a focus
+        // left on the undrawn grid reaches no key handler at all.
+        if tab.plan.is_some() || !tab.shows_grid() {
+            let lost = tab.grid_focus.is_focused(window)
                 // Focusing an input needs the window's `Root` (absent in
                 // headless tests).
                 && window.root::<gpui_component::Root>().flatten().is_some();
             if lost {
-                tab.editor.read(cx).focus_handle(cx).focus(window, cx);
+                let input = match tab.kind {
+                    TabKind::Table { .. } => tab.where_input.read(cx).focus_handle(cx),
+                    _ => tab.editor.read(cx).focus_handle(cx),
+                };
+                input.focus(window, cx);
             }
             return;
         }
@@ -916,6 +1014,71 @@ impl Workspace {
         }
     }
 
+    /// Insert on the grid: the + button.
+    pub(super) fn grid_add_row(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active_id() else { return };
+        if !self.refuse_if_running(id, cx) {
+            self.add_row(id, cx);
+        }
+    }
+
+    /// Delete on the grid: the − button — stage the selected rows' removal
+    /// (or take it back, when every one of them already is).
+    pub(super) fn grid_remove_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else { return };
+        if tab.edit_target.is_none() || tab.cursor.is_none() {
+            return;
+        }
+        let id = tab.id;
+        if !self.refuse_if_running(id, cx) {
+            self.delete_current_row(id, cx);
+        }
+    }
+
+    /// The toolbar's ↶ from the keyboard: only with something staged — with
+    /// nothing, it would just reload the rows.
+    pub(super) fn revert_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .active_tab()
+            .filter(|t| !t.pending.is_empty())
+            .map(|t| t.id)
+        {
+            self.cancel_pending(id, cx);
+        }
+    }
+
+    /// The toolbar's Refresh from the keyboard (a tab that has run something).
+    pub(super) fn refresh_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .active_tab()
+            .filter(|t| t.base_sql.is_some())
+            .map(|t| t.id)
+        {
+            self.reload_data(id, cx);
+        }
+    }
+
+    /// A pager key: the button's move, when the button would be enabled.
+    pub(super) fn page_key(&mut self, to: PageMove, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .active_tab()
+            .filter(|t| matches!(t.kind, TabKind::Table { .. }))
+        else {
+            return;
+        };
+        let id = tab.id;
+        let (back, more) = tabs::page_moves(tab, cx);
+        let on = match to {
+            PageMove::First | PageMove::Prev => back,
+            PageMove::Next | PageMove::Last => more,
+        };
+        if tab.running {
+            self.refuse_if_running(id, cx);
+        } else if on {
+            self.go_page(id, to, cx);
+        }
+    }
+
     /// Type-to-edit: a printable key on the cursor cell opens the editor with
     /// that character replacing the value. Off under vim navigation, where bare
     /// letters are commands.
@@ -1097,6 +1260,182 @@ mod tests {
     use super::*;
     use crate::workspace::test_support::*;
     use gpui::TestAppContext;
+
+    /// What a tooltip shows for `action` — gpui-component's `Kbd` lookup: the
+    /// highest-precedence binding in `context` (none = a key bound globally).
+    fn shown_key(window: &Window, action: &dyn gpui::Action, context: &str) -> Option<String> {
+        use gpui::AsKeystroke as _;
+        let context = gpui::KeyContext::parse(context).unwrap();
+        let binding = window.highest_precedence_binding_for_action_in_context(action, context)?;
+        Some(gpui_component::kbd::Kbd::format(
+            binding.keystrokes().first()?.as_keystroke(),
+        ))
+    }
+
+    /// How `Kbd` spells `keys` on this platform.
+    fn spelled(keys: &'static str) -> String {
+        gpui_component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap())
+    }
+
+    /// Every toolbar button's tooltip names its key, with this platform's
+    /// modifier: Cmd bound off macOS (or Ctrl bound last on it) would show as
+    /// "Win+…" / "⌃…".
+    #[gpui::test]
+    fn toolbar_tooltips_show_the_platform_keys(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        cx.update(bind_nav_keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                let mac = cfg!(target_os = "macos");
+                let grid: [(&dyn gpui::Action, &str); 3] = [
+                    (&GridAddRow, if mac { "cmd-i" } else { "insert" }),
+                    (&GridDuplicateRow, primary!("d")),
+                    (
+                        &GridRemoveRows,
+                        if mac { "cmd-backspace" } else { "delete" },
+                    ),
+                ];
+                for (action, keys) in grid {
+                    let shown = shown_key(window, action, "Grid");
+                    assert_eq!(shown, Some(spelled(keys)), "{}", action.name());
+                }
+                let global: [(&dyn gpui::Action, &str); 18] = [
+                    (&NewQueryTab, primary!("n")),
+                    (&CloseTab, primary!("w")),
+                    (&ApplyEdits, primary!("s")),
+                    (&RevertEdits, primary!("alt-z")),
+                    (&RefreshData, primary!("r")),
+                    (&ExplainQuery, "f7"),
+                    (&ExplainAnalyze, "shift-f7"),
+                    (&ExportResult, primary!("shift-s")),
+                    (&CopyResult, primary!("alt-c")),
+                    (&FormatSql, primary!("shift-i")),
+                    (&PageFirst, "alt-home"),
+                    (&PagePrev, "alt-pageup"),
+                    (&PageNext, "alt-pagedown"),
+                    (&PageLast, "alt-end"),
+                    (&ToggleQueryLog, primary!("shift-l")),
+                    (&ToggleMessages, primary!("shift-m")),
+                    (&RefreshSchemas, primary!("shift-r")),
+                    (&FocusTree, primary!("1")),
+                ];
+                for (action, keys) in global {
+                    let shown = shown_key(window, action, "skimrow");
+                    assert_eq!(shown, Some(spelled(keys)), "{}", action.name());
+                }
+                // Under vim Ctrl+D pages: no key to show for duplicate there.
+                if !mac {
+                    assert_eq!(shown_key(window, &GridDuplicateRow, "Grid vim"), None);
+                }
+            })
+            .unwrap();
+    }
+
+    /// Delete on the grid stages the selected rows' removal, like the −
+    /// button — and does nothing while the tab runs or isn't editable.
+    #[gpui::test]
+    fn delete_key_marks_the_selected_rows(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 4, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.set_cursor(id, 1, 0, cx);
+                ws.extend_cursor_row(id, 2, cx);
+                ws.tab_mut(id).unwrap().running = true;
+                window.dispatch_action(Box::new(GridRemoveRows), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let id = ws.active_id().unwrap();
+                assert!(ws.tab(id).unwrap().pending.is_empty(), "running");
+                ws.tab_mut(id).unwrap().running = false;
+                window.dispatch_action(Box::new(GridRemoveRows), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let id = ws.active_id().unwrap();
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.pending.len(), 2);
+                assert_eq!(tab.deleted_rows, HashSet::from([1, 2]));
+                // Again on the same rows: taken back, like −.
+                window.dispatch_action(Box::new(GridRemoveRows), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let id = ws.active_id().unwrap();
+                assert!(ws.tab(id).unwrap().deleted_rows.is_empty());
+                // Not an editable result: nothing to delete from.
+                ws.tab_mut(id).unwrap().edit_target = None;
+                window.dispatch_action(Box::new(GridRemoveRows), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, _| {
+                let id = ws.active_id().unwrap();
+                assert!(ws.tab(id).unwrap().pending.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// The keys for the toolbar's add / revert / new-tab buttons reach them;
+    /// revert only with something staged (with nothing it would reload).
+    #[gpui::test]
+    fn toolbar_keys_reach_their_buttons(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                // A fresh workspace opens the connections dialog, which
+                // swallows the chords.
+                ws.close_modal(cx);
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                window.dispatch_action(Box::new(GridAddRow), cx);
+                window.dispatch_action(Box::new(NewQueryTab), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                assert_eq!(ws.tabs.len(), 2);
+                assert_eq!(ws.tabs[0].new_row_idx, Some(2));
+                ws.activate_tab(0, window, cx);
+                let id = ws.active_id().unwrap();
+                ws.tab_mut(id).unwrap().last_sql = Some("SELECT 1".into());
+                // Nothing staged: no reload either.
+                window.dispatch_action(Box::new(RevertEdits), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                // Still add_row's word: Revert didn't run (it would reload).
+                assert!(ws.status.starts_with("New row"), "{}", ws.status);
+                let id = ws.active_id().unwrap();
+                ws.tab_mut(id).unwrap().pending.push(RowEdit::Delete {
+                    pk: vec![("id".into(), CellValue::Text("1".into()))],
+                });
+                window.dispatch_action(Box::new(RevertEdits), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, _| {
+                assert!(ws.tabs[0].pending.is_empty());
+                assert!(!ws.status.starts_with("New row"), "{}", ws.status);
+            })
+            .unwrap();
+    }
 
     #[test]
     fn arrows_stop_at_the_edges() {
