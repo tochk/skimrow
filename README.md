@@ -19,7 +19,8 @@ A fast, minimal PostgreSQL desktop client in Rust, built on
 - A folder per connection in a Zed-style file tree: open, edit and save files, run `.sql` ones;
   changes on disk reload the tree and open files
 - Connections through an SSH server (key, password or agent)
-- SQL editor with highlighting and schema-aware completion
+- SQL editor with highlighting and schema-aware completion; its results load up to 10,000 rows
+  (configurable)
 - Tables with WHERE / ORDER BY / LIMIT boxes and a pager
 - Inline editing: changes are staged (with undo / redo), reviewed and applied in one transaction
 - EXPLAIN, export to CSV / JSON / `INSERT`s

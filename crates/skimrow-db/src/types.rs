@@ -67,8 +67,14 @@ pub enum QueryEvent {
     /// A batch of result rows.
     Rows(Vec<Row>),
     /// A statement finished. `affected` is the row count reported by
-    /// `CommandComplete` (rows returned for SELECT, rows changed for DML).
-    Done { affected: u64, elapsed: Duration },
+    /// `CommandComplete` (rows returned for SELECT, rows changed for DML);
+    /// `dropped` the rows it returned past the run's row cap, which weren't
+    /// sent (0 without a cap — see `DbHandle::query_capped`).
+    Done {
+        affected: u64,
+        elapsed: Duration,
+        dropped: u64,
+    },
     /// Execution failed; no results follow.
     Failed(DbError),
     /// Sent last: whether the query's session is now inside a transaction

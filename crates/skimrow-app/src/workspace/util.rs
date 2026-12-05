@@ -603,6 +603,16 @@ pub(crate) fn file_size_steps(mb: u64) -> (Option<u64>, Option<u64>) {
     steps_around(FILE_SIZE_STEPS, mb)
 }
 
+/// The values Settings' row-cap stepper walks through (rows a query run from
+/// an editor loads; 0 = all of them).
+pub(crate) const RESULT_ROWS_STEPS: &[u64] =
+    &[0, 1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000];
+
+/// `timeout_steps` for the row-cap stepper.
+pub(crate) fn result_rows_steps(rows: u64) -> (Option<u64>, Option<u64>) {
+    steps_around(RESULT_ROWS_STEPS, rows)
+}
+
 /// The step below `value` and the step above it in `steps` (sorted), if any.
 fn steps_around(steps: &[u64], value: u64) -> (Option<u64>, Option<u64>) {
     let less = steps.iter().rev().find(|&&s| s < value).copied();

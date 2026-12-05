@@ -107,6 +107,8 @@ impl From<ConnId> for Session {
 enum Job {
     Query {
         sql: String,
+        /// Most rows forwarded per result (`DbHandle::query_capped`).
+        max_rows: Option<usize>,
         events: mpsc::UnboundedSender<QueryEvent>,
     },
     Introspect {
@@ -693,6 +695,36 @@ impl Unserved {
         n
     }
 
+    /// Answer every query sent so far with the events `answer` makes from its
+    /// SQL and row cap, keeping the other requests waiting. Returns how many
+    /// it answered.
+    pub fn answer_queries(
+        &mut self,
+        answer: impl Fn(&str, Option<usize>) -> Vec<QueryEvent>,
+    ) -> usize {
+        let mut n = 0;
+        for command in self.take_all() {
+            match command {
+                Command::Job {
+                    job:
+                        Job::Query {
+                            sql,
+                            max_rows,
+                            events,
+                        },
+                    ..
+                } => {
+                    for event in answer(&sql, max_rows) {
+                        let _ = events.send(event);
+                    }
+                    n += 1;
+                }
+                other => self.held.push_back(other),
+            }
+        }
+        n
+    }
+
     /// Answer every connection test sent so far as a server of `version`
     /// would, and drop the other requests.
     pub fn pass_tests(&mut self, version: &str) {
@@ -847,11 +879,24 @@ impl DbHandle {
     /// Run `sql` for `session`, returning a stream of result events. The
     /// receiver closes when the submission completes or fails.
     pub fn query(&self, session: impl Into<Session>, sql: impl Into<String>) -> QueryStream {
+        self.query_capped(session, sql, None)
+    }
+
+    /// `query`, forwarding at most `max_rows` rows of each result. The
+    /// statements still run to their end (the server sends every row); the
+    /// rows past the cap are only counted, in their `QueryEvent::Done`.
+    pub fn query_capped(
+        &self,
+        session: impl Into<Session>,
+        sql: impl Into<String>,
+        max_rows: Option<usize>,
+    ) -> QueryStream {
         let (events, rx) = mpsc::unbounded_channel();
         self.submit(
             session.into(),
             Job::Query {
                 sql: sql.into(),
+                max_rows,
                 events,
             },
         );
@@ -1044,9 +1089,17 @@ impl DbHandle {
 /// (even a write) on a fresh connection.
 async fn execute(client: &Client, job: Job) -> Option<Job> {
     match job {
-        Job::Query { sql, events } => match query::run(client, &sql, &events).await {
+        Job::Query {
+            sql,
+            max_rows,
+            events,
+        } => match query::run(client, &sql, max_rows, &events).await {
             query::RunOutcome::Done => None,
-            query::RunOutcome::ClosedAtSubmit => Some(Job::Query { sql, events }),
+            query::RunOutcome::ClosedAtSubmit => Some(Job::Query {
+                sql,
+                max_rows,
+                events,
+            }),
         },
         Job::Introspect { kind, reply } => {
             let _ = reply.send(run_introspect(client, kind).await);

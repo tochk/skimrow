@@ -940,6 +940,35 @@ impl Workspace {
                 ),
             );
         }
+        if let (Some(total), true) = (tab.capped_total, tab.shows_grid()) {
+            let shown = tab.orig_rows.len();
+            toolbar = toolbar.child(divider()).child(
+                div()
+                    .id("capped-badge")
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_md()
+                    .bg(c.active)
+                    .text_xs()
+                    .text_color(c.fg_dim)
+                    .cursor_pointer()
+                    .child(format!(
+                        "First {} of {} rows",
+                        util::grouped(shown),
+                        util::grouped(total)
+                    ))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            "Only these rows were loaded; Export and Copy take just \
+                             them. Click to change the limit.",
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_settings_page(SettingsPage::QueriesData, cx)
+                    })),
+            );
+        }
         if !tab.pending.is_empty() {
             let n = tab.pending.len();
             toolbar = toolbar.child(divider()).child(

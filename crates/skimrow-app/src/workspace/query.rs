@@ -39,6 +39,8 @@ struct QueryOutcome {
     /// shows its last one).
     headers: Vec<String>,
     rows: Vec<Vec<CellValue>>,
+    /// That result's rows past the run's row cap: counted, not loaded.
+    dropped: u64,
     /// Every statement that finished, in order.
     done: Vec<Finished>,
     /// The last statement's row count.
@@ -69,12 +71,21 @@ async fn drain_query(mut rx: skimrow_db::QueryStream) -> QueryOutcome {
                 // A later result replaces an earlier one: its rows only.
                 out.headers = c.iter().map(|m| m.name.clone()).collect();
                 out.rows.clear();
+                out.dropped = 0;
                 columns = true;
             }
             QueryEvent::Rows(mut r) => out.rows.append(&mut r),
-            QueryEvent::Done { affected, elapsed } => {
+            QueryEvent::Done {
+                affected,
+                elapsed,
+                dropped,
+            } => {
+                let columns = std::mem::take(&mut columns);
+                if columns {
+                    out.dropped = dropped;
+                }
                 out.done.push(Finished {
-                    columns: std::mem::take(&mut columns),
+                    columns,
                     affected,
                     elapsed,
                 });
@@ -554,6 +565,18 @@ impl Workspace {
         );
     }
 
+    /// Most rows a run of `tab_id` loads: Settings' cap for SQL from an editor
+    /// (Query / Scratch / File tabs), none for a Table tab — its LIMIT box
+    /// pages it, and an emptied box asks for every row on purpose.
+    pub(super) fn row_cap(&self, tab_id: u64) -> Option<usize> {
+        let tab = self.tab(tab_id)?;
+        let max = self.settings.max_result_rows;
+        if matches!(tab.kind, TabKind::Table { .. }) || max == 0 {
+            return None;
+        }
+        Some(usize::try_from(max).unwrap_or(usize::MAX))
+    }
+
     /// Execute `sql` for display in `tab_id` (does not change editability or sort base).
     pub(super) fn run_sql(&mut self, tab_id: u64, sql: String, cx: &mut Context<Self>) {
         if self.conn.is_none() {
@@ -592,7 +615,8 @@ impl Workspace {
         log(format!("run: {sql}"));
         let db = self.db.clone();
         let logged = sql.clone();
-        let fut = async move { drain_query(db.query(session, sql)).await };
+        let max_rows = self.row_cap(tab_id);
+        let fut = async move { drain_query(db.query_capped(session, sql, max_rows)).await };
         self.spawn_db(cx, fut, move |this, out, cx| {
             this.note_transaction(tab_id, out.in_transaction);
             // The tab may have been closed or stopped while the query ran (or
@@ -611,6 +635,7 @@ impl Workspace {
             let QueryOutcome {
                 headers,
                 mut rows,
+                dropped,
                 done,
                 affected,
                 elapsed,
@@ -630,9 +655,18 @@ impl Workspace {
                 None => {
                     let is_select = !headers.is_empty();
                     let n = rows.len();
+                    let capped_total = (dropped > 0)
+                        .then(|| n.saturating_add(usize::try_from(dropped).unwrap_or(usize::MAX)));
                     let messages = run_messages(&logged, &done);
                     let status = match &messages[..] {
-                        _ if is_select => format!("{n} row(s) in {elapsed:?}"),
+                        _ if is_select => match capped_total {
+                            Some(total) => format!(
+                                "First {} of {} rows in {elapsed:?}",
+                                util::grouped(n),
+                                util::grouped(total),
+                            ),
+                            None => format!("{n} row(s) in {elapsed:?}"),
+                        },
                         [one] => format!("{}: {} in {elapsed:?}", one.tag, one.outcome()),
                         [] => format!("{affected} row(s) affected in {elapsed:?}"),
                         many => format!("{} statements in {elapsed:?}", many.len()),
@@ -645,6 +679,7 @@ impl Workspace {
                         tab.headers = headers.clone();
                         tab.rows = rows.clone();
                         tab.orig_rows = rows.clone();
+                        tab.capped_total = capped_total;
                         // Undo steps describe the rows that were here.
                         tab.history.clear();
                         tab.first_row = first_row;
@@ -1134,6 +1169,95 @@ mod tests {
         cx.run_until_parked();
         run("select * from t;", cx);
         assert_eq!(unserved.pending_jobs(), 2, "the run + its describe");
+    }
+
+    /// A run from the editor loads at most Settings' row cap: the database
+    /// is asked for that many, and a result cut short says how many rows it
+    /// really had. Table tabs page with their LIMIT box instead.
+    #[gpui::test]
+    fn editor_runs_load_at_most_the_row_cap(cx: &mut TestAppContext) {
+        let (window, mut unserved) = unserved_workspace(cx);
+        let run = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |ws, window, cx| {
+                    ws.conn = Some(1);
+                    let id = match ws.active_id() {
+                        Some(id) => id,
+                        None => seed_query_tab(ws, window, cx),
+                    };
+                    let editor = ws.tab(id).unwrap().editor.clone();
+                    editor.update(cx, |e, cx| e.set_value("select n from t", window, cx));
+                    ws.run_active_tab(cx);
+                    id
+                })
+                .unwrap()
+        };
+        // Three rows sent, the rest counted: what a server with 25,000 rows
+        // answers under the cap (shrunk here: the events are made up).
+        let answer = |caps: std::rc::Rc<std::cell::RefCell<Vec<Option<usize>>>>, dropped| {
+            move |_: &str, cap: Option<usize>| {
+                caps.borrow_mut().push(cap);
+                let rows = (0..3)
+                    .map(|n| vec![CellValue::Text(n.to_string())])
+                    .collect();
+                vec![
+                    QueryEvent::Columns(std::sync::Arc::new(vec![skimrow_db::ColumnMeta::named(
+                        "n",
+                    )])),
+                    QueryEvent::Rows(rows),
+                    QueryEvent::Done {
+                        affected: 3 + dropped,
+                        elapsed: std::time::Duration::from_millis(5),
+                        dropped,
+                    },
+                ]
+            }
+        };
+        let caps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+
+        let id = run(cx);
+        cx.run_until_parked();
+        assert_eq!(unserved.answer_queries(answer(caps.clone(), 24_997)), 1);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, _| {
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.rows.len(), 3);
+                assert_eq!(tab.capped_total, Some(25_000));
+                assert!(
+                    ws.status.starts_with("First 3 of 25,000 rows"),
+                    "{}",
+                    ws.status
+                );
+            })
+            .unwrap();
+
+        // Uncut: no total to show. And with the cap off, nothing is asked.
+        window
+            .update(cx, |ws, _, cx| ws.set_max_result_rows(0, cx))
+            .unwrap();
+        run(cx);
+        cx.run_until_parked();
+        assert_eq!(unserved.answer_queries(answer(caps.clone(), 0)), 1);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, _| {
+                assert_eq!(ws.tab(id).unwrap().capped_total, None);
+                assert_eq!(ws.status.split(" in ").next(), Some("3 row(s)"));
+            })
+            .unwrap();
+        assert_eq!(*caps.borrow(), [Some(10_000), None]);
+
+        // Table tabs: their LIMIT box decides, whatever the setting.
+        window
+            .update(cx, |ws, window, cx| {
+                ws.set_max_result_rows(1_000, cx);
+                assert_eq!(ws.row_cap(id), Some(1_000));
+                ws.open_table_tab("public".into(), "users".into(), window, cx);
+                let table = ws.active_id().unwrap();
+                assert_eq!(ws.row_cap(table), None);
+            })
+            .unwrap();
     }
 
     /// Statements that returned no rows get a message each, named by their
