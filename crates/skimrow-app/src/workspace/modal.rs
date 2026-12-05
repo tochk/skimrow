@@ -81,8 +81,12 @@ impl Workspace {
             // A palette command may have moved focus on purpose — only undo
             // focus the dialog itself was holding.
             if inside || window.focused(cx).is_none() {
-                if let Some(handle) = restore.and_then(|h| h.upgrade()) {
-                    handle.focus(window, cx);
+                match restore.and_then(|h| h.upgrade()) {
+                    Some(handle) => handle.focus(window, cx),
+                    // Nothing had focus when it opened (the dialog shown at
+                    // startup): left on the gone panel, no key would reach
+                    // the workspace until a click.
+                    None => self.root_focus.focus(window, cx),
                 }
             }
             return;
@@ -221,6 +225,28 @@ mod tests {
                 assert_eq!(ws.settings.pool_size, skimrow_config::POOL_SIZE_MAX);
                 ws.set_pool_size(6, cx);
                 assert_eq!(ws.settings.pool_size, 6);
+            })
+            .unwrap();
+    }
+
+    /// Closing a dialog that opened with nothing focused (the one shown at
+    /// startup) leaves the keyboard on the workspace, not on the gone panel —
+    /// where no key would reach anything.
+    #[gpui::test]
+    fn closing_the_startup_dialog_keeps_the_keyboard(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                assert!(ws.modal_open());
+                assert!(ws.modal_focus.panel.is_focused(window));
+                ws.close_modal(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, _| {
+                assert!(ws.root_focus.is_focused(window))
             })
             .unwrap();
     }

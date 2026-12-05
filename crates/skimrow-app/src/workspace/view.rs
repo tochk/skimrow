@@ -5,8 +5,8 @@
 
 use super::*;
 use gpui::{
-    anchored, canvas, deferred, relative, AnyElement, DragMoveEvent, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, WeakEntity,
+    anchored, canvas, deferred, relative, Action, AnyElement, DragMoveEvent, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, WeakEntity,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{IndentInline, OutdentInline};
@@ -57,7 +57,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(IconName::Globe)
-                    .tooltip("Connections")
+                    .tooltip_with_action("Connections", &ToggleConnections, None)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_connections(cx)),
                     ),
@@ -67,7 +67,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/settings.svg"))
-                    .tooltip("Settings")
+                    .tooltip_with_action("Settings", &ToggleSettings, None)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_settings(cx))),
             )
             .child(
@@ -75,7 +75,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/keyboard.svg"))
-                    .tooltip("Keyboard shortcuts (F1)")
+                    .tooltip_with_action("Keyboard shortcuts", &ToggleShortcuts, None)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_shortcuts(cx))),
             );
         if connected {
@@ -86,7 +86,7 @@ impl Workspace {
                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
                     .loading(self.tree.schemas_loading)
                     .loading_icon(loader_icon())
-                    .tooltip("Refresh schemas")
+                    .tooltip_with_action("Refresh schemas", &RefreshSchemas, None)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.connect_or_refresh(cx)),
                     ),
@@ -268,23 +268,28 @@ impl Workspace {
             .child(body)
     }
 
-    /// The Zed-style tab strip: one chip per open tab + `+` (new query) and a
-    /// scratch button. The chips scroll sideways once they overflow (the wheel
+    /// The tab bar, after Zed's: chips on the bar's own shade, the active one
+    /// in the content's color with no rule under it (it runs on into the
+    /// toolbar below), 1px rules between chips (`tab_edges`), the × on hover —
+    /// in its place a dot while the tab holds an open transaction (amber) or
+    /// staged changes (blue) — and the new-query / scratch buttons pinned at
+    /// the right end. The chips scroll sideways once they overflow (the wheel
     /// scrolls them — gpui turns vertical wheel into horizontal on an x-only
-    /// scroller) and `render` keeps the active one in view; the buttons stay
-    /// right after them, never scrolled away.
+    /// scroller) and `render` keeps the active one in view. A middle click
+    /// closes a chip; a double click on the empty bar opens a new query.
     fn render_tab_strip(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let mut chips = h_flex()
             .id("tab-strip")
-            .h_full()
-            .min_w(px(0.))
+            .size_full()
             .overflow_x_scroll()
             .track_scroll(&self.tab_strip);
         let weak = cx.weak_entity();
         let n_tabs = self.tabs.len();
+        let active = self.active.filter(|&a| a < n_tabs);
         for (idx, tab) in self.tabs.iter().enumerate() {
-            let is_active = self.active == Some(idx);
+            let is_active = active == Some(idx);
             let id = tab.id;
+            let group = SharedString::from(format!("tabgroup-{id}"));
             let kind_icon = match tab.kind {
                 TabKind::Table { .. } => "icons/table.svg",
                 _ => "icons/file.svg",
@@ -295,14 +300,13 @@ impl Workspace {
             let label = h_flex()
                 .id(SharedString::from(format!("tab-{id}")))
                 .h_full()
-                .pl_2()
-                .pr_1()
+                .pl(px(12.))
+                .pr(px(6.))
                 .gap_1p5()
                 .items_center()
                 .cursor_pointer()
                 .text_sm()
                 .text_color(tint)
-                .when(!is_active, |d| d.hover(|s| s.bg(c.hover)))
                 // Waiting on the database (any tab, shown or not): a spinner
                 // in place of its kind icon.
                 .child(if tab.running {
@@ -310,23 +314,54 @@ impl Workspace {
                 } else {
                     tree_icon(kind_icon, tint).into_any_element()
                 })
-                .child(div().max_w(px(160.)).truncate().child(tab.title.clone()))
-                // Inside a transaction (see the toolbar badge).
-                .when(tab.in_transaction, |d| {
-                    d.child(div().size(px(6.)).rounded_full().bg(rgba(TX_AMBER)))
-                })
+                .child(div().max_w(px(180.)).truncate().child(tab.title.clone()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.activate_tab(idx, window, cx)
                 }));
+            // Zed's "modified" dot, in the ×'s place until the chip is hovered.
+            let dot = if tab.in_transaction {
+                Some(TX_AMBER)
+            } else if !tab.pending.is_empty() {
+                Some(PENDING_BLUE)
+            } else {
+                None
+            };
             let close = div()
                 .id(SharedString::from(format!("tabx-{id}")))
-                .h_full()
-                .px_1()
+                .relative()
+                .flex_none()
+                .size(px(18.))
+                .mr(px(8.))
                 .flex()
                 .items_center()
+                .justify_center()
+                .rounded_sm()
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
-                .child(tree_icon("icons/close.svg", c.fg_dim))
+                .when_some(dot, |d, color| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .group_hover(group.clone(), |s| s.invisible())
+                            .child(div().size(px(6.)).rounded_full().bg(rgba(color))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .child(
+                            Icon::empty()
+                                .path("icons/close.svg")
+                                .text_color(c.fg_dim)
+                                .xsmall(),
+                        ),
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.close_tab(id, cx)));
             let weak = weak.clone();
             let has_others = n_tabs > 1;
@@ -337,44 +372,58 @@ impl Workspace {
             // chip then paints the popup and the last overlay swallows the
             // clicks. Wrapping each chip in a UNIQUELY id'd div puts a distinct
             // id on the stack above the menu, giving each its own state.
-            let chip = h_flex()
-                .h_full()
-                .items_center()
-                .flex_shrink_0()
-                .border_r_1()
-                .border_color(c.border)
-                .when(is_active, |d| d.bg(c.center))
-                .child(label)
-                .child(close)
-                // Right-click anywhere on the chip: close variants.
-                .context_menu(move |menu, _, _| {
-                    let w = weak.clone();
-                    let mut menu =
-                        menu.item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
-                            w.update(cx, |this, cx| this.close_tab(id, cx)).ok();
-                        }));
-                    if has_others {
-                        let w = weak.clone();
-                        menu = menu.item(PopupMenuItem::new("Close Others").on_click(
-                            move |_, _, cx| {
-                                w.update(cx, |this, cx| this.close_other_tabs(id, cx)).ok();
-                            },
-                        ));
+            let chip = tab_edges(
+                h_flex()
+                    .group(group)
+                    .h_full()
+                    .items_center()
+                    .flex_shrink_0()
+                    .bg(if is_active { c.center } else { c.header })
+                    .border_color(c.border),
+                idx,
+                active,
+                n_tabs,
+            )
+            .child(label)
+            .child(close)
+            // Middle click closes, as in Zed (not while autoscroll — a wheel
+            // press elsewhere — is running: its release lands here too).
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                    if this.autoscroll.is_none() {
+                        this.close_tab(id, cx)
                     }
-                    if has_right {
-                        let w = weak.clone();
-                        menu = menu.item(PopupMenuItem::new("Close to the Right").on_click(
-                            move |_, _, cx| {
-                                w.update(cx, |this, cx| this.close_tabs_right(id, cx)).ok();
-                            },
-                        ));
-                    }
+                }),
+            )
+            // Right-click anywhere on the chip: close variants.
+            .context_menu(move |menu, _, _| {
+                let w = weak.clone();
+                let mut menu = menu.item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
+                    w.update(cx, |this, cx| this.close_tab(id, cx)).ok();
+                }));
+                if has_others {
                     let w = weak.clone();
-                    menu.separator()
-                        .item(PopupMenuItem::new("Close All").on_click(move |_, _, cx| {
-                            w.update(cx, |this, cx| this.close_all_tabs(cx)).ok();
-                        }))
-                });
+                    menu = menu.item(PopupMenuItem::new("Close Others").on_click(
+                        move |_, _, cx| {
+                            w.update(cx, |this, cx| this.close_other_tabs(id, cx)).ok();
+                        },
+                    ));
+                }
+                if has_right {
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("Close to the Right").on_click(
+                        move |_, _, cx| {
+                            w.update(cx, |this, cx| this.close_tabs_right(id, cx)).ok();
+                        },
+                    ));
+                }
+                let w = weak.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new("Close All").on_click(move |_, _, cx| {
+                        w.update(cx, |this, cx| this.close_all_tabs(cx)).ok();
+                    }))
+            });
             chips = chips.child(
                 div()
                     .id(SharedString::from(format!("tabchip-{id}")))
@@ -384,21 +433,36 @@ impl Workspace {
                     .child(chip),
             );
         }
-        h_flex()
-            .h(px(34.))
-            .flex_shrink_0()
+        // The empty rest of the bar (after the chips, so their scroll-handle
+        // indices stay theirs): a double click opens a new query.
+        chips = chips.child(
+            div()
+                .id("tab-strip-end")
+                .flex_1()
+                .min_w(px(24.))
+                .h_full()
+                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                    if ev.click_count() == 2 {
+                        this.open_query_tab(window, cx)
+                    }
+                })),
+        );
+        let buttons = h_flex()
+            .flex_none()
+            .h_full()
+            .px_1()
+            .gap_0p5()
             .items_center()
-            .bg(c.header)
+            .border_l_1()
             .border_b_1()
             .border_color(c.border)
-            .overflow_hidden()
-            .child(chips)
             .child(
                 Button::new("tab-add")
                     .ghost()
+                    .small()
                     .tab_stop(false)
                     .icon(IconName::Plus)
-                    .tooltip("New query")
+                    .tooltip_with_action("New query", &NewQueryTab, None)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_query_tab(window, cx)
                     })),
@@ -406,13 +470,39 @@ impl Workspace {
             .child(
                 Button::new("tab-scratch")
                     .ghost()
+                    .small()
                     .tab_stop(false)
                     .icon(IconName::File)
-                    .tooltip("Scratch (Ctrl/Cmd+Shift+E)")
+                    .tooltip_with_action("Scratch", &ToggleScratch, None)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.focus_scratch_tab(window, cx)
                     })),
+            );
+        h_flex()
+            .h(px(34.))
+            .flex_shrink_0()
+            .bg(c.header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .overflow_hidden()
+                    // The rule under the bar: the inactive chips draw their
+                    // own over it, the active one covers it.
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .border_b_1()
+                            .border_color(c.border),
+                    )
+                    .child(chips),
             )
+            .child(buttons)
     }
 
     /// The body of one tab: the action toolbar + (editor split | table grid).
@@ -452,7 +542,7 @@ impl Workspace {
                         .path("icons/circle-x.svg")
                         .text_color(rgba(0xef4444ff)),
                 )
-                .tooltip("Stop")
+                .tooltip_with_action("Stop", &CancelQuery, None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
         } else {
             Button::new("run")
@@ -463,17 +553,17 @@ impl Workspace {
                         .path("icons/play.svg")
                         .text_color(rgba(0x22c55eff)),
                 )
-                .tooltip("Run (Ctrl/Cmd+Enter)")
+                .tooltip_with_action("Run", &RunQuery, None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_active_tab(cx)))
         };
 
         // +/- always visible; disabled when the result isn't editable / no row is
         // selected. Save-row appears only mid-insert.
         let del_tip = edit::remove_rows_label(tab);
-        let dup_tip = format!(
-            "{} (Ctrl/Cmd+D) — new key from its default",
-            edit::duplicate_label(tab)
-        );
+        let dup_tip = edit::duplicate_label(tab);
+        // The row keys are the grid's (bound on its context); under vim
+        // Ctrl+D pages, so duplicate shows no key there.
+        let grid_keys = Some(if vim { "Grid vim" } else { "Grid" });
         // Red only when actionable. Disabled, it takes the button's own (dimmed)
         // text color — a fixed one would make it look live.
         let del_enabled = editable && tab.current_row.is_some() && !tab.running;
@@ -482,12 +572,14 @@ impl Workspace {
         let del_icon = Icon::empty()
             .path("icons/minus.svg")
             .when(del_enabled, |i| i.text_color(rgba(0xef4444ff)));
+        // The content's color, like Zed's toolbar: the active tab chip runs on
+        // into it.
         let mut toolbar = h_flex()
             .px_2()
             .py_1()
             .gap_2()
             .items_center()
-            .bg(c.header)
+            .bg(c.center)
             .border_b_1()
             .border_color(c.border)
             .child(run_btn)
@@ -501,7 +593,7 @@ impl Workspace {
                             .path("icons/check.svg")
                             .when(can_apply, |i| i.text_color(rgba(0x22c55eff))),
                     )
-                    .tooltip("Apply changes (Ctrl/Cmd+S)")
+                    .tooltip_with_action("Apply changes", &ApplyEdits, None)
                     .disabled(!can_apply)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.request_apply(tab_id, cx)
@@ -512,7 +604,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/undo-2.svg"))
-                    .tooltip("Revert changes")
+                    .tooltip_with_action("Revert changes", &RevertEdits, None)
                     .disabled(!can_apply)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.cancel_pending(tab_id, cx)
@@ -524,7 +616,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(IconName::Plus)
-                    .tooltip("Add row")
+                    .tooltip_with_action("Add row", &GridAddRow, grid_keys)
                     .disabled(!editable || tab.running)
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.add_row(tab_id, cx)),
@@ -535,7 +627,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/copy-plus.svg"))
-                    .tooltip(dup_tip)
+                    .tooltip_with_action(dup_tip, &GridDuplicateRow, grid_keys)
                     .disabled(!del_enabled)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.duplicate_row(tab_id, cx)
@@ -546,7 +638,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(del_icon)
-                    .tooltip(del_tip)
+                    .tooltip_with_action(del_tip, &GridRemoveRows, grid_keys)
                     .disabled(!del_enabled)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.delete_current_row(tab_id, cx)
@@ -557,7 +649,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .tooltip("Refresh data")
+                    .tooltip_with_action("Refresh data", &RefreshData, None)
                     .disabled(tab.base_sql.is_none() || tab.running)
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -568,12 +660,16 @@ impl Workspace {
         // Groups: run + changes | row actions | pager (Table tabs) | what to do
         // with the result. The icons carry no color of their own, so a
         // disabled one dims.
-        let action = |id: &'static str, icon: &'static str, tip: &'static str, enabled: bool| {
+        let action = |id: &'static str,
+                      icon: &'static str,
+                      tip: &'static str,
+                      key: &dyn Action,
+                      enabled: bool| {
             Button::new(id)
                 .ghost()
                 .tab_stop(false)
                 .icon(Icon::empty().path(icon))
-                .tooltip(tip)
+                .tooltip_with_action(tip, key, None)
                 .disabled(!enabled)
         };
         if matches!(tab.kind, TabKind::Table { .. }) {
@@ -591,6 +687,7 @@ impl Workspace {
                     "explain",
                     "icons/list-tree.svg",
                     "Explain — query plan (click again to close)",
+                    &ExplainQuery,
                     has_sql && !tab.running,
                 )
                 .selected(explained(false))
@@ -603,6 +700,7 @@ impl Workspace {
                     "explain-analyze",
                     "icons/gauge.svg",
                     "Explain Analyze — runs the query, plan with real timings",
+                    &ExplainAnalyze,
                     has_sql && !tab.running,
                 )
                 .selected(explained(true))
@@ -615,13 +713,21 @@ impl Workspace {
                     "copy-tsv",
                     "icons/copy.svg",
                     "Copy result to clipboard (TSV)",
+                    &CopyResult,
                     has_result,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_active_tsv(cx))),
             );
         if is_editor {
             toolbar = toolbar.child(
-                action("format-sql", "icons/braces.svg", "Format SQL", has_sql).on_click(
+                action(
+                    "format-sql",
+                    "icons/braces.svg",
+                    "Format SQL",
+                    &FormatSql,
+                    has_sql,
+                )
+                .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.format_active(window, cx)),
                 ),
             );
@@ -957,10 +1063,14 @@ impl Workspace {
             .ghost()
             .tab_stop(false)
             .icon(Icon::empty().path("icons/download.svg"))
-            .tooltip(format!(
-                "Export result as {} (format: Settings)",
-                export::export_label(format)
-            ))
+            .tooltip_with_action(
+                format!(
+                    "Export result as {} (format: Settings)",
+                    export::export_label(format)
+                ),
+                &ExportResult,
+                None,
+            )
             .disabled(!has_result)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_default(cx)))
     }
@@ -1474,15 +1584,8 @@ impl Workspace {
     /// a big table).
     fn render_pager(tab: &Tab, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = tab.id;
-        let size = tabs::page_size(&tab.limit_input.read(cx).value());
         let loaded = tab.orig_rows.len();
-        let idle = size.is_some() && !tab.running && tab.pending.is_empty();
-        let back = idle && tab.page > 0;
-        let more = idle
-            && match tab.total_rows {
-                Some(total) => tab.first_row + loaded < total,
-                None => size.is_some_and(|n| loaded >= n),
-            };
+        let (back, more) = tabs::page_moves(tab, cx);
         let mut label = if loaded == 0 {
             "No rows".to_string()
         } else {
@@ -1492,20 +1595,22 @@ impl Workspace {
         if let Some(total) = tab.total_rows {
             label.push_str(&format!(" of {}", util::grouped(total)));
         }
-        let step =
-            |id: &'static str, icon: &'static str, tip: &'static str, to: PageMove, on: bool| {
-                Button::new(id)
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path(icon))
-                    .tooltip(tip)
-                    .disabled(!on)
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.go_page(tab_id, to, cx)
-                        }),
-                    )
-            };
+        let step = |id: &'static str,
+                    icon: &'static str,
+                    tip: &'static str,
+                    key: &dyn Action,
+                    to: PageMove,
+                    on: bool| {
+            Button::new(id)
+                .ghost()
+                .tab_stop(false)
+                .icon(Icon::empty().path(icon))
+                .tooltip_with_action(tip, key, None)
+                .disabled(!on)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.go_page(tab_id, to, cx)),
+                )
+        };
         h_flex()
             .gap_1()
             .items_center()
@@ -1513,6 +1618,7 @@ impl Workspace {
                 "page-first",
                 "icons/chevrons-left.svg",
                 "First page",
+                &PageFirst,
                 PageMove::First,
                 back,
             ))
@@ -1520,6 +1626,7 @@ impl Workspace {
                 "page-prev",
                 "icons/chevron-left.svg",
                 "Previous page",
+                &PagePrev,
                 PageMove::Prev,
                 back,
             ))
@@ -1537,6 +1644,7 @@ impl Workspace {
                 "page-next",
                 "icons/chevron-right.svg",
                 "Next page",
+                &PageNext,
                 PageMove::Next,
                 more,
             ))
@@ -1544,6 +1652,7 @@ impl Workspace {
                 "page-last",
                 "icons/chevrons-right.svg",
                 "Last page",
+                &PageLast,
                 PageMove::Last,
                 more,
             ))
@@ -1897,13 +2006,17 @@ impl Workspace {
         let c = palette(cx);
         // An open panel's toggle turns blue, so "on" reads at a glance.
         let blue = cx.theme().blue;
-        let toggle = |id: &'static str, icon: &'static str, tip: &'static str, on: bool| {
+        let toggle = |id: &'static str,
+                      icon: &'static str,
+                      tip: &'static str,
+                      key: &dyn Action,
+                      on: bool| {
             Button::new(id)
                 .ghost()
                 .small()
                 .tab_stop(false)
                 .icon(Icon::empty().path(icon).when(on, |i| i.text_color(blue)))
-                .tooltip(tip)
+                .tooltip_with_action(tip, key, None)
                 .selected(on)
         };
         // Pinned to the window width like the title bar (see there): a wide
@@ -1923,6 +2036,7 @@ impl Workspace {
                     "toggle-log",
                     "icons/history.svg",
                     "Query log",
+                    &ToggleQueryLog,
                     self.settings.show_query_log,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_query_log(cx))),
@@ -1932,6 +2046,7 @@ impl Workspace {
                     "toggle-messages",
                     "icons/message-square.svg",
                     "Messages",
+                    &ToggleMessages,
                     self.settings.show_messages,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_messages(cx))),
@@ -1941,6 +2056,7 @@ impl Workspace {
                     "toggle-terminal",
                     "icons/square-terminal.svg",
                     "Terminal",
+                    &ToggleTerminal,
                     self.terminal_shown(),
                 )
                 .on_click(
@@ -3256,7 +3372,15 @@ impl Render for Workspace {
                     this.run_active_tab(cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
+            // Ctrl+. is the editor's code-actions chord too: handed on when
+            // nothing runs.
+            .on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
+                if this.active_tab().is_some_and(|t| t.running) {
+                    this.cancel(cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleScratch, window, cx| {
                 if !this.modal_open() {
                     this.focus_scratch_tab(window, cx)
@@ -3432,6 +3556,43 @@ impl Workspace {
             .on_action(unless_terminal!(CloseTab, |this, window, cx| this
                 .close_active_tab(window, cx)))
             .on_action(unless_terminal!(ApplyEdits, |this, window, cx| this.apply_active(cx)))
+            // The toolbar's buttons.
+            .on_action(unless_terminal!(NewQueryTab, |this, window, cx| this
+                .open_query_tab(window, cx)))
+            .on_action(unless_terminal!(RevertEdits, |this, window, cx| this.revert_active(cx)))
+            .on_action(unless_terminal!(RefreshData, |this, window, cx| this.refresh_active(cx)))
+            .on_action(unless_terminal!(ExplainQuery, |this, window, cx| this
+                .explain_active(false, cx)))
+            .on_action(unless_terminal!(ExplainAnalyze, |this, window, cx| this
+                .explain_active(true, cx)))
+            .on_action(unless_terminal!(ExportResult, |this, window, cx| this.export_default(cx)))
+            .on_action(unless_terminal!(CopyResult, |this, window, cx| this.copy_active_tsv(cx)))
+            .on_action(
+                unless_terminal!(FormatSql, |this, window, cx| this.format_active(window, cx))
+            )
+            .on_action(unless_terminal!(PageFirst, |this, window, cx| this
+                .page_key(PageMove::First, cx)))
+            .on_action(unless_terminal!(PagePrev, |this, window, cx| this
+                .page_key(PageMove::Prev, cx)))
+            .on_action(unless_terminal!(PageNext, |this, window, cx| this
+                .page_key(PageMove::Next, cx)))
+            .on_action(unless_terminal!(PageLast, |this, window, cx| this
+                .page_key(PageMove::Last, cx)))
+            .on_action(cx.listener(|this, _: &ToggleQueryLog, _, cx| {
+                if !this.modal_open() {
+                    this.toggle_query_log(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMessages, _, cx| {
+                if !this.modal_open() {
+                    this.toggle_messages(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RefreshSchemas, _, cx| {
+                if !this.modal_open() && this.conn.is_some() {
+                    this.connect_or_refresh(cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleShortcuts, _, cx| this.toggle_shortcuts(cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 if !this.modal_open() {
@@ -3507,6 +3668,8 @@ impl Workspace {
             )
             .on_action(cx.listener(|this, _: &GridCopyCell, _, cx| this.grid_copy_cell(cx)))
             .on_action(cx.listener(|this, _: &GridPasteCell, _, cx| this.grid_paste_cell(cx)))
+            .on_action(cx.listener(|this, _: &GridAddRow, _, cx| this.grid_add_row(cx)))
+            .on_action(cx.listener(|this, _: &GridRemoveRows, _, cx| this.grid_remove_rows(cx)))
             .on_action(cx.listener(|this, _: &GridDuplicateRow, _, cx| {
                 if let Some(id) = this.active_id() {
                     this.duplicate_row(id, cx)
@@ -3656,6 +3819,35 @@ fn welcome_pane(c: Colors) -> impl IntoElement {
 }
 
 /// A small tree icon (chevron / database / table / view) tinted to `color`.
+/// Zed's tab edges (`ui::Tab`): 1px rules between chips — on the left of the
+/// ones before the active chip, the right of the ones after it, both sides of
+/// the active one — and a rule underneath every chip but the active one, which
+/// runs on into the toolbar below. A 1px padding stands in for each missing
+/// edge, so all chips line up.
+fn tab_edges<E: Styled>(chip: E, idx: usize, active: Option<usize>, n: usize) -> E {
+    let selected = active == Some(idx);
+    let one = px(1.);
+    if idx == 0 {
+        if selected {
+            chip.pl(one).border_r_1().pb(one)
+        } else {
+            chip.pl(one).pr(one).border_b_1()
+        }
+    } else if idx + 1 == n {
+        if selected {
+            chip.border_l_1().border_r_1().pb(one)
+        } else {
+            chip.pl(one).pr(one).border_b_1().border_r_1()
+        }
+    } else if selected {
+        chip.border_l_1().border_r_1().pb(one)
+    } else if active.is_none_or(|a| idx < a) {
+        chip.border_l_1().pr(one).border_b_1()
+    } else {
+        chip.border_r_1().pl(one).border_b_1()
+    }
+}
+
 fn tree_icon(path: &'static str, color: Hsla) -> impl IntoElement {
     Icon::empty().path(path).text_color(color).small()
 }

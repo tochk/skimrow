@@ -55,6 +55,7 @@ use conn::ConnForm;
 use grid::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 pub use keynav::bind_nav_keys;
 use keynav::*;
+pub(crate) use keynav::{ctrl_and_cmd, primary};
 use modal::{Modal, ModalFocus};
 use query::QueryLog;
 use tree::{NodeMeta, SchemaTree};

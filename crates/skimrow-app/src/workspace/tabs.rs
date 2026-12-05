@@ -432,6 +432,22 @@ pub(super) fn page_size(limit: &str) -> Option<usize> {
     limit.trim().parse().ok().filter(|&n| n > 0)
 }
 
+/// Whether the pager can go back / forward from here. It holds still while
+/// running and over staged edits (a page turn re-reads the rows, which would
+/// drop them), and without a LIMIT (no pages).
+pub(super) fn page_moves(tab: &Tab, cx: &App) -> (bool, bool) {
+    let size = page_size(&tab.limit_input.read(cx).value());
+    let loaded = tab.orig_rows.len();
+    let idle = size.is_some() && !tab.running && tab.pending.is_empty();
+    let back = idle && tab.page > 0;
+    let more = idle
+        && match tab.total_rows {
+            Some(total) => tab.first_row + loaded < total,
+            None => size.is_some_and(|n| loaded >= n),
+        };
+    (back, more)
+}
+
 /// A Table tab's generated `SELECT`, and where (in characters, as Postgres
 /// counts error positions) its WHERE / ORDER BY / LIMIT text starts.
 pub(super) struct TableSql {
@@ -696,6 +712,49 @@ mod tests {
                 assert_eq!(page_size("0"), None);
                 assert_eq!(page_size("abc"), None);
                 assert_eq!(page_size(" 25 "), Some(25));
+            })
+            .unwrap();
+    }
+
+    /// The pager keys move only where its buttons would: not back from the
+    /// first page, not past the counted end, never over staged edits.
+    #[gpui::test]
+    fn pager_keys_follow_the_buttons(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.open_table_tab("public".into(), "users".into(), window, cx);
+                let id = ws.active_id().unwrap();
+                ws.tab(id)
+                    .unwrap()
+                    .limit_input
+                    .update(cx, |i, cx| i.set_value("50", window, cx));
+                seed_rows(ws, id, vec!["id"], 50, cx);
+                let page = |ws: &Workspace| ws.tab(id).unwrap().page;
+
+                ws.page_key(PageMove::Prev, cx);
+                ws.page_key(PageMove::First, cx);
+                assert_eq!(page(ws), 0);
+                // A full page loaded: there may be more.
+                ws.page_key(PageMove::Next, cx);
+                assert_eq!(page(ws), 1);
+                ws.page_key(PageMove::Prev, cx);
+                assert_eq!(page(ws), 0);
+
+                // Over staged edits it holds still.
+                ws.tab_mut(id).unwrap().pending.push(RowEdit::Delete {
+                    pk: vec![("id".into(), CellValue::Text("1".into()))],
+                });
+                ws.page_key(PageMove::Next, cx);
+                assert_eq!(page(ws), 0);
+                ws.tab_mut(id).unwrap().pending.clear();
+
+                // Counted, and these are the last rows: no further.
+                let tab = ws.tab_mut(id).unwrap();
+                tab.total_rows = Some(50);
+                ws.page_key(PageMove::Next, cx);
+                ws.page_key(PageMove::Last, cx);
+                assert_eq!(page(ws), 0);
             })
             .unwrap();
     }
