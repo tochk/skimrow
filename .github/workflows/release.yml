@@ -122,7 +122,8 @@ jobs:
           pattern: skimrow-*
           path: artifacts
 
-      # One zip per target, flat (skimrow + sqls; macOS: the ditto'd skimrow.app.zip).
+      # One zip per target, flat (skimrow + sqls; macOS: the ditto'd skimrow.app.zip;
+      # plus LICENSE and THIRD-PARTY-NOTICES.md).
       # Artifacts lose the exec bit, so restore it before zipping.
       - name: Zip
         run: |

@@ -1,23 +1,7 @@
-# Cross-compilation to Windows (x86_64) from Linux using the mingw-w64 toolchain.
-# gpui's Windows backend may not build under GNU/mingw (it targets MSVC); the
-# data layer (skimrow-db) cross-compiles cleanly here regardless.
-[target.x86_64-pc-windows-gnu]
-linker = "x86_64-w64-mingw32-gcc"
-ar = "x86_64-w64-mingw32-ar"
-
-# Windows on ARM64: gnullvm target via the llvm-mingw toolchain (clang + lld).
-# `-static` statically links the llvm-mingw runtime (libc++/libunwind/libwinpthread)
-# so the exe depends only on system DLLs — otherwise it needs libunwind.dll bundled.
-[target.aarch64-pc-windows-gnullvm]
-linker = "/home/tochk/.local/llvm-mingw/bin/aarch64-w64-mingw32-clang"
-ar = "/home/tochk/.local/llvm-mingw/bin/llvm-ar"
-rustflags = ["-C", "link-arg=-static"]
-
-# Native MSVC builds (used by CI). `build.rs` (embed-resource) already embeds our
-# Common-Controls v6 manifest as a resource; MSVC's `link.exe` also auto-embeds a
-# default manifest, and the two collide (CVT1100 "duplicate resource" -> LNK1123).
-# `/MANIFEST:NO` stops the linker adding its own, keeping only ours. (The local
-# gnullvm/lld path doesn't add a default manifest, so it never hit this.)
+# Native MSVC builds (CI; Windows binaries are built ON Windows, see AGENTS.md).
+# gpui's build script embeds the Common-Controls v6 manifest as a resource;
+# MSVC's `link.exe` would add a default manifest of its own, and the two collide
+# (CVT1100 "duplicate resource" -> LNK1123). `/MANIFEST:NO` keeps only gpui's.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "link-arg=/MANIFEST:NO"]
 

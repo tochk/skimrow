@@ -51,6 +51,56 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+  # Linux: clippy (warnings fail it, like `make clippy`) and every test,
+  # including the Postgres-backed ones — they skip themselves unless
+  # SKIMROW_TEST_* is set, which the service below makes possible. (The SSH
+  # tunnel tests need an sshd too, so they still skip.)
+  test-linux:
+    name: test-linux
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: skimrow
+          POSTGRES_PASSWORD: skimrow
+          POSTGRES_DB: skimrow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U skimrow"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SKIMROW_TEST_HOST: 127.0.0.1
+      SKIMROW_TEST_PORT: "5432"
+      SKIMROW_TEST_USER: skimrow
+      SKIMROW_TEST_DB: skimrow
+      SKIMROW_TEST_PASSWORD: skimrow
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig1-dev libvulkan-dev libgl1-mesa-dev \
+            libdbus-1-dev
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-linux
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
   # macOS regression guard: the app hung on selecting a saved connection because
   # the keychain read ran on the UI thread (blocking gpui's render loop). Run the
   # test suite on macOS, where that bug manifested.
@@ -67,9 +117,10 @@ jobs:
         with:
           key: test-macos
       # Integration tests needing a live Postgres stay gated on SKIMROW_TEST_* (unset
-      # here) and self-skip; the connect/UI-thread regression test needs no DB.
+      # here) and self-skip — test-linux runs them; the connect/UI-thread
+      # regression test needs no DB.
       - name: Test
-        run: cargo test -p skimrow-app -p skimrow-config -p skimrow-db
+        run: cargo test --workspace
 
   build:
     name: ${{ matrix.name }}
@@ -162,6 +213,9 @@ jobs:
             cp "dist/sqls/${{ matrix.sqls }}" "dist/$out/$sqls_dst"
             chmod +x "dist/$out/$sqls_dst" || true
           fi
+          # The license, and those of what ships with it (sqls, the icons).
+          # The updater takes only the app (and sqls) out of the zip.
+          cp LICENSE THIRD-PARTY-NOTICES.md "dist/$out/"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

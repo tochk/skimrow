@@ -7,26 +7,20 @@
 //! the Cargo version. No git (a source tarball) → commit "unknown".
 //!
 //! Windows resources: icon + VERSIONINFO (Explorer → Properties → Details) in an
-//! `.rc` generated into OUT_DIR. gpui calls `TaskDialogIndirect`, which needs
-//! comctl32 v6, selected by a manifest declaring a dependency on
-//! Microsoft.Windows.Common-Controls 6.0. gpui embeds such a manifest, but only
-//! when ITS build script runs on a Windows host. So the manifest source differs:
-//!   - cross-compiling from a non-Windows host: gpui skips it, so we embed our
-//!     own `resources/skimrow.manifest`.
-//!   - native Windows build: gpui already provides the manifest, so we must NOT
-//!     add one — MSVC's CVTRES rejects a duplicate MANIFEST resource (CVT1100 ->
-//!     LNK1123). (`lld` merges duplicates, which is why the cross build never
-//!     hit this.)
+//! `.rc` generated into OUT_DIR. No manifest: gpui embeds the one it needs
+//! (Common-Controls v6, for `TaskDialogIndirect`), and MSVC's CVTRES rejects a
+//! second MANIFEST resource (CVT1100 -> LNK1123). gpui does that — and
+//! precompiles its shaders — only when ITS build script runs on Windows, so a
+//! Windows build is made ON Windows; a cross build gets a warning here.
 
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
-    // Re-embed whenever the icon / manifest change, so updating skimrow.ico actually
+    // Re-embed whenever the icon changes, so updating skimrow.ico actually
     // replaces the baked-in icon.
     println!("cargo:rerun-if-changed=resources/skimrow.ico");
-    println!("cargo:rerun-if-changed=resources/skimrow.manifest");
     println!("cargo:rerun-if-env-changed=SKIMROW_VERSION");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
@@ -175,7 +169,12 @@ fn windows_resources(info: &BuildInfo) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let host_windows = env("HOST").contains("windows");
+    if !env("HOST").contains("windows") {
+        println!(
+            "cargo:warning=cross-compiled Windows builds don't work: gpui embeds its \
+             shaders and manifest only when built on Windows"
+        );
+    }
     // Forward slashes: rc treats `\` in a quoted string as an escape.
     let res = Path::new(&env("CARGO_MANIFEST_DIR"))
         .join("resources")
@@ -183,19 +182,15 @@ fn windows_resources(info: &BuildInfo) {
         .to_string()
         .replace('\\', "/");
     let rc_path = Path::new(&env("OUT_DIR")).join("skimrow.rc");
-    std::fs::write(&rc_path, rc_source(info, &res, !host_windows)).unwrap();
-    let compiled = embed_resource::compile(&rc_path, embed_resource::NONE);
-    if host_windows {
-        compiled.manifest_optional().unwrap();
-    } else {
-        compiled.manifest_required().unwrap();
-    }
+    std::fs::write(&rc_path, rc_source(info, &res)).unwrap();
+    embed_resource::compile(&rc_path, embed_resource::NONE)
+        .manifest_optional()
+        .unwrap();
 }
 
-/// The `.rc` script. 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST;
-/// numeric forms (also in VERSIONINFO) avoid needing Windows headers under
-/// windres.
-fn rc_source(info: &BuildInfo, res: &str, manifest: bool) -> String {
+/// The `.rc` script. Numeric forms in VERSIONINFO avoid needing Windows
+/// headers.
+fn rc_source(info: &BuildInfo, res: &str) -> String {
     let base = info.version.split(['-', '+']).next().unwrap_or("");
     let mut nums = base.split('.').map(|n| n.parse::<u16>().unwrap_or(0));
     let (a, b, c) = (
@@ -212,11 +207,7 @@ fn rc_source(info: &BuildInfo, res: &str, manifest: bool) -> String {
     } else {
         "0x0L"
     };
-    let mut rc = String::new();
-    if manifest {
-        rc.push_str(&format!("1 24 \"{res}/skimrow.manifest\"\n"));
-    }
-    rc.push_str(&format!(
+    format!(
         r#"1 ICON "{res}/skimrow.ico"
 
 1 VERSIONINFO
@@ -248,6 +239,5 @@ BEGIN
 END
 "#,
         license = env("CARGO_PKG_LICENSE"),
-    ));
-    rc
+    )
 }
