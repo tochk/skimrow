@@ -1,8 +1,8 @@
 //! Inline editing: cell edits, row add/delete, and the staged-edit batch
 //! (review, apply-in-one-transaction, cancel).
 
+use super::select::{RowSel, Select};
 use super::*;
-use std::ops::RangeInclusive;
 
 /// A value the grid's one-line editor can't hold (a line break) or show in any
 /// useful way (longer than the grid displays): it's edited in the value pane.
@@ -114,36 +114,43 @@ pub(super) fn remove_label(tab: &Tab, row: usize) -> &'static str {
     }
 }
 
-/// The rows the selection spans: from the anchor a Shift+click / Shift+arrow
-/// left (`Tab.sel_anchor`) to the cursor's row — just the cursor's row
-/// without one. None without a cursor.
-pub(super) fn selected_rows(tab: &Tab) -> Option<RangeInclusive<usize>> {
-    let (row, _) = tab.cursor?;
-    let anchor = tab
-        .sel_anchor
-        .unwrap_or(row)
-        .min(tab.rows.len().saturating_sub(1));
-    Some(anchor.min(row)..=anchor.max(row))
+/// The selected rows, in order (`Tab.sel`: the range from the anchor to the
+/// cursor's row, plus the rows Ctrl+click picked). Empty without a cursor.
+pub(super) fn selected_rows(tab: &Tab) -> Vec<usize> {
+    tab.cursor
+        .map_or_else(Vec::new, |(cur, _)| tab.sel.rows(cur, tab.rows.len()))
+}
+
+/// Whether grid row `row` is selected.
+pub(super) fn row_selected(tab: &Tab, row: usize) -> bool {
+    tab.cursor
+        .is_some_and(|(cur, _)| tab.sel.contains(cur, tab.rows.len(), row))
+}
+
+/// How many rows are selected.
+fn selected_count(tab: &Tab) -> usize {
+    tab.cursor
+        .map_or(0, |(cur, _)| tab.sel.count(cur, tab.rows.len()))
 }
 
 /// Whether `row` is part of a selection of SEVERAL rows (a lone cursor row
 /// doesn't count: there's nothing to keep).
 pub(super) fn in_multi_selection(tab: &Tab, row: usize) -> bool {
-    selected_rows(tab).is_some_and(|r| r.start() != r.end() && r.contains(&row))
+    row_selected(tab, row) && selected_count(tab) > 1
 }
 
 /// What − does to the selected rows, as a menu / tooltip label.
 pub(super) fn remove_rows_label(tab: &Tab) -> String {
-    let Some(rows) = selected_rows(tab) else {
-        return "Remove row".into();
-    };
-    if rows.start() == rows.end() {
-        return remove_label(tab, *rows.start()).into();
+    let rows = selected_rows(tab);
+    match rows.as_slice() {
+        [] => return "Remove row".into(),
+        [row] => return remove_label(tab, *row).into(),
+        _ => {}
     }
-    let n = rows.clone().count();
-    if rows.clone().all(|r| tab.deleted_rows.contains(&r)) {
+    let n = rows.len();
+    if rows.iter().all(|r| tab.deleted_rows.contains(r)) {
         format!("Undo remove of {n} rows")
-    } else if rows.clone().all(|r| r >= tab.orig_rows.len()) {
+    } else if rows.iter().all(|&r| r >= tab.orig_rows.len()) {
         format!("Remove {n} added rows")
     } else {
         format!("Remove {n} rows")
@@ -152,8 +159,8 @@ pub(super) fn remove_rows_label(tab: &Tab) -> String {
 
 /// "Duplicate row" / "Duplicate 3 rows", for the selection.
 pub(super) fn duplicate_label(tab: &Tab) -> String {
-    match selected_rows(tab).map_or(1, |r| r.count()) {
-        1 => "Duplicate row".into(),
+    match selected_count(tab) {
+        0 | 1 => "Duplicate row".into(),
         n => format!("Duplicate {n} rows"),
     }
 }
@@ -168,12 +175,14 @@ fn cell_step(tab: &Tab, what: &str, col: usize) -> String {
 
 /// An undo step's name for − on the selection: what it does to those rows.
 fn removal_step(tab: &Tab) -> String {
-    match selected_rows(tab) {
-        Some(rows) if rows.clone().all(|r| tab.deleted_rows.contains(&r)) => match rows.count() {
+    let rows = selected_rows(tab);
+    if !rows.is_empty() && rows.iter().all(|r| tab.deleted_rows.contains(r)) {
+        match rows.len() {
             1 => "restore row".into(),
             n => format!("restore {n} rows"),
-        },
-        _ => remove_rows_label(tab).to_lowercase(),
+        }
+    } else {
+        remove_rows_label(tab).to_lowercase()
     }
 }
 
@@ -197,12 +206,12 @@ impl Workspace {
         col: usize,
         cx: &mut Context<Self>,
     ) {
-        self.place_cursor(tab_id, row, col, false, cx);
+        self.place_cursor(tab_id, row, col, Select::Only, cx);
     }
 
     /// Shift+click / Shift+arrow: move the cursor to `(row, col)` and select
     /// every row from where the selection started (the cursor's row, unless one
-    /// is already under way) to there.
+    /// is already under way) to there — only those.
     pub(super) fn extend_cursor(
         &mut self,
         tab_id: u64,
@@ -210,18 +219,19 @@ impl Workspace {
         col: usize,
         cx: &mut Context<Self>,
     ) {
-        self.place_cursor(tab_id, row, col, true, cx);
+        self.place_cursor(tab_id, row, col, Select::Extend, cx);
     }
 
-    /// The one place the cursor moves: it keeps `current_row` and the widget's
-    /// row highlight on the cursor's row, the selection's anchor (`extend`) or
-    /// drops it, and scrolls the cell into view.
-    fn place_cursor(
+    /// The one place the cursor moves: it keeps `current_row` on the cursor's
+    /// row, changes the selection as `how` says (see `select.rs`), puts the
+    /// widget's row highlight on the cursor's row — off it when Ctrl+click took
+    /// that row out — and scrolls the cell into view.
+    pub(super) fn place_cursor(
         &mut self,
         tab_id: u64,
         row: usize,
         col: usize,
-        extend: bool,
+        how: Select,
         cx: &mut Context<Self>,
     ) {
         // Moving to any other cell stages the edit in progress (same as Enter).
@@ -229,18 +239,24 @@ impl Workspace {
         let Some(tab) = self.tab_mut(tab_id) else {
             return;
         };
-        let cursor = keynav::clamp_cursor(Some((row, col)), tab.rows.len(), tab.headers.len());
+        let len = tab.rows.len();
+        let cursor = keynav::clamp_cursor(Some((row, col)), len, tab.headers.len());
         let from = tab.cursor.map(|(r, _)| r);
-        tab.sel_anchor = match cursor {
-            Some(_) if extend => tab.sel_anchor.or(from),
-            _ => None,
+        tab.sel = match cursor {
+            Some((r, _)) => tab.sel.moved(from, r, len, how),
+            None => RowSel::default(),
         };
         tab.cursor = cursor;
         tab.current_row = cursor.map(|(r, _)| r);
+        let lit = cursor.is_some_and(|(r, _)| tab.sel.contains(r, len, r));
         let table = tab.table.clone();
         table.update(cx, |ts, cx| match cursor {
             Some((r, c)) => {
-                if ts.selected_row() != Some(r) {
+                if !lit {
+                    if ts.selected_row().is_some() {
+                        ts.clear_selection(cx);
+                    }
+                } else if ts.selected_row() != Some(r) {
                     ts.set_selected_row(r, cx);
                 }
                 // Not the widget's `scroll_to_col`: that scroll is deferred to the
@@ -268,13 +284,7 @@ impl Workspace {
         self.set_cursor(tab_id, row, col, cx);
     }
 
-    /// Shift+click on the row-number gutter: extend the selection to `row`.
-    pub(super) fn extend_cursor_row(&mut self, tab_id: u64, row: usize, cx: &mut Context<Self>) {
-        let col = self.cursor_col(tab_id);
-        self.extend_cursor(tab_id, row, col, cx);
-    }
-
-    fn cursor_col(&self, tab_id: u64) -> usize {
+    pub(super) fn cursor_col(&self, tab_id: u64) -> usize {
         self.tab(tab_id)
             .and_then(|t| t.cursor)
             .map_or(0, |(_, c)| c)
@@ -639,7 +649,8 @@ impl Workspace {
         let prepared = self.tab(tab_id).and_then(|tab| {
             let target = tab.edit_target.clone()?;
             let (_, col) = tab.cursor?;
-            let copies = selected_rows(tab)?
+            let copies = selected_rows(tab)
+                .into_iter()
                 .filter_map(|row| {
                     let copy: Vec<CellValue> = tab
                         .rows
@@ -760,21 +771,19 @@ impl Workspace {
         });
     }
 
-    /// − on the selection: the cursor's row (`delete_row`), or every row of a
-    /// Shift selection (`delete_rows`).
+    /// − on the selection: the cursor's row (`delete_row`), or every selected
+    /// row of several (`delete_rows`).
     pub(super) fn delete_current_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some((rows, step)) = self
             .tab(tab_id)
-            .and_then(|t| Some((selected_rows(t)?, removal_step(t))))
+            .map(|t| (selected_rows(t), removal_step(t)))
         else {
             return;
         };
-        self.undoable(tab_id, step, cx, |this, cx| {
-            if rows.start() == rows.end() {
-                this.delete_row(tab_id, *rows.start(), cx);
-            } else {
-                this.delete_rows(tab_id, rows, cx);
-            }
+        self.undoable(tab_id, step, cx, |this, cx| match rows.as_slice() {
+            [] => {}
+            [row] => this.delete_row(tab_id, *row, cx),
+            _ => this.delete_rows(tab_id, &rows, cx),
         });
     }
 
@@ -782,18 +791,21 @@ impl Workspace {
     /// those DELETEs are unstaged (like − on one such row). Otherwise each
     /// loaded row not deleted yet gets a DELETE, and the added rows go, with
     /// their INSERTs (and the unsaved new row).
-    fn delete_rows(&mut self, tab_id: u64, rows: RangeInclusive<usize>, cx: &mut Context<Self>) {
+    /// `rows` are in order.
+    fn delete_rows(&mut self, tab_id: u64, rows: &[usize], cx: &mut Context<Self>) {
         let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
             return;
         };
-        let (lo, col) = (*rows.start(), self.cursor_col(tab_id));
+        let (Some(&lo), col) = (rows.first(), self.cursor_col(tab_id)) else {
+            return;
+        };
         let undo = self
             .tab(tab_id)
-            .is_some_and(|t| rows.clone().all(|r| t.deleted_rows.contains(&r)));
+            .is_some_and(|t| rows.iter().all(|r| t.deleted_rows.contains(r)));
         if undo {
             let pks: Vec<_> = rows
-                .clone()
-                .filter_map(|r| self.row_pk(tab_id, r, &target))
+                .iter()
+                .filter_map(|&r| self.row_pk(tab_id, r, &target))
                 .collect();
             let n = {
                 let Some(tab) = self.tab_mut(tab_id) else {
@@ -801,12 +813,12 @@ impl Workspace {
                 };
                 tab.pending
                     .retain(|e| !matches!(e, RowEdit::Delete { pk } if pks.contains(pk)));
-                for r in rows.clone() {
-                    tab.deleted_rows.remove(&r);
+                for r in rows {
+                    tab.deleted_rows.remove(r);
                 }
                 tab.pending.len()
             };
-            let what = format!("Deletion of {} undone", rows_n(rows.count()));
+            let what = format!("Deletion of {} undone", rows_n(rows.len()));
             self.status = match n {
                 0 => format!("{what} — nothing staged"),
                 n => format!("{what} — {} staged", changes(n)),
@@ -818,7 +830,7 @@ impl Workspace {
         let loaded = self.tab(tab_id).map_or(0, |t| t.orig_rows.len());
         // Loaded rows first: removing added rows doesn't move them.
         let mut deleted = 0;
-        for r in rows.clone().filter(|r| *r < loaded) {
+        for &r in rows.iter().filter(|r| **r < loaded) {
             if self.tab(tab_id).is_none_or(|t| t.deleted_rows.contains(&r)) {
                 continue;
             }
@@ -835,7 +847,7 @@ impl Workspace {
         }
         // Then the added rows, bottom up so the ones above keep their places.
         let mut removed = 0;
-        for r in rows.rev().filter(|r| *r >= loaded) {
+        for &r in rows.iter().rev().filter(|r| **r >= loaded) {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
             };
@@ -890,7 +902,7 @@ impl Workspace {
                 tab.new_row_idx = None;
                 tab.current_row = None;
                 tab.cursor = None;
-                tab.sel_anchor = None;
+                tab.sel = RowSel::default();
             }
             self.status = "New row discarded".into();
             self.refresh_table(tab_id, cx);
@@ -1325,18 +1337,18 @@ mod tests {
                 ws.set_cursor(id, 3, 1, cx);
                 ws.extend_cursor(id, 1, 0, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(selected_rows(tab), Some(1..=3));
+                assert_eq!(selected_rows(tab), vec![1, 2, 3]);
                 assert_eq!(tab.cursor, Some((1, 0)));
                 assert!(in_multi_selection(tab, 2));
                 assert!(!in_multi_selection(tab, 4));
 
                 // Extending again keeps the first anchor.
-                ws.extend_cursor_row(id, 5, cx);
-                assert_eq!(selected_rows(ws.tab(id).unwrap()), Some(3..=5));
+                ws.extend_cursor(id, 5, 0, cx);
+                assert_eq!(selected_rows(ws.tab(id).unwrap()), vec![3, 4, 5]);
 
                 ws.set_cursor(id, 2, 0, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(selected_rows(tab), Some(2..=2));
+                assert_eq!(selected_rows(tab), vec![2]);
                 assert!(!in_multi_selection(tab, 2));
             })
             .unwrap();
@@ -1360,7 +1372,7 @@ mod tests {
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.pending.len(), 3, "row 2 isn't deleted twice");
                 assert_eq!(tab.deleted_rows, [1, 2, 3].into_iter().collect());
-                assert_eq!(selected_rows(tab), Some(1..=3), "the selection stays");
+                assert_eq!(selected_rows(tab), vec![1, 2, 3], "the selection stays");
                 assert!(ws.status.starts_with("2 rows marked"), "{}", ws.status);
 
                 assert_eq!(
@@ -1400,7 +1412,7 @@ mod tests {
                 assert!(matches!(tab.pending[0], RowEdit::Delete { .. }));
                 assert!(tab.deleted_rows.contains(&2));
                 assert_eq!(tab.cursor, Some((2, 1)));
-                assert_eq!(selected_rows(tab), Some(2..=2));
+                assert_eq!(selected_rows(tab), vec![2]);
             })
             .unwrap();
     }
@@ -1425,7 +1437,7 @@ mod tests {
                 assert_eq!(tab.new_row_idx, Some(5));
                 assert_eq!(insert_slot(tab, 3), Some(0));
                 assert_eq!(insert_slot(tab, 4), Some(1));
-                assert_eq!(selected_rows(tab), Some(3..=4));
+                assert_eq!(selected_rows(tab), vec![3, 4]);
                 assert!(ws.status.starts_with("2 rows duplicated"), "{}", ws.status);
                 assert_eq!(
                     insert_sql(ws, id, 1),

@@ -44,6 +44,7 @@ mod keynav;
 mod menu;
 mod modal;
 mod query;
+mod select;
 mod session;
 mod settings;
 mod tabs;
@@ -296,6 +297,8 @@ pub struct Workspace {
 
     /// Middle-click autoscroll, while it is running (see `autoscroll.rs`).
     autoscroll: Option<AutoScroll>,
+    /// A left-button drag selecting grid rows, while it runs (see `select.rs`).
+    row_drag: Option<select::RowDrag>,
 
     /// The updater (see `update.rs`), and whether its once-a-second repaint
     /// (download progress) is scheduled.
@@ -523,6 +526,7 @@ impl Workspace {
             pending_geom: None,
             geom_flush: false,
             autoscroll: None,
+            row_drag: None,
             update: UpdateState::Idle,
             update_ticker: false,
             pending_grid_focus: false,

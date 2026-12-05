@@ -657,7 +657,7 @@ impl Workspace {
                             .cursor
                             .or(std::mem::take(&mut tab.cursor_on_load).then_some((0, 0)));
                         tab.cursor = keynav::clamp_cursor(start, n, headers.len());
-                        tab.sel_anchor = None;
+                        tab.sel = Default::default();
                         tab.current_row = tab.cursor.map(|(r, _)| r);
                         (tab.table.clone(), tab.cursor)
                     };

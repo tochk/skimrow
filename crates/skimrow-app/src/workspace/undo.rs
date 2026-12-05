@@ -14,6 +14,7 @@
 //! Run, a sort, a page, Apply's reload) forgets it — applied changes are in
 //! the database and can't be taken back from here.
 
+use super::select::RowSel;
 use super::*;
 
 /// Steps kept per tab; the oldest go first.
@@ -32,8 +33,8 @@ struct EditState {
     new_row_idx: Option<usize>,
 }
 
-/// Where the cursor stood, and the selection's anchor.
-type Spot = (Option<(usize, usize)>, Option<usize>);
+/// Where the cursor stood, and the selection.
+type Spot = (Option<(usize, usize)>, RowSel);
 
 #[derive(Clone, Debug)]
 struct Step {
@@ -127,7 +128,7 @@ impl Tab {
     }
 
     fn spot(&self) -> Spot {
-        (self.cursor, self.sel_anchor)
+        (self.cursor, self.sel.clone())
     }
 
     /// Whether Ctrl+Z / Ctrl+Y has anything to take back / do again.
@@ -218,6 +219,7 @@ impl Workspace {
             before,
             after,
         } = step;
+        let spot = if redo { after.clone() } else { before.clone() };
         let back = Step {
             label: label.clone(),
             state: tab.edit_state(),
@@ -232,7 +234,7 @@ impl Workspace {
         tab.put_back(state);
         let n = tab.pending.len();
         self.refresh_table(tab_id, cx);
-        self.put_cursor(tab_id, if redo { after } else { before }, cx);
+        self.put_cursor(tab_id, spot, cx);
         let done = if redo { "Redone" } else { "Undone" };
         self.status = match n {
             0 => format!("{done}: {label} — nothing staged"),
@@ -241,28 +243,37 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Put the cursor (and the selection's anchor) back where a step had it.
-    fn put_cursor(&mut self, tab_id: u64, (cursor, anchor): Spot, cx: &mut Context<Self>) {
+    /// Put the cursor and the selection back where a step had them.
+    fn put_cursor(&mut self, tab_id: u64, (cursor, sel): Spot, cx: &mut Context<Self>) {
         let Some((row, col)) = cursor else {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
             };
             tab.cursor = None;
             tab.current_row = None;
-            tab.sel_anchor = None;
+            tab.sel = RowSel::default();
             let table = tab.table.clone();
             table.update(cx, |ts, cx| ts.clear_selection(cx));
             return;
         };
-        self.set_cursor(tab_id, anchor.unwrap_or(row), col, cx);
-        if anchor.is_some() {
-            self.extend_cursor(tab_id, row, col, cx);
-        }
-        // Into view even when the row was already the selected one (the
-        // widget scrolls only on a change) but scrolled away since.
-        if let Some(table) = self.tab(tab_id).map(|t| t.table.clone()) {
-            table.update(cx, |ts, cx| ts.scroll_to_row(row, cx));
-        }
+        self.set_cursor(tab_id, row, col, cx);
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        tab.sel = sel;
+        // Ctrl+click had taken the cursor's row out: no highlight on it.
+        let lit = tab
+            .cursor
+            .is_some_and(|(r, _)| tab.sel.contains(r, tab.rows.len(), r));
+        let table = tab.table.clone();
+        table.update(cx, |ts, cx| {
+            if !lit {
+                ts.clear_selection(cx);
+            }
+            // Into view even when the row was already the selected one (the
+            // widget scrolls only on a change) but scrolled away since.
+            ts.scroll_to_row(row, cx);
+        });
     }
 
     /// The undo / redo keys and palette entries: the active tab's history.
@@ -397,7 +408,7 @@ mod tests {
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
                 assert!(tab.deleted_rows.is_empty() && tab.pending.is_empty());
-                assert_eq!(selected_rows(tab), Some(1..=3), "the selection is back");
+                assert_eq!(selected_rows(tab), vec![1, 2, 3], "the selection is back");
                 assert_eq!(ws.status, "Undone: remove 3 rows — nothing staged");
 
                 ws.redo_edit(id, cx);
@@ -441,13 +452,13 @@ mod tests {
                 assert_eq!(tab.new_row_idx, Some(4));
                 assert_eq!(tab.rows[4][1], text("n"), "the new row keeps its value");
                 assert!(tab.pending.is_empty());
-                assert_eq!(selected_rows(tab), Some(0..=1));
+                assert_eq!(selected_rows(tab), vec![0, 1]);
 
                 ws.redo_edit(id, cx);
                 assert_eq!(state(ws, id), dup);
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(insert_slot(tab, 5), Some(1));
-                assert_eq!(selected_rows(tab), Some(4..=5), "the copies selected");
+                assert_eq!(selected_rows(tab), vec![4, 5], "the copies selected");
 
                 // Back past the duplicate, the value typed and the new row.
                 ws.undo_edit(id, cx);

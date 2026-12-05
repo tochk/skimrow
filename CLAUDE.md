@@ -48,6 +48,8 @@ crates/
                  edit.rs    inline-edit staging/apply, row add/delete
                  undo.rs    per-tab undo / redo of the staged changes
                  autoscroll.rs  middle-click (wheel-press) autoscroll of the grid
+                 select.rs  grid row selection model (`RowSel`) + Explorer-style
+                            mouse selection: press / Ctrl+click / drag, edge scroll
                  keynav.rs  keyboard navigation: cell cursor, tree keys, pane
                             focus, tab keys + `bind_nav_keys` (ALL nav bindings)
                  menu.rs    the application menu (☰ in the title bar on Win/Linux,
@@ -691,18 +693,42 @@ The WSL host can run Windows exes directly:
   result — so refresh / re-sort / edit-reload keep your place. (It used to be
   cleared there; per-tab + clamped is what stops a stale highlight now.)
   **Several rows** (the user's ask): Shift+click (cell or gutter), Shift+Up/Down
-  (vim J/K), Shift+PgUp/PgDn, Ctrl+Shift+Home/End, Ctrl+A select a RANGE =
-  `Tab.sel_anchor` .. the cursor's row (`edit::selected_rows`; `extend_cursor` keeps
-  the anchor, `set_cursor` drops it, a landing result drops it). The widget only
-  knows one selected row, so the others get the same fill from our
-  `ResultDelegate::render_tr` (the whole row, past the last column too). − and
-  Ctrl+D act on the selection: `delete_rows` = DELETE per loaded row not yet
+  (vim J/K), Shift+PgUp/PgDn, Ctrl+Shift+Home/End, Ctrl+A select a RANGE = the
+  anchor .. the cursor's row; **the mouse works like Explorer** (`select.rs`, the
+  user's ask): drag over rows, Ctrl+click (Cmd on macOS) puts one row in / takes it
+  out, Ctrl+Shift+click adds a range. `Tab.sel: RowSel` = `anchor` (range start) +
+  `kept` (rows picked before the range, Ctrl gestures) + `range_off` (Ctrl+click took
+  the cursor's row OUT: selection = `kept` alone; the last selected row can't go
+  out). `place_cursor(tab, row, col, Select::{Only, Extend, Grow, AddRange,
+  Toggle})` is the one place it changes (`RowSel::moved`, pure + unit-tested);
+  `set_cursor` = Only, `extend_cursor` = Extend (drops `kept`, as Explorer's
+  Shift). `edit::selected_rows` → sorted `Vec`. Undo steps keep the whole `RowSel`.
+  − and Ctrl+D act on the selection: `delete_rows` = DELETE per loaded row not yet
   deleted + added rows / the new row removed with their INSERTs (bottom up), or —
   when EVERY row is already deleted — unstage them all; `duplicate_row` stages one
   INSERT per row in order and selects the copies. A right press inside a
   multi-row selection doesn't move the cursor (it would shrink the selection the
   menu's Remove N / Duplicate N act on); the pressed cell goes to `Tab.menu_cell`
   for Copy / Paste value.
+  - **A press selects, on mouse DOWN** (`grid.rs::left_press` → `grid_press`); the
+    cells' `on_click` only opens the editor on a double click (its 2nd press is
+    ignored by `grid_press`). The press starts `Workspace.row_drag` (not after a Ctrl
+    press took its row out). Rows extend it from `render_tr`'s `on_mouse_move` (button
+    held) — on the row, so the widget's fake rows under the last one count as the
+    last row. The release + the pointer past the grid's top / bottom are watched by a
+    zero-size `canvas` in the root (`view.rs`) that registers `window.on_mouse_event`
+    listeners while a drag runs: the root's own `on_mouse_*` need the pointer over the
+    window, so a release outside it would be missed (a move with no button held also ends
+    the drag). Past the edge a 50ms tick moves the cursor a few rows on (from the
+    last row shown) — the widget's `set_selected_row` scrolls it into view.
+  - The widget knows ONE selected row (= the cursor's). `make_grid` sets
+    `select_on_modifier_click(false)`, else its row click re-lit a row Ctrl+click had
+    just taken out; `place_cursor` `clear_selection`s the widget then (the cursor
+    ring stays). The other selected rows get the fill from `render_tr` as an
+    absolute UNDERLAY child (opaque `tokens.table` + the translucent `table_active`),
+    skipping the cursor's row: as the row's own `bg` the widget's hover color
+    replaced it (the row under the pointer looked deselected), and the translucent
+    color let the stripes show through.
 - **Undo / redo of staged changes** (`workspace/undo.rs`, the user's ask): Ctrl+Z / Ctrl+Y /
   Ctrl+Shift+Z (Cmd+Z / Cmd+Shift+Z on macOS), vim `u` / Ctrl+R, palette "Undo change" /
   "Redo change" — no toolbar buttons (the user's call). Each tab has its own `Tab.history`;

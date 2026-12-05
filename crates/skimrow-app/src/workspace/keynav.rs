@@ -451,6 +451,9 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
             ("First / last cell", "Ctrl+Home / Ctrl+End"),
             ("Page up / down", "PgUp / PgDn"),
             ("Select rows", "Shift+click / Shift+Up / Shift+Down"),
+            ("Select rows with the mouse", "Drag over them"),
+            ("Add / take out one row", "Ctrl+click"),
+            ("Add a range to the selection", "Ctrl+Shift+click"),
             (
                 "Select rows by page / to first / to last",
                 "Shift+PgUp / PgDn / Ctrl+Shift+Home / End",
@@ -1470,7 +1473,7 @@ mod tests {
                 seed_rows(ws, id, vec!["id", "name"], 4, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
                 ws.set_cursor(id, 1, 0, cx);
-                ws.extend_cursor_row(id, 2, cx);
+                ws.extend_cursor(id, 2, 0, cx);
                 ws.tab_mut(id).unwrap().running = true;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
@@ -1772,16 +1775,16 @@ mod tests {
                 ws.grid_select(Motion::Down, cx);
                 ws.grid_select(Motion::Down, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(edit::selected_rows(tab), Some(1..=3));
+                assert_eq!(edit::selected_rows(tab), vec![1, 2, 3]);
                 assert_eq!(tab.cursor, Some((3, 1)));
                 ws.grid_select(Motion::Top, cx);
-                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), Some(0..=1));
+                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), vec![0, 1]);
                 ws.grid_motion(Motion::Down, cx);
-                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), Some(1..=1));
+                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), vec![1]);
 
                 ws.grid_select_all(cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(edit::selected_rows(tab), Some(0..=4));
+                assert_eq!(edit::selected_rows(tab), vec![0, 1, 2, 3, 4]);
                 assert_eq!(tab.cursor, Some((0, 1)), "to the nearer end, same column");
             })
             .unwrap();
