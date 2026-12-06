@@ -17,9 +17,8 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   `edit.rs`'s `Workspace` methods wrap them with the cursor, the status line and the grid
   refresh. Read cells with `tab.edits.rows.cell(row, col)`; export copies the rows out once
   (`to_vec`).
-- Inline editing couples the table delegate to the workspace: `ResultDelegate`
-  holds `WeakEntity<Workspace>`, reads editing state in `render_td`, and calls back
-  via `weak.update(...)`. Edits accumulate in `Tab.edits` (optimistically
+- Inline editing: `ResultDelegate` reads its tab's editing state in `render_td` (through
+  its weak tab handle) and calls the workspace back via `weak.update(...)`. Edits accumulate in `Tab.edits` (optimistically
   shown in the grid, + a blue "N changes staged" toolbar badge). **Apply** = the green ✓
   next to Run / Ctrl+S / the badge → `edit.rs::request_apply`: stages the cell being typed,
   then opens `Modal::ConfirmApply(tab)` listing `pending_statements` (`skimrow_db::edit_statements`
@@ -192,19 +191,24 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
     (`commit()`: the rows as shown become the loaded ones until the reload). A failed or
     stopped Apply keeps it (the edits are staged again). Refused while the tab runs.
 - **Asked before they're dropped** (`workspace/discard.rs`, the user's ask): Refresh, Run, a
-  filter's Enter, a header sort, the pager and closing a tab (any close: ×, Ctrl+W, middle
-  click, Close Others / Right / All) first ask "Discard 3 staged changes?" when the tab has
+  filter's Enter, a header sort, the pager, closing a tab (any close: ×, Ctrl+W, middle
+  click, Close Others / Right / All), closing the window, Quit, and switching or closing
+  the connection first ask "Discard 3 staged changes?" when the tab has
   staged changes or an unsaved new row — `ask_discard(ids, AfterDiscard, cx)` at the top of
   each entry point (after `refuse_if_running`). The dialog (`Modal::ConfirmDiscard`, the
   question in `Workspace.discard`): Cancel / "Discard and refresh" (… run, sort, change
   page, close), no Apply button (the user's call: the toolbar has one). Confirmed, the tabs'
-  changes go (`drop_staged`) and the action runs again — finding nothing left to ask about;
-  a close skips the drop and goes on to the unsaved-files question (which may keep the tab,
-  its staged changes too). A cell being typed into is staged first, so it counts. Settings
+  changes go (`drop_staged`) and the action runs again — finding nothing left to ask about.
+  Every CLOSING step goes through `files::ask_before_closing(ids, AfterUnsaved)`: the
+  discard question (`AfterDiscard::Close { ids, then }`), then the unsaved-files question,
+  then `run_after(then)` — so the button / wording follow the step ("Discard and quit" …),
+  and a Cancel of the files question keeps the tabs and their staged changes. The window's
+  OS close (`on_window_should_close`) returns false while asking; the dialog closes it. A cell being typed into is staged first, so it counts. Settings
   → Queries & Data "Ask before … drop staged changes" (`Settings.confirm_discard_edits`,
   default on); "Don't ask again" counts only with Discard and clears it. Off, the actions
-  just drop them. Window close, Quit, switching / closing the connection don't ask (yet).
-  `render` closes the dialog once its tabs have nothing left to lose.
+  just drop them. Not covered: macOS Cmd+Q through `on_app_quit` (can't veto) and Restart
+  to update (its own dialog lists staged changes). `render` closes the dialog once its tabs
+  have nothing left to lose.
   - **Bindings**: on `"skimrow && !Input && !Terminal"` — NOT context-less, which would
     outrank the inputs' own `ctrl-z`/`ctrl-y` (`Input` binds them; `!` checks the WHOLE focus
     path), and the terminal keeps Ctrl+Z (suspend) / Ctrl+Y (yank). vim Ctrl+R vs Refresh's

@@ -11,15 +11,18 @@ the linked notes (`docs/dev/`) have the details and the reasons.
 - **A header sort re-reads the rows and drops the staged edits**, like
   Refresh — it doesn't refuse, and doesn't keep them. (`editing.md`)
 - **Dropping staged edits asks first** — Refresh, Run, a filter, a sort, the
-  pager, closing a tab — with Cancel / Discard (no Apply button) and a Settings
-  checkbox to turn it off. The pager isn't disabled over staged edits any
-  more: it asks. (`editing.md`)
+  pager, closing a tab, closing the window, Quit, switching or closing the
+  connection — with Cancel / Discard (no Apply button) and a Settings checkbox to
+  turn it off. The pager isn't disabled over staged edits any more: it asks.
+  (`editing.md`)
 - **Undo / redo of staged edits** by key and palette only, no toolbar buttons.
   (`editing.md`)
 - **No second run while one is on** in a tab: it would only queue behind the
   first. (`tabs-and-results.md`)
 - **Loader**: shown from the moment a run starts (no delay), with a label and a
   counter after 5 s. (`tabs-and-results.md`)
+- **A Table tab with an empty LIMIT box loads every row** — no cap there (the
+  editor tabs' row cap doesn't apply). (`tabs-and-results.md`)
 - **Editor results**: no empty table — statements without rows show messages;
   results load at most `Settings.max_result_rows` rows, and no LIMIT is ever
   injected into the user's SQL. (`tabs-and-results.md`)
