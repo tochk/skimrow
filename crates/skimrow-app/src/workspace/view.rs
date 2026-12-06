@@ -1507,19 +1507,14 @@ impl Workspace {
     ) -> impl IntoElement {
         let c = palette(cx);
         let tabs: Vec<&Tab> = ask.tabs.iter().filter_map(|&id| self.tab(id, cx)).collect();
-        let closing = matches!(ask.then, discard::AfterDiscard::Close(_));
         let question = match tabs.as_slice() {
             [tab] => format!("Discard {}?", discard::unapplied_label(tab)),
             _ => format!("Discard the staged changes in {} tabs?", tabs.len()),
         };
-        let detail = match (closing, tabs.as_slice()) {
-            (true, [tab]) => format!("Closing “{}” drops them — nothing is applied.", tab.title),
-            (true, _) => "Closing the tabs drops them — nothing is applied.".to_string(),
-            (false, _) => {
-                "This reads the rows again from the database — the changes aren't applied."
-                    .to_string()
-            }
-        };
+        let detail = ask.then.detail(match tabs.as_slice() {
+            [tab] => Some(*tab),
+            _ => None,
+        });
         let confirm = ask.then.button();
         let body =
             v_flex()

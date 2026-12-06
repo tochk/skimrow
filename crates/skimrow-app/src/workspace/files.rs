@@ -1427,7 +1427,12 @@ impl Workspace {
         self.run_after(then, window, cx);
     }
 
-    fn run_after(&mut self, then: AfterUnsaved, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn run_after(
+        &mut self,
+        then: AfterUnsaved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match then {
             AfterUnsaved::CloseTabs(ids) => {
                 self.remove_tabs(&ids, cx);
@@ -1446,7 +1451,24 @@ impl Workspace {
     /// the unsaved-changes question is up, and closes it once answered.
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) -> bool {
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
-        !self.ask_unsaved(&all, AfterUnsaved::CloseWindow, cx)
+        !self.ask_before_closing(&all, AfterUnsaved::CloseWindow, cx)
+    }
+
+    /// Before a step that closes the tabs `ids` (closing them, the window,
+    /// quitting, switching or closing the connection): ask about their staged
+    /// changes (`discard.rs`), then their unsaved files. True = asked: the
+    /// dialogs do `then` once answered. False = nothing to lose, go ahead.
+    pub(super) fn ask_before_closing(
+        &mut self,
+        ids: &[u64],
+        then: AfterUnsaved,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let close = discard::AfterDiscard::Close {
+            ids: ids.to_vec(),
+            then: then.clone(),
+        };
+        self.ask_discard(ids, close, cx) || self.ask_unsaved(ids, then, cx)
     }
 
     /// Close the window now: what the close paths keep (geometry, tabs,
@@ -1464,7 +1486,7 @@ impl Workspace {
     /// app (on macOS it would otherwise run on without a window).
     pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
-        if !self.ask_unsaved(&all, AfterUnsaved::Quit, cx) {
+        if !self.ask_before_closing(&all, AfterUnsaved::Quit, cx) {
             self.quit_now(window, cx);
         }
     }

@@ -294,8 +294,7 @@ impl Workspace {
     /// then closes them, or not).
     fn close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
         if ids.is_empty()
-            || self.ask_discard(&ids, discard::AfterDiscard::Close(ids.clone()), cx)
-            || self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
+            || self.ask_before_closing(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
         {
             return;
         }

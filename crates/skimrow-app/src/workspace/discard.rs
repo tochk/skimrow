@@ -1,13 +1,15 @@
 //! The question before an action drops a tab's staged changes: Refresh, Run,
-//! a filter, a header sort and the pager read the rows again, and closing a
-//! tab forgets them. Asked unless Settings says not to (`confirm_discard_edits`;
-//! the dialog's "Don't ask again" turns it off). Confirmed, the changes go and
-//! the action runs — finding nothing left to ask about.
+//! a filter, a header sort and the pager read the rows again; closing tabs,
+//! the window, quitting, switching or closing the connection forget them.
+//! Asked unless Settings says not to (`confirm_discard_edits`; the dialog's
+//! "Don't ask again" turns it off). Confirmed, the changes go and the action
+//! runs — finding nothing left to ask about. A closing step goes on to the
+//! unsaved-files question (`files::ask_unsaved`) when files are among them.
 
 use super::*;
 
 /// What the question stands in the way of.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub(super) enum AfterDiscard {
     Refresh(u64),
     Run(u64),
@@ -16,8 +18,13 @@ pub(super) enum AfterDiscard {
     /// A header click: sort by this result column.
     Sort(u64, usize),
     Page(u64, PageMove),
-    /// Close these tabs (the unsaved-files question may follow).
-    Close(Vec<u64>),
+    /// A step that closes the tabs `ids` (`then`: closing them, the window,
+    /// quitting, switching or closing the connection) — the unsaved-files
+    /// question may follow.
+    Close {
+        ids: Vec<u64>,
+        then: files::AfterUnsaved,
+    },
 }
 
 impl AfterDiscard {
@@ -28,8 +35,38 @@ impl AfterDiscard {
             AfterDiscard::Run(_) | AfterDiscard::Filter(_) => "Discard and run",
             AfterDiscard::Sort(..) => "Discard and sort",
             AfterDiscard::Page(..) => "Discard and change page",
-            AfterDiscard::Close(_) => "Discard and close",
+            AfterDiscard::Close { then, .. } => match then {
+                files::AfterUnsaved::CloseTabs(_) | files::AfterUnsaved::CloseWindow => {
+                    "Discard and close"
+                }
+                files::AfterUnsaved::Quit => "Discard and quit",
+                files::AfterUnsaved::Connect { .. } => "Discard and switch",
+                files::AfterUnsaved::Disconnect => "Discard and disconnect",
+            },
         }
+    }
+
+    /// What it does to the changes, under the question. `tab`: the one tab
+    /// that has them, if only one does.
+    pub(super) fn detail(&self, tab: Option<&Tab>) -> String {
+        let closing = match self {
+            AfterDiscard::Close { then, .. } => match then {
+                files::AfterUnsaved::CloseTabs(_) => match tab {
+                    Some(tab) => format!("Closing “{}”", tab.title),
+                    None => "Closing the tabs".to_string(),
+                },
+                files::AfterUnsaved::CloseWindow => "Closing the window".to_string(),
+                files::AfterUnsaved::Quit => "Quitting".to_string(),
+                files::AfterUnsaved::Connect { .. } => "Switching the connection".to_string(),
+                files::AfterUnsaved::Disconnect => "Disconnecting".to_string(),
+            },
+            _ => {
+                return "This reads the rows again from the database — the changes aren't \
+                        applied."
+                    .to_string()
+            }
+        };
+        format!("{closing} drops them — nothing is applied.")
     }
 }
 
@@ -97,15 +134,12 @@ impl Workspace {
         let Some(DiscardAsk { tabs, then }) = self.discard.take() else {
             return;
         };
-        if let AfterDiscard::Close(ids) = then {
-            // Closing forgets them with the tab; a file among them with
+        if let AfterDiscard::Close { ids, then } = then {
+            // Closing forgets them with the tabs; a file among them with
             // unsaved changes is still asked about (which can keep it open,
             // its staged changes too).
-            if !self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx) {
-                self.remove_tabs(&ids, cx);
-                if let Some(idx) = self.active {
-                    self.activate_tab(idx, window, cx);
-                }
+            if !self.ask_unsaved(&ids, then.clone(), cx) {
+                self.run_after(then, window, cx);
             }
             return;
         }
@@ -122,7 +156,7 @@ impl Workspace {
             AfterDiscard::Filter(id) => self.apply_where(id, cx),
             AfterDiscard::Sort(id, col) => self.toggle_sort(id, col, window, cx),
             AfterDiscard::Page(id, to) => self.go_page(id, to, cx),
-            AfterDiscard::Close(_) => {}
+            AfterDiscard::Close { .. } => {}
         }
     }
 
@@ -273,9 +307,65 @@ mod tests {
             .unwrap();
     }
 
+    /// Closing the connection, switching it and closing the window close every
+    /// tab: they ask first too, and Discard goes on with the step.
+    #[gpui::test]
+    fn disconnecting_switching_and_closing_the_window_ask(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                staged_query_tab(ws, window, cx);
+                assert!(!ws.request_close_window(cx), "the window stays, asking");
+                assert!(asking(ws));
+                assert_eq!(
+                    ws.discard.as_ref().unwrap().then.button(),
+                    "Discard and close"
+                );
+                ws.close_modal(cx);
+
+                let other = skimrow_db::ConnectionConfig::new("other", "h", "d", "u");
+                ws.switch_connection(other, None, cx);
+                assert!(asking(ws));
+                assert_eq!(
+                    ws.discard.as_ref().unwrap().then.button(),
+                    "Discard and switch"
+                );
+                ws.close_modal(cx);
+                assert_eq!(ws.conn, Some(1), "Cancel stays connected");
+
+                ws.disconnect(cx);
+                assert!(asking(ws));
+                ws.confirm_discard(window, cx);
+                assert_eq!(ws.conn, None);
+                assert!(ws.tabs.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// With nothing staged, closing the window doesn't ask.
+    #[gpui::test]
+    fn nothing_staged_closes_the_window_at_once(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                seed_query_tab(ws, window, cx);
+                assert!(ws.request_close_window(cx));
+                assert!(!asking(ws));
+            })
+            .unwrap();
+    }
+
     #[test]
     fn labels() {
         assert_eq!(AfterDiscard::Refresh(1).button(), "Discard and refresh");
-        assert_eq!(AfterDiscard::Close(vec![]).button(), "Discard and close");
+        let quit = AfterDiscard::Close {
+            ids: vec![],
+            then: files::AfterUnsaved::Quit,
+        };
+        assert_eq!(quit.button(), "Discard and quit");
+        assert_eq!(
+            quit.detail(None),
+            "Quitting drops them — nothing is applied."
+        );
     }
 }

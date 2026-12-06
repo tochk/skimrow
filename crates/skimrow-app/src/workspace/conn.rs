@@ -373,7 +373,7 @@ impl Workspace {
             cfg: Box::new(cfg.clone()),
             key: key.clone(),
         };
-        if self.ask_unsaved(&all, then, cx) {
+        if self.ask_before_closing(&all, then, cx) {
             return;
         }
         self.switch_connection_now(cfg, key, cx);
@@ -415,7 +415,7 @@ impl Workspace {
             return;
         }
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
-        if !self.ask_unsaved(&all, files::AfterUnsaved::Disconnect, cx) {
+        if !self.ask_before_closing(&all, files::AfterUnsaved::Disconnect, cx) {
             self.disconnect_now(cx);
         }
     }
