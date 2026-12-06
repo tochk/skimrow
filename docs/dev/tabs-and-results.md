@@ -161,8 +161,8 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   last headers) and a `Finished` per statement; above a grid the messages keep to a few
   scrolling lines. Cleared by the next result / error (not at run start) or their ×. A grid
   that stops being drawn while focused — messages in its place, or EXPLAIN's plan (F7 from
-  the grid) — hands focus to the editor / a Table tab's WHERE (`keep_focus_off_hidden_grid`, in
-  `render`: what's drawn decides it): gpui
+  the grid) — hands focus to the editor / a Table tab's WHERE (`focus_lost`, on gpui's focus-lost
+  event, which fires when the focused element drops out of the drawn frame): gpui
   dispatches keys for a focus that isn't in the rendered frame from the window ROOT, so no
   key would reach anything.
   - **Row cap** (the user's ask): a run from an editor (Query / Scratch / File tabs) loads at

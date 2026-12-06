@@ -865,25 +865,24 @@ impl Workspace {
         });
     }
 
-    /// Called from `render`: a grid isn't drawn while EXPLAIN's plan is up,
-    /// nor (Query / Scratch tabs) once a run returned no rows — focus left on
-    /// it would reach nothing (no key would work), so it goes to the editor
-    /// (a Table tab's WHERE box). What's drawn decides this, so it's checked
-    /// where things are drawn.
-    pub(super) fn keep_focus_off_hidden_grid(&mut self, window: &mut Window, cx: &mut App) {
-        let Some(tab) = self.active_tab(cx) else {
-            return;
-        };
-        if tab.plan.is_none() && tab.shows_grid() {
-            return;
-        }
-        let lost = tab.grid_focus.is_focused(window)
-            // Focusing an input needs the window's `Root` (absent in
-            // headless tests).
-            && window.root::<gpui_component::Root>().flatten().is_some();
-        if lost {
-            let input = tab.main_input().read(cx).focus_handle(cx);
-            input.focus(window, cx);
+    /// The focused element dropped out of the drawn frame (gpui's focus-lost
+    /// event): its pane closed or was replaced, or a dialog handed focus back
+    /// to something that's gone (a disconnect took the tree's filter box).
+    /// With focus on nothing drawn, keys would reach no handler at all. A
+    /// grid that gave way to messages or EXPLAIN's plan hands the keyboard to
+    /// its tab's editor (a Table tab's WHERE box); anything else, to the
+    /// workspace.
+    pub(super) fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self
+            .active_tab(cx)
+            .filter(|t| t.grid_focus.is_focused(window))
+            .map(|t| t.main_input().read(cx).focus_handle(cx))
+            // Focusing an input needs the window's `Root` (absent in headless
+            // tests).
+            .filter(|_| window.root::<gpui_component::Root>().flatten().is_some());
+        match input {
+            Some(input) => input.focus(window, cx),
+            None => self.root_focus.focus(window, cx),
         }
     }
 
@@ -1827,6 +1826,35 @@ mod tests {
                 let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.editing_multi);
                 assert_eq!(tab.editing, Some((1, 0)));
+            })
+            .unwrap();
+    }
+
+    /// Focus left on something no longer drawn (the schema tree, once the
+    /// connection closes) goes back to the workspace: keys would otherwise
+    /// reach no handler at all.
+    #[gpui::test]
+    fn focus_on_something_gone_returns_to_the_workspace(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.close_modal(cx);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
+                ws.tree.read(cx).focus.clone().focus(window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |ws, window, cx| {
+                assert!(ws.tree.read(cx).focus.is_focused(window));
+                ws.disconnect_now(cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |ws, window, _| {
+                assert!(ws.root_focus.is_focused(window))
             })
             .unwrap();
     }

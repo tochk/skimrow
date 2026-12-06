@@ -1930,7 +1930,6 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        self.keep_focus_off_hidden_grid(window, cx);
         self.sync_modal_focus(window, cx);
         self.sync_native_menus(cx);
         if window.focused(cx).is_none() {

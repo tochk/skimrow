@@ -431,6 +431,9 @@ impl Workspace {
             this.sync_window_title(window, cx)
         })
         .detach();
+        // The keyboard never stays on something no longer drawn.
+        cx.on_focus_lost(window, |this, window, cx| this.focus_lost(window, cx))
+            .detach();
         // Remember size/position for the next launch (debounced; see the fn).
         cx.observe_window_bounds(window, |this, window, cx| {
             this.track_window_geometry(window, cx)

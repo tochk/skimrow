@@ -46,7 +46,11 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
   - **`root_focus` fallback**: gpui dispatches keys along the focus path. With
     nothing focused (no tab open, last tab closed) no binding reached our handlers
     and the keyboard was dead; `render` focuses `root_focus` when `window.focused`
-    is `None`. That handle is tracked by a ZERO-SIZE child of the root, NOT the root
+    is `None`. Focus on an element that stops being DRAWN is just as dead (gpui
+    dispatches from the window root): gpui's focus-lost event (`cx.on_focus_lost`,
+    → `keynav.rs::focus_lost`) moves it — a grid's to its tab's editor / WHERE box,
+    anything else to `root_focus`. That's what a closing dialog handing focus back to
+    the tree's filter box after a Disconnect used to hit. That handle is tracked by a ZERO-SIZE child of the root, NOT the root
     div: a `track_focus` element claims every mouse-down inside it (focus +
     `prevent_default`), and gpui's Windows `handle_nc_mouse_down_msg` treats a
     default-prevented press as handled — it returns before arming

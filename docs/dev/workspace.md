@@ -31,10 +31,11 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
   `&mut Window` (an async result, a part's event) get one from `with_window` (`mod.rs`:
   the step runs right after the current update) instead of setting a flag for the next
   frame; the window title follows the connection (`observe_in`), the geometry the
-  window's bounds (`observe_window_bounds`). What's left in `render` depends on what is
-  drawn: the keyboard kept on something drawn (`keep_focus_off_hidden_grid`, the open
-  dialog's focus trap, `root_focus` when nothing has it), the active tab's chip scrolled
-  into view (needs the last layout), and the native menu bar sent when its digest changed.
+  window's bounds (`observe_window_bounds`). Focus on something no longer
+  drawn moves on gpui's focus-lost event (`focus_lost`). What's left in `render` depends
+  on what is drawn: the open dialog's focus trap, `root_focus` when nothing has the
+  keyboard, the active tab's chip scrolled into view (needs the last layout), and the
+  native menu bar sent when its digest changed.
 
 - **Application menu** (`workspace/menu.rs`, the user's ask: Zed's menu, nothing removed from the
   toolbar / sidebar / status bar): skimrow · File · Edit · View · Connection · Query · Data · Help.
