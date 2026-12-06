@@ -56,22 +56,83 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often idle connections are checked for that.
 const REAP_EVERY: Duration = Duration::from_secs(30);
 
-/// What to introspect. Each maps to a fixed pg_catalog query.
-enum IntrospectKind {
-    Schemas,
-    Relations { schema: String },
-    RelationDetail { schema: String, table: String },
-    SchemaObjects { schema: String },
-    PrimaryKey { schema: String, table: String },
+/// Where a typed answer goes.
+type Reply<T> = oneshot::Sender<Result<T, DbError>>;
+
+/// A catalog read: a fixed pg_catalog query, and where its answer — of the
+/// type that query gives — goes.
+enum CatalogRead {
+    Schemas(Reply<Vec<SchemaInfo>>),
+    Relations {
+        schema: String,
+        reply: Reply<Vec<RelationInfo>>,
+    },
+    RelationDetail {
+        schema: String,
+        table: String,
+        reply: Reply<RelationDetail>,
+    },
+    SchemaObjects {
+        schema: String,
+        reply: Reply<SchemaObjects>,
+    },
+    PrimaryKey {
+        schema: String,
+        table: String,
+        reply: Reply<Vec<String>>,
+    },
 }
 
-/// Result of an introspection request (variant matches the request kind).
-enum Introspection {
-    Schemas(Vec<SchemaInfo>),
-    Relations(Vec<RelationInfo>),
-    RelationDetail(RelationDetail),
-    SchemaObjects(SchemaObjects),
-    PrimaryKey(Vec<String>),
+impl CatalogRead {
+    /// Run the query on `client` and send its answer.
+    async fn run(self, client: &Client) {
+        match self {
+            CatalogRead::Schemas(reply) => {
+                let _ = reply.send(introspect::schemas(client).await);
+            }
+            CatalogRead::Relations { schema, reply } => {
+                let _ = reply.send(introspect::relations(client, &schema).await);
+            }
+            CatalogRead::RelationDetail {
+                schema,
+                table,
+                reply,
+            } => {
+                let _ = reply.send(introspect::relation_detail(client, &schema, &table).await);
+            }
+            CatalogRead::SchemaObjects { schema, reply } => {
+                let _ = reply.send(introspect::schema_objects(client, &schema).await);
+            }
+            CatalogRead::PrimaryKey {
+                schema,
+                table,
+                reply,
+            } => {
+                let _ = reply.send(introspect::primary_key(client, &schema, &table).await);
+            }
+        }
+    }
+
+    /// Answer with `err` instead.
+    fn fail(self, err: DbError) {
+        match self {
+            CatalogRead::Schemas(reply) => {
+                let _ = reply.send(Err(err));
+            }
+            CatalogRead::Relations { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            CatalogRead::RelationDetail { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            CatalogRead::SchemaObjects { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            CatalogRead::PrimaryKey { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
 }
 
 /// Who a job belongs to: the shared session (`id` 0 — introspection, and what
@@ -108,10 +169,8 @@ enum Job {
         max_rows: Option<usize>,
         events: mpsc::UnboundedSender<QueryEvent>,
     },
-    Introspect {
-        kind: IntrospectKind,
-        reply: oneshot::Sender<Result<Introspection, DbError>>,
-    },
+    /// A catalog read (always in the shared session).
+    Catalog(CatalogRead),
     /// Staged edits' statements. Wrapped when they run: in a transaction of
     /// their own, or a savepoint in the one the session has open.
     Apply {
@@ -131,9 +190,7 @@ impl Job {
             Job::Query { events, .. } => {
                 let _ = events.send(QueryEvent::Failed(err));
             }
-            Job::Introspect { reply, .. } => {
-                let _ = reply.send(Err(err));
-            }
+            Job::Catalog(read) => read.fail(err),
             Job::Apply { reply, .. } => {
                 let _ = reply.send(ApplyOutcome {
                     in_transaction: false,
@@ -925,10 +982,7 @@ impl DbHandle {
 
     /// List user schemas (excludes `pg_*` and `information_schema`).
     pub async fn schemas(&self, conn: ConnId) -> Result<Vec<SchemaInfo>, DbError> {
-        match self.introspect(conn, IntrospectKind::Schemas).await? {
-            Introspection::Schemas(v) => Ok(v),
-            _ => Err(DbError::WorkerGone),
-        }
+        self.read(conn, CatalogRead::Schemas).await
     }
 
     /// List relations (tables/views/matviews/foreign/partitioned) in a schema.
@@ -937,18 +991,9 @@ impl DbHandle {
         conn: ConnId,
         schema: impl Into<String>,
     ) -> Result<Vec<RelationInfo>, DbError> {
-        match self
-            .introspect(
-                conn,
-                IntrospectKind::Relations {
-                    schema: schema.into(),
-                },
-            )
-            .await?
-        {
-            Introspection::Relations(v) => Ok(v),
-            _ => Err(DbError::WorkerGone),
-        }
+        let schema = schema.into();
+        self.read(conn, |reply| CatalogRead::Relations { schema, reply })
+            .await
     }
 
     /// Columns + indexes + constraints of a relation (one round-trip).
@@ -958,19 +1003,13 @@ impl DbHandle {
         schema: impl Into<String>,
         table: impl Into<String>,
     ) -> Result<RelationDetail, DbError> {
-        match self
-            .introspect(
-                conn,
-                IntrospectKind::RelationDetail {
-                    schema: schema.into(),
-                    table: table.into(),
-                },
-            )
-            .await?
-        {
-            Introspection::RelationDetail(d) => Ok(d),
-            _ => Err(DbError::WorkerGone),
-        }
+        let (schema, table) = (schema.into(), table.into());
+        self.read(conn, |reply| CatalogRead::RelationDetail {
+            schema,
+            table,
+            reply,
+        })
+        .await
     }
 
     /// A relation's primary-key columns, in key order (empty: it has none,
@@ -981,19 +1020,13 @@ impl DbHandle {
         schema: impl Into<String>,
         table: impl Into<String>,
     ) -> Result<Vec<String>, DbError> {
-        match self
-            .introspect(
-                conn,
-                IntrospectKind::PrimaryKey {
-                    schema: schema.into(),
-                    table: table.into(),
-                },
-            )
-            .await?
-        {
-            Introspection::PrimaryKey(v) => Ok(v),
-            _ => Err(DbError::WorkerGone),
-        }
+        let (schema, table) = (schema.into(), table.into());
+        self.read(conn, |reply| CatalogRead::PrimaryKey {
+            schema,
+            table,
+            reply,
+        })
+        .await
     }
 
     /// Sequences + functions of a schema.
@@ -1002,28 +1035,20 @@ impl DbHandle {
         conn: ConnId,
         schema: impl Into<String>,
     ) -> Result<SchemaObjects, DbError> {
-        match self
-            .introspect(
-                conn,
-                IntrospectKind::SchemaObjects {
-                    schema: schema.into(),
-                },
-            )
-            .await?
-        {
-            Introspection::SchemaObjects(o) => Ok(o),
-            _ => Err(DbError::WorkerGone),
-        }
+        let schema = schema.into();
+        self.read(conn, |reply| CatalogRead::SchemaObjects { schema, reply })
+            .await
     }
 
-    /// Introspection always runs in the shared session.
-    async fn introspect(
+    /// Submit the catalog read `read` builds around its reply, and wait for
+    /// the answer. Catalog reads always run in the shared session.
+    async fn read<T>(
         &self,
         conn: ConnId,
-        kind: IntrospectKind,
-    ) -> Result<Introspection, DbError> {
+        read: impl FnOnce(Reply<T>) -> CatalogRead,
+    ) -> Result<T, DbError> {
         let (reply, rx) = oneshot::channel();
-        self.submit(conn.into(), Job::Introspect { kind, reply });
+        self.submit(conn.into(), Job::Catalog(read(reply)));
         rx.await.map_err(|_| DbError::WorkerGone)?
     }
 
@@ -1114,8 +1139,8 @@ async fn execute(client: &Client, job: Job, in_transaction: bool) -> Option<Job>
                 events,
             }),
         },
-        Job::Introspect { kind, reply } => {
-            let _ = reply.send(run_introspect(client, kind).await);
+        Job::Catalog(read) => {
+            read.run(client).await;
             None
         }
         Job::Apply { statements, reply } => {
@@ -1442,24 +1467,6 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
             }
         }
     }
-}
-
-async fn run_introspect(client: &Client, kind: IntrospectKind) -> Result<Introspection, DbError> {
-    Ok(match kind {
-        IntrospectKind::Schemas => Introspection::Schemas(introspect::schemas(client).await?),
-        IntrospectKind::Relations { schema } => {
-            Introspection::Relations(introspect::relations(client, &schema).await?)
-        }
-        IntrospectKind::RelationDetail { schema, table } => Introspection::RelationDetail(
-            introspect::relation_detail(client, &schema, &table).await?,
-        ),
-        IntrospectKind::SchemaObjects { schema } => {
-            Introspection::SchemaObjects(introspect::schema_objects(client, &schema).await?)
-        }
-        IntrospectKind::PrimaryKey { schema, table } => {
-            Introspection::PrimaryKey(introspect::primary_key(client, &schema, &table).await?)
-        }
-    })
 }
 
 /// Determine whether a query's result maps to a single table with a known PK,
