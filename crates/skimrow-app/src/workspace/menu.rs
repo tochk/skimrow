@@ -78,9 +78,9 @@ pub(super) const MENU_NAMES: [&str; 8] = [
 ];
 const EDIT_MENU: usize = 2;
 
-/// The menus' own keys. Quit is Ctrl+Q off macOS, but not in the terminal
-/// (a shell key there).
-pub fn bind_menu_keys(cx: &mut App) {
+/// The menus' own keys (`keynav::bind_keys` registers them). Quit is Ctrl+Q
+/// off macOS, but not in the terminal (a shell key there).
+pub(super) fn bind_menu_keys(cx: &mut App) {
     let mut keys = vec![];
     if cfg!(target_os = "macos") {
         keys.extend([
@@ -120,9 +120,9 @@ pub(super) struct Item {
     pub(super) action: Box<dyn Action>,
     /// The action whose keys it shows, when it stands in for another one's
     /// chord (Save File and Apply Changes are both Ctrl+S = `ApplyEdits`).
-    hint: Option<Box<dyn Action>>,
+    pub(super) hint: Option<Box<dyn Action>>,
     /// The key context its keys are bound in (`None` = bound without one).
-    keys_in: Option<&'static str>,
+    pub(super) keys_in: Option<&'static str>,
     pub(super) checked: bool,
     pub(super) disabled: bool,
 }
@@ -562,6 +562,55 @@ impl Workspace {
             .collect()
     }
 
+    /// The command palette's commands: every menu item that is enabled now,
+    /// named by its way through the menus ("Query › Run"), once each. Edit's
+    /// text-field items stay out (they would act on the palette's own input).
+    pub(super) fn palette_commands(&self, cx: &App) -> Vec<(SharedString, Item)> {
+        fn walk(path: &str, entries: Vec<Entry>, out: &mut Vec<(SharedString, Item)>) {
+            for entry in entries {
+                match entry {
+                    Entry::Item(item) if !item.disabled => {
+                        let seen = out
+                            .iter()
+                            .any(|(_, other)| other.action.partial_eq(item.action.as_ref()));
+                        if !seen {
+                            out.push((format!("{path} › {}", item.label).into(), item));
+                        }
+                    }
+                    Entry::Submenu {
+                        label,
+                        entries,
+                        disabled: false,
+                    } => walk(&format!("{path} › {label}"), entries, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for menu in self.app_menus(EditFocus::None, cx) {
+            walk(menu.name, menu.entries, &mut out);
+        }
+        out
+    }
+
+    /// Run a palette command: close the palette, then dispatch its action as
+    /// a key or a menu would (its handler checks that no dialog is up). From
+    /// the workspace's own focus target, whatever has the keyboard: a click
+    /// on the list can leave nothing focused, and an action dispatched from
+    /// nowhere never reaches the workspace's handlers.
+    pub(super) fn run_palette_command(
+        &mut self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_modal(cx);
+        let target = self.root_focus.clone();
+        window.defer(cx, move |window, cx| {
+            target.dispatch_action(action.as_ref(), window, cx)
+        });
+    }
+
     /// The saved entry of the connection the workspace is on (or was last
     /// on), by index.
     fn current_entry(&self) -> Option<usize> {
@@ -926,7 +975,7 @@ fn popup_item(item: Item, window: &Window) -> PopupMenuItem {
 
 /// The key `action` is bound to in `context` (or without one), as a menu
 /// shows it.
-fn key_hint(action: &dyn Action, context: Option<&str>, window: &Window) -> Option<Kbd> {
+pub(super) fn key_hint(action: &dyn Action, context: Option<&str>, window: &Window) -> Option<Kbd> {
     let key = key_for(action, context, window)?;
     Some(
         Kbd::new(key)
@@ -1117,10 +1166,7 @@ mod tests {
     #[gpui::test]
     fn items_show_their_keys(cx: &mut TestAppContext) {
         let (window, mut cx) = drawn(cx);
-        cx.update(|_, cx| {
-            bind_nav_keys(cx);
-            bind_menu_keys(cx);
-        });
+        cx.update(|_, cx| bind_keys(cx));
         window
             .update(&mut cx, |ws, window, cx| {
                 let shown = |menu: &str, label: &str| {
@@ -1280,6 +1326,53 @@ mod tests {
             .update(&mut cx, |ws, _, _| {
                 assert_eq!(ws.app_menu.open_menu(), None);
                 assert_eq!(ws.tabs.len(), 1);
+            })
+            .unwrap();
+    }
+
+    /// The palette lists the menus' items that are on now, each once, and
+    /// runs one as its menu would.
+    #[gpui::test]
+    fn the_palette_runs_the_menus_items(cx: &mut TestAppContext) {
+        let (window, mut cx) = drawn(cx);
+        window
+            .update(&mut cx, |ws, window, cx| {
+                let labels = |ws: &Workspace, cx: &App| -> Vec<String> {
+                    ws.palette_commands(cx)
+                        .into_iter()
+                        .map(|(label, _)| label.to_string())
+                        .collect()
+                };
+                let before = labels(ws, cx);
+                assert!(before.contains(&"File › New Query".to_string()));
+                assert!(
+                    !before.contains(&"Query › Run".to_string()),
+                    "no tab to run"
+                );
+                assert!(!before.iter().any(|l| l.starts_with("Edit › Copy")));
+                let shortcuts = before.iter().filter(|l| l.ends_with("Keyboard Shortcuts"));
+                assert_eq!(shortcuts.count(), 1, "in two menus, listed once");
+
+                ws.open_query_tab(window, cx);
+                assert!(labels(ws, cx).contains(&"Query › Run".to_string()));
+
+                ws.toggle_palette(cx);
+                let (_, log) = ws
+                    .palette_commands(cx)
+                    .into_iter()
+                    .find(|(label, _)| label.as_ref() == "View › Query Log")
+                    .unwrap();
+                ws.run_palette_command(log.action, window, cx);
+                assert!(!ws.modal_open());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |ws, _, _| {
+                assert_eq!(
+                    ws.settings.show_query_log,
+                    !Settings::default().show_query_log
+                )
             })
             .unwrap();
     }

@@ -2938,11 +2938,12 @@ impl Workspace {
     /// `keynav::SHORTCUTS`, flowed into two columns.
     fn render_shortcuts(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        let column = |sections: &'static [ShortcutSection]| {
+        let column = |sections: &'static [ShortcutSection], window: &Window| {
             let mut col = v_flex().flex_1().min_w(px(0.));
             for (title, keys) in sections.iter().copied() {
                 let mut list = v_flex().px_3().py_1().gap(px(2.));
                 for (action, key) in keys.iter().copied() {
+                    let key = shown_keys(key, window);
                     list = list.child(
                         h_flex()
                             .py(px(2.))
@@ -2984,8 +2985,8 @@ impl Workspace {
                         .min_h(px(0.))
                         .items_start()
                         .overflow_y_scroll()
-                        .child(column(&SHORTCUTS[..split]))
-                        .child(column(&SHORTCUTS[split..])),
+                        .child(column(&SHORTCUTS[..split], window))
+                        .child(column(&SHORTCUTS[split..], window)),
                 )
                 .child(
                     h_flex()
@@ -3009,25 +3010,40 @@ impl Workspace {
         )
     }
 
-    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let query = self.palette_input.read(cx).value().to_lowercase();
-        let mut list = v_flex().p_1().gap(px(1.));
-        for (label, cmd) in PALETTE_COMMANDS.iter().copied() {
+        let mut list = v_flex()
+            .id("palette-commands")
+            .p_1()
+            .gap(px(1.))
+            .max_h(window.viewport_size().height - px(200.))
+            .overflow_y_scroll();
+        for (label, item) in self.palette_commands(cx) {
             if !query.is_empty() && !label.to_lowercase().contains(&query) {
                 continue;
             }
+            let keys = menu::key_hint(
+                item.hint.as_deref().unwrap_or(item.action.as_ref()),
+                item.keys_in,
+                window,
+            );
+            let action = item.action;
             list = list.child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("cmd-{label}")))
                     .px_3()
                     .py_2()
+                    .gap_3()
+                    .justify_between()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(c.fg)
+                    .hover(|s| s.bg(c.hover))
                     .child(label)
+                    .children(keys)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.run_command(cmd, window, cx)
+                        this.run_palette_command(action.boxed_clone(), window, cx)
                     })),
             );
         }
@@ -3597,7 +3613,7 @@ impl Render for Workspace {
             }
             Some(Modal::Settings) => Some(self.render_settings(window, cx).into_any_element()),
             Some(Modal::Shortcuts) => Some(self.render_shortcuts(window, cx).into_any_element()),
-            Some(Modal::Palette) => Some(self.render_palette(cx).into_any_element()),
+            Some(Modal::Palette) => Some(self.render_palette(window, cx).into_any_element()),
             Some(Modal::ConfirmCancel(ask)) => {
                 Some(self.render_confirm_cancel(ask, cx).into_any_element())
             }
@@ -3623,7 +3639,7 @@ impl Render for Workspace {
 
 impl Workspace {
     /// Keyboard-navigation handlers, all on the workspace root: every action is
-    /// bound to a key context (see `keynav::bind_nav_keys`), so it only ever
+    /// bound to a key context (see `keynav::bind_keys`), so it only ever
     /// arrives from the pane it belongs to.
     fn nav_actions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         // Pane / tab chords: swallowed behind a dialog (they act on what it

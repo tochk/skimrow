@@ -11,15 +11,10 @@ mod terminal_view;
 mod workspace;
 
 use assets::Assets;
-use gpui::{
-    point, px, size, AppContext, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
-};
+use gpui::{point, px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use gpui_component::TitleBar;
 use skimrow_db::{ConnectionConfig, DbHandle, SslMode};
-use workspace::{
-    CancelQuery, ClosePalette, RunQuery, ToggleConnections, TogglePalette, ToggleScratch,
-    ToggleSettings, ToggleTerminal, Workspace,
-};
+use workspace::Workspace;
 
 fn main() {
     if std::env::args()
@@ -88,25 +83,9 @@ fn main() {
         // light/dark switch) only touches colors, so this survives a theme swap.
         workspace::colors::show_scrollbars_always(cx);
 
-        // Ctrl and Cmd both, the platform's own last: tooltips show an
-        // action's last-bound keys.
-        let mut keys = vec![KeyBinding::new("escape", ClosePalette, None)];
-        keys.extend(workspace::ctrl_and_cmd!("enter", RunQuery, None));
-        keys.extend(workspace::ctrl_and_cmd!("shift-p", TogglePalette, None));
-        keys.extend(workspace::ctrl_and_cmd!("`", ToggleTerminal, None));
-        keys.extend(workspace::ctrl_and_cmd!("shift-o", ToggleConnections, None));
-        keys.extend(workspace::ctrl_and_cmd!("shift-e", ToggleScratch, None));
-        keys.extend(workspace::ctrl_and_cmd!(",", ToggleSettings, None));
-        // Stop: Cmd+. is macOS's own "cancel"; the editor's code-actions
-        // chord, which skimrow doesn't use (the handler passes it on when
-        // nothing runs).
-        keys.push(KeyBinding::new(workspace::primary!("."), CancelQuery, None));
-        cx.bind_keys(keys);
-        // Grid / tree / pane navigation. After `gpui_component::init` on purpose:
-        // these override some of the widgets' own bindings.
-        workspace::bind_nav_keys(cx);
-        // The application menu's own keys (Quit, macOS's Hide).
-        workspace::bind_menu_keys(cx);
+        // Every binding of the workspace. After `gpui_component::init` on
+        // purpose: some override the widgets' own.
+        workspace::bind_keys(cx);
 
         // Use a Zed-style custom title bar instead of the OS default. The
         // `appears_transparent` option (set by `TitleBar::title_bar_options`)

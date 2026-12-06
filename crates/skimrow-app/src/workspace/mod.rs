@@ -61,10 +61,11 @@ use autoscroll::AutoScroll;
 use colors::{palette, Colors};
 use conn::ConnForm;
 use files::{FileTree, SidebarView};
-pub use keynav::bind_nav_keys;
+pub use keynav::bind_keys;
+#[cfg(test)]
+pub(crate) use keynav::primary;
 use keynav::*;
-pub(crate) use keynav::{ctrl_and_cmd, primary};
-pub use menu::bind_menu_keys;
+use menu::bind_menu_keys;
 use menu::MenuBar;
 use modal::{Confirm, Modal, ModalFocus, TrustHostKey};
 use query::QueryLog;
@@ -95,76 +96,6 @@ actions!(
 );
 
 const ROW_LIMIT: usize = 500;
-
-/// One command-palette entry.
-#[derive(Clone, Copy)]
-enum PaletteCmd {
-    Run,
-    Explain,
-    ExplainAnalyze,
-    Cancel,
-    Refresh,
-    Terminal,
-    Connections,
-    Settings,
-    Shortcuts,
-    FocusTree,
-    FocusFiles,
-    OpenFolder,
-    SaveFile,
-    FocusEditor,
-    FocusGrid,
-    NextTab,
-    PrevTab,
-    CloseTab,
-    ApplyEdits,
-    Undo,
-    Redo,
-    DuplicateRow,
-    Export,
-    CopyTsv,
-    Format,
-    QueryLog,
-    Messages,
-    CheckUpdates,
-    RestartToUpdate,
-    Disconnect,
-    Quit,
-}
-
-const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
-    ("Run query", PaletteCmd::Run),
-    ("Explain query", PaletteCmd::Explain),
-    ("Explain analyze (runs query)", PaletteCmd::ExplainAnalyze),
-    ("Format SQL", PaletteCmd::Format),
-    ("Export result (format: Settings)", PaletteCmd::Export),
-    ("Copy result (TSV) to clipboard", PaletteCmd::CopyTsv),
-    ("Cancel query", PaletteCmd::Cancel),
-    ("Refresh schemas", PaletteCmd::Refresh),
-    ("Manage connections", PaletteCmd::Connections),
-    ("Disconnect", PaletteCmd::Disconnect),
-    ("Open settings", PaletteCmd::Settings),
-    ("Keyboard shortcuts", PaletteCmd::Shortcuts),
-    ("Toggle terminal", PaletteCmd::Terminal),
-    ("Toggle query log", PaletteCmd::QueryLog),
-    ("Toggle messages", PaletteCmd::Messages),
-    ("Focus schema tree", PaletteCmd::FocusTree),
-    ("Focus file tree", PaletteCmd::FocusFiles),
-    ("Open folder for this connection…", PaletteCmd::OpenFolder),
-    ("Save file", PaletteCmd::SaveFile),
-    ("Focus editor / filter", PaletteCmd::FocusEditor),
-    ("Focus result grid", PaletteCmd::FocusGrid),
-    ("Next tab", PaletteCmd::NextTab),
-    ("Previous tab", PaletteCmd::PrevTab),
-    ("Close tab", PaletteCmd::CloseTab),
-    ("Apply staged changes", PaletteCmd::ApplyEdits),
-    ("Undo change", PaletteCmd::Undo),
-    ("Redo change", PaletteCmd::Redo),
-    ("Duplicate row", PaletteCmd::DuplicateRow),
-    ("Check for updates", PaletteCmd::CheckUpdates),
-    ("Restart to update", PaletteCmd::RestartToUpdate),
-    ("Quit", PaletteCmd::Quit),
-];
 
 /// Lightweight milestone logging to stderr, enabled by setting `SKIMROW_LOG`.
 fn log(msg: impl AsRef<str>) {
@@ -660,47 +591,6 @@ impl Workspace {
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.toggle_modal(Modal::Palette, cx);
-    }
-
-    fn run_command(&mut self, cmd: PaletteCmd, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
-        match cmd {
-            PaletteCmd::Run => self.run_active_tab(cx),
-            PaletteCmd::Explain => self.explain_active(false, cx),
-            PaletteCmd::ExplainAnalyze => self.explain_active(true, cx),
-            PaletteCmd::Format => self.format_active(window, cx),
-            PaletteCmd::Export => self.export_default(cx),
-            PaletteCmd::CopyTsv => self.copy_active_tsv(cx),
-            PaletteCmd::Cancel => self.cancel(cx),
-            PaletteCmd::Refresh => self.connect_or_refresh(cx),
-            PaletteCmd::Terminal => self.toggle_terminal(window, cx),
-            PaletteCmd::Connections => self.toggle_connections(cx),
-            PaletteCmd::Settings => self.toggle_settings(cx),
-            PaletteCmd::Shortcuts => self.toggle_shortcuts(cx),
-            PaletteCmd::FocusTree => self.focus_tree(window, cx),
-            PaletteCmd::FocusFiles => self.focus_files(window, cx),
-            PaletteCmd::OpenFolder => self.open_folder(cx),
-            PaletteCmd::SaveFile => self.save_active_file(window, cx),
-            PaletteCmd::FocusEditor => self.focus_editor(window, cx),
-            PaletteCmd::FocusGrid => self.focus_grid(window, cx),
-            PaletteCmd::NextTab => self.cycle_tab(true, window, cx),
-            PaletteCmd::PrevTab => self.cycle_tab(false, window, cx),
-            PaletteCmd::CloseTab => self.close_active_tab(window, cx),
-            PaletteCmd::ApplyEdits => self.apply_active(window, cx),
-            PaletteCmd::Undo => self.undo_active(false, cx),
-            PaletteCmd::Redo => self.undo_active(true, cx),
-            PaletteCmd::DuplicateRow => {
-                if let Some(id) = self.active_id(cx) {
-                    self.duplicate_row(id, cx)
-                }
-            }
-            PaletteCmd::QueryLog => self.toggle_query_log(cx),
-            PaletteCmd::Messages => self.toggle_messages(cx),
-            PaletteCmd::CheckUpdates => self.check_for_updates(true, cx),
-            PaletteCmd::RestartToUpdate => self.request_update_restart(window, cx),
-            PaletteCmd::Disconnect => self.disconnect(cx),
-            PaletteCmd::Quit => self.quit(window, cx),
-        }
     }
 
     /// Ctrl+` / the status-bar button: start a terminal, or show / hide the

@@ -119,6 +119,7 @@ macro_rules! primary {
         }
     };
 }
+#[cfg(test)]
 pub(crate) use primary;
 
 /// `$key` bound under both Ctrl and Cmd, the platform's own modifier LAST: a
@@ -137,11 +138,30 @@ macro_rules! ctrl_and_cmd {
         ]
     }};
 }
-pub(crate) use ctrl_and_cmd;
 
-/// Register the navigation bindings. Must run AFTER `gpui_component::init`:
+/// Register every binding of the workspace: its own keys, the navigation
+/// keys, the menus' (`bind_menu_keys`). Must run AFTER `gpui_component::init`:
 /// the arrow keys override the widgets' own bindings in the same contexts.
-pub fn bind_nav_keys(cx: &mut App) {
+pub fn bind_keys(cx: &mut App) {
+    // Ctrl and Cmd both, the platform's own last: tooltips show an action's
+    // last-bound keys.
+    let mut keys = vec![KeyBinding::new("escape", ClosePalette, None)];
+    keys.extend(ctrl_and_cmd!("enter", RunQuery, None));
+    keys.extend(ctrl_and_cmd!("shift-p", TogglePalette, None));
+    keys.extend(ctrl_and_cmd!("`", ToggleTerminal, None));
+    keys.extend(ctrl_and_cmd!("shift-o", ToggleConnections, None));
+    keys.extend(ctrl_and_cmd!("shift-e", ToggleScratch, None));
+    keys.extend(ctrl_and_cmd!(",", ToggleSettings, None));
+    // Stop: Cmd+. is macOS's own "cancel"; the editor's code-actions chord,
+    // which skimrow doesn't use (the handler passes it on when nothing runs).
+    keys.push(KeyBinding::new(primary!("."), CancelQuery, None));
+    cx.bind_keys(keys);
+    bind_nav_keys(cx);
+    bind_menu_keys(cx);
+}
+
+/// The navigation bindings (grid, tree, panes, tabs, toolbar).
+fn bind_nav_keys(cx: &mut App) {
     // The Table widget's own key context (gpui-component 0.8 renamed it from
     // "Table"; bindings on the old name silently never fired). It sits INSIDE
     // our "Grid" / "GridEdit" wrapper, so its bindings outrank the wrapper's:
@@ -384,145 +404,239 @@ pub fn bind_nav_keys(cx: &mut App) {
     cx.bind_keys(keys);
 }
 
-/// A titled group of `(what it does, keys)` rows in the shortcut reference.
-pub(super) type ShortcutSection = (&'static str, &'static [(&'static str, &'static str)]);
+/// What a row of the shortcut reference shows as its keys.
+#[derive(Clone, Copy)]
+pub(super) enum Keys {
+    /// The keys bound to these actions, " / " between them, looked up in the
+    /// key context given (`None`: among the bindings without one) — so the
+    /// sheet says what the bindings are, the way this platform spells them.
+    Bound(&'static [&'static dyn gpui::Action], Option<&'static str>),
+    /// What no one binding says: arrows, mouse gestures, a widget's own keys,
+    /// a key with two meanings. `Ctrl` here is `Cmd` on macOS.
+    Text(&'static str),
+}
 
-/// The keyboard-shortcut reference (F1), by section. Display-only: keep it in
-/// step with `bind_nav_keys` and the bindings in `main.rs` by hand. `Ctrl` is
-/// `Cmd` on macOS.
+/// A titled group of `(what it does, keys)` rows in the shortcut reference.
+pub(super) type ShortcutSection = (&'static str, &'static [(&'static str, Keys)]);
+
+/// The keyboard-shortcut reference (F1), by section. A new binding gets a
+/// row here: `Keys::Bound` where the keys are one action's.
 pub(super) const SHORTCUTS: &[ShortcutSection] = &[
     (
         "GENERAL",
         &[
-            ("Keyboard shortcuts", "F1"),
-            ("Command palette", "Ctrl+Shift+P"),
-            ("Settings", "Ctrl+,"),
-            ("Connections", "Ctrl+Shift+O"),
-            ("Terminal", "Ctrl+`"),
-            ("Query log / messages panel", "Ctrl+Shift+L / Ctrl+Shift+M"),
-            ("Refresh schemas", "Ctrl+Shift+R"),
+            ("Keyboard shortcuts", Keys::Bound(&[&ToggleShortcuts], None)),
+            ("Command palette", Keys::Bound(&[&TogglePalette], None)),
+            ("Settings", Keys::Bound(&[&ToggleSettings], None)),
+            ("Connections", Keys::Bound(&[&ToggleConnections], None)),
+            ("Terminal", Keys::Bound(&[&ToggleTerminal], None)),
+            (
+                "Query log / messages panel",
+                Keys::Bound(&[&ToggleQueryLog, &ToggleMessages], None),
+            ),
+            ("Refresh schemas", Keys::Bound(&[&RefreshSchemas], None)),
             (
                 "Copy in the terminal",
-                "Ctrl+C with a selection / Ctrl+Shift+C",
+                Keys::Text("Ctrl+C with a selection / Ctrl+Shift+C"),
             ),
-            ("Paste in the terminal", "Ctrl+V / Ctrl+Shift+V"),
-            ("Select all in the terminal", "Ctrl+Shift+A"),
-            ("Close dialog / cancel", "Esc"),
-            ("Quit (not in the terminal)", "Ctrl+Q"),
+            ("Paste in the terminal", Keys::Text("Ctrl+V / Ctrl+Shift+V")),
+            (
+                "Select all in the terminal",
+                Keys::Bound(&[&TerminalSelectAll], Some("Terminal")),
+            ),
+            ("Close dialog / cancel", Keys::Bound(&[&ClosePalette], None)),
+            (
+                "Quit (not in the terminal)",
+                Keys::Bound(&[&menu::Quit], Some("skimrow")),
+            ),
         ],
     ),
     (
         "PANES AND TABS",
         &[
-            ("Focus schema tree", "Ctrl+1"),
-            ("Focus file tree (the connection's folder)", "Ctrl+Shift+B"),
-            ("Focus editor / filter", "Ctrl+2"),
-            ("Focus result grid", "Ctrl+3"),
-            ("Next / previous field", "Tab / Shift+Tab"),
-            ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
-            ("New query tab", "Ctrl+N"),
-            ("Close tab", "Ctrl+W"),
-            ("Scratch editor", "Ctrl+Shift+E"),
+            ("Focus schema tree", Keys::Bound(&[&FocusTree], None)),
+            (
+                "Focus file tree (the connection's folder)",
+                Keys::Bound(&[&FocusFiles], None),
+            ),
+            ("Focus editor / filter", Keys::Bound(&[&FocusEditor], None)),
+            ("Focus result grid", Keys::Bound(&[&FocusGrid], None)),
+            (
+                "Next / previous field",
+                Keys::Bound(&[&FocusNextField, &FocusPrevField], Some("skimrow")),
+            ),
+            (
+                "Next / previous tab",
+                Keys::Bound(&[&NextTab, &PrevTab], None),
+            ),
+            ("New query tab", Keys::Bound(&[&NewQueryTab], None)),
+            ("Close tab", Keys::Bound(&[&CloseTab], None)),
+            ("Scratch editor", Keys::Bound(&[&ToggleScratch], None)),
         ],
     ),
     (
         "QUERY",
         &[
-            ("Run selection, or statement under cursor", "Ctrl+Enter"),
-            ("Stop the running query", "Ctrl+."),
-            ("Accept completion", "Enter / Tab"),
-            ("Format SQL", "Ctrl+Shift+I"),
-            ("Explain / Explain Analyze", "F7 / Shift+F7"),
-            ("Apply staged changes / save the file", "Ctrl+S"),
-            ("Refresh data (drops staged changes)", "Ctrl+R / F5"),
+            (
+                "Run selection, or statement under cursor",
+                Keys::Bound(&[&RunQuery], None),
+            ),
+            ("Stop the running query", Keys::Bound(&[&CancelQuery], None)),
+            ("Accept completion", Keys::Text("Enter / Tab")),
+            ("Format SQL", Keys::Bound(&[&FormatSql], None)),
+            (
+                "Explain / Explain Analyze",
+                Keys::Bound(&[&ExplainQuery, &ExplainAnalyze], None),
+            ),
+            (
+                "Apply staged changes / save the file",
+                Keys::Bound(&[&ApplyEdits], None),
+            ),
+            (
+                "Refresh data (drops staged changes)",
+                Keys::Text("Ctrl+R / F5"),
+            ),
             (
                 "First / previous / next / last page",
-                "Alt+Home / PgUp / PgDn / End",
+                Keys::Bound(&[&PageFirst, &PagePrev, &PageNext, &PageLast], None),
             ),
-            ("Export result (format: Settings)", "Ctrl+Shift+S"),
-            ("Copy result as TSV", "Ctrl+Alt+C"),
+            (
+                "Export result (format: Settings)",
+                Keys::Bound(&[&ExportResult], None),
+            ),
+            ("Copy result as TSV", Keys::Bound(&[&CopyResult], None)),
         ],
     ),
     (
         "RESULT GRID",
         &[
-            ("Move cell", "Arrows"),
-            ("Row start / end", "Home / End"),
-            ("First / last cell", "Ctrl+Home / Ctrl+End"),
-            ("Page up / down", "PgUp / PgDn"),
-            ("Select rows", "Shift+click / Shift+Up / Shift+Down"),
-            ("Select rows with the mouse", "Drag over them"),
-            ("Add / take out one row", "Ctrl+click"),
-            ("Add a range to the selection", "Ctrl+Shift+click"),
+            ("Move cell", Keys::Text("Arrows")),
+            ("Row start / end", Keys::Text("Home / End")),
+            ("First / last cell", Keys::Text("Ctrl+Home / Ctrl+End")),
+            ("Page up / down", Keys::Text("PgUp / PgDn")),
+            (
+                "Select rows",
+                Keys::Text("Shift+click / Shift+Up / Shift+Down"),
+            ),
+            ("Select rows with the mouse", Keys::Text("Drag over them")),
+            ("Add / take out one row", Keys::Text("Ctrl+click")),
+            (
+                "Add a range to the selection",
+                Keys::Text("Ctrl+Shift+click"),
+            ),
             (
                 "Select rows by page / to first / to last",
-                "Shift+PgUp / PgDn / Ctrl+Shift+Home / End",
+                Keys::Text("Shift+PgUp / PgDn / Ctrl+Shift+Home / End"),
             ),
-            ("Select all rows", "Ctrl+A"),
-            ("Copy cell", "Ctrl+C"),
-            ("Paste into cell (staged)", "Ctrl+V"),
-            ("Add row", "Insert (Cmd+I on macOS)"),
-            ("Duplicate selected rows (staged)", "Ctrl+D"),
+            (
+                "Select all rows",
+                Keys::Bound(&[&GridSelectAll], Some("Grid")),
+            ),
+            ("Copy cell", Keys::Bound(&[&GridCopyCell], Some("Grid"))),
+            (
+                "Paste into cell (staged)",
+                Keys::Bound(&[&GridPasteCell], Some("Grid")),
+            ),
+            ("Add row", Keys::Bound(&[&GridAddRow], Some("Grid"))),
+            (
+                "Duplicate selected rows (staged)",
+                Keys::Bound(&[&GridDuplicateRow], Some("Grid")),
+            ),
             (
                 "Remove selected rows (staged)",
-                "Delete (Cmd+Backspace on macOS)",
+                Keys::Bound(&[&GridRemoveRows], Some("Grid")),
             ),
-            ("Row menu: remove, duplicate, copy, paste", "Right click"),
-            ("Undo staged change", "Ctrl+Z"),
             (
-                "Redo staged change",
-                "Ctrl+Y / Ctrl+Shift+Z (Cmd+Shift+Z on macOS)",
+                "Row menu: remove, duplicate, copy, paste",
+                Keys::Text("Right click"),
+            ),
+            (
+                "Undo / redo staged change",
+                Keys::Bound(&[&UndoEdit, &RedoEdit], Some("skimrow")),
             ),
         ],
     ),
     (
         "CELL EDITING",
         &[
-            ("Edit cell", "Enter / F2 / type"),
-            ("Save and move down", "Enter"),
-            ("Save and move sideways", "Tab / Shift+Tab"),
-            ("Discard edit", "Esc"),
-            ("Edit in the value pane", "Shift+Enter"),
-            ("Save in the value pane", "Ctrl+Enter"),
+            ("Edit cell", Keys::Text("Enter / F2 / type")),
+            ("Save and move down", Keys::Text("Enter")),
+            ("Save and move sideways", Keys::Text("Tab / Shift+Tab")),
+            ("Discard edit", Keys::Text("Esc")),
+            ("Edit in the value pane", Keys::Text("Shift+Enter")),
+            ("Save in the value pane", Keys::Text("Ctrl+Enter")),
         ],
     ),
     (
         "SCHEMA TREE",
         &[
-            ("Move", "Up / Down"),
-            ("Collapse / expand", "Left / Right"),
-            ("Top / bottom", "Home / End"),
-            ("Page up / down", "PgUp / PgDn"),
-            ("Open table", "Enter"),
-            ("Context menu", "Shift+F10"),
-            ("Filter box to tree", "Down"),
-            ("Clear filter / to filter box", "Esc"),
+            ("Move", Keys::Text("Up / Down")),
+            ("Collapse / expand", Keys::Text("Left / Right")),
+            ("Top / bottom", Keys::Text("Home / End")),
+            ("Page up / down", Keys::Text("PgUp / PgDn")),
+            ("Open table", Keys::Text("Enter")),
+            ("Context menu", Keys::Text("Shift+F10")),
+            ("Filter box to tree", Keys::Text("Down")),
+            ("Clear filter / to filter box", Keys::Text("Esc")),
         ],
     ),
     (
         "FILE TREE",
         &[
-            ("Move / collapse / expand", "Arrows"),
-            ("Open file (into its editor) / open folder", "Enter"),
-            ("Context menu: open, run, copy path", "Shift+F10"),
+            ("Move / collapse / expand", Keys::Text("Arrows")),
+            (
+                "Open file (into its editor) / open folder",
+                Keys::Text("Enter"),
+            ),
+            (
+                "Context menu: open, run, copy path",
+                Keys::Text("Shift+F10"),
+            ),
         ],
     ),
     (
         "VIM NAVIGATION (IF ENABLED)",
         &[
-            ("Move", "h j k l"),
-            ("Select rows (grid)", "J / K"),
-            ("Top / bottom", "g g / G"),
-            ("Row start / end (grid)", "0 / $"),
-            ("Half page down / up (grid)", "Ctrl+D / Ctrl+U"),
-            ("Edit cell", "i"),
-            ("Copy cell", "y"),
-            ("Paste into cell", "p"),
-            ("Undo / redo staged change", "u / Ctrl+R"),
-            ("Tree filter", "/"),
+            ("Move", Keys::Text("h j k l")),
+            ("Select rows (grid)", Keys::Text("J / K")),
+            ("Top / bottom", Keys::Text("g g / G")),
+            ("Row start / end (grid)", Keys::Text("0 / $")),
+            ("Half page down / up (grid)", Keys::Text("Ctrl+D / Ctrl+U")),
+            ("Edit cell", Keys::Text("i")),
+            ("Copy cell", Keys::Text("y")),
+            ("Paste into cell", Keys::Text("p")),
+            ("Undo / redo staged change", Keys::Text("u / Ctrl+R")),
+            ("Tree filter", Keys::Text("/")),
         ],
     ),
 ];
+
+/// The keys a row of the reference shows.
+pub(super) fn shown_keys(keys: Keys, window: &Window) -> String {
+    let (actions, context) = match keys {
+        Keys::Text(text) => return text.to_string(),
+        Keys::Bound(actions, context) => (actions, context),
+    };
+    let context = context
+        .and_then(|c| gpui::KeyContext::parse(c).ok())
+        .unwrap_or_default();
+    actions
+        .iter()
+        .filter_map(|&action| {
+            window.highest_precedence_binding_for_action_in_context(action, context.clone())
+        })
+        .map(|binding| {
+            use gpui::AsKeystroke as _;
+            binding
+                .keystrokes()
+                .iter()
+                .map(|k| gpui_component::kbd::Kbd::format(k.as_keystroke()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
 
 // ---- cell-cursor math -----------------------------------------------------
 
@@ -1252,13 +1366,47 @@ mod tests {
         gpui_component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap())
     }
 
+    /// Every row of the shortcut reference that names actions finds a key for
+    /// each, spelled the platform's way (no "Win+…" off macOS).
+    #[gpui::test]
+    fn the_reference_shows_the_bound_keys(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        cx.update(bind_keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                for (_, rows) in SHORTCUTS {
+                    for (what, keys) in rows.iter() {
+                        let Keys::Bound(actions, _) = *keys else {
+                            continue;
+                        };
+                        let shown = shown_keys(*keys, window);
+                        assert_eq!(shown.split(" / ").count(), actions.len(), "{what}: {shown}");
+                        assert!(!shown.contains("Win"), "{what}: {shown}");
+                    }
+                }
+                let shown = |what: &str| {
+                    SHORTCUTS
+                        .iter()
+                        .flat_map(|(_, rows)| rows.iter())
+                        .find(|(w, _)| *w == what)
+                        .map(|(_, keys)| shown_keys(*keys, window))
+                };
+                assert_eq!(shown("Command palette"), Some(spelled(primary!("shift-p"))));
+                assert_eq!(shown("Close dialog / cancel"), Some(spelled("escape")));
+                let tabs = format!("{} / {}", spelled("ctrl-tab"), spelled("ctrl-shift-tab"));
+                assert_eq!(shown("Next / previous tab"), Some(tabs));
+            })
+            .unwrap();
+    }
+
     /// Every toolbar button's tooltip names its key, with this platform's
     /// modifier: Cmd bound off macOS (or Ctrl bound last on it) would show as
     /// "Win+…" / "⌃…".
     #[gpui::test]
     fn toolbar_tooltips_show_the_platform_keys(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.run_until_parked();
         window
             .update(cx, |_, window, _| {
@@ -1411,7 +1559,7 @@ mod tests {
     #[gpui::test]
     fn undo_keys_resolve_by_focus(cx: &mut TestAppContext) {
         new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.update(|cx| {
             let undo = primary!("z");
             let grid = ["skimrow", "Grid", "DataTable"];
@@ -1447,7 +1595,7 @@ mod tests {
     #[gpui::test]
     fn file_tree_keys_resolve(cx: &mut TestAppContext) {
         new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.update(|cx| {
             let ours = |a: &str| Some(format!("skimrow::{a}"));
             let files = ["skimrow", "FileTree"];
