@@ -186,6 +186,8 @@ pub struct Workspace {
     app_menu: MenuBar,
     modal_focus: ModalFocus,
     palette_input: Entity<InputState>,
+    /// The palette's list (scrolled to keep the highlighted command in view).
+    palette_scroll: ScrollHandle,
 
     /// The embedded terminal (see `bottom.rs`).
     terminal: Entity<bottom::TerminalPanel>,
@@ -292,6 +294,19 @@ impl Workspace {
         })
         .detach();
 
+        // The palette: typing filters (the first match highlighted again),
+        // Enter runs the highlighted command.
+        cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.palette_select(0, cx),
+                InputEvent::PressEnter { .. } => this.run_palette_selected(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+
         let form = ConnForm::new(window, cx);
         let tree = Self::new_schema_tree(db.clone(), window, cx);
         let files = Self::new_file_tree(cx);
@@ -385,6 +400,7 @@ impl Workspace {
             app_menu: MenuBar::default(),
             modal_focus: ModalFocus::new(cx),
             palette_input,
+            palette_scroll: ScrollHandle::new(),
             terminal,
             shell_input,
             settings,
@@ -595,8 +611,16 @@ impl Workspace {
         });
     }
 
-    fn toggle_palette(&mut self, cx: &mut Context<Self>) {
-        self.toggle_modal(Modal::Palette, cx);
+    /// Open the command palette — empty, the first command highlighted — or
+    /// close it.
+    pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open() {
+            return self.close_modal(cx);
+        }
+        self.palette_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.palette_scroll.set_offset(gpui::Point::default());
+        self.show_modal(Modal::Palette { selected: 0 }, cx);
     }
 
     /// Settings' Browse…: pick the shell's executable.
@@ -636,7 +660,7 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::{geom_state, Modal};
+    use super::geom_state;
     use crate::workspace::test_support::*;
     use gpui::{point, px, size, Bounds, TestAppContext, WindowBounds};
 
@@ -679,10 +703,10 @@ mod tests {
     fn palette_opens_and_closes(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
-            .update(cx, |ws, _w, cx| {
-                ws.toggle_palette(cx);
-                assert!(ws.is_modal(Modal::Palette));
-                ws.toggle_palette(cx);
+            .update(cx, |ws, window, cx| {
+                ws.toggle_palette(window, cx);
+                assert!(ws.palette_open());
+                ws.toggle_palette(window, cx);
                 assert!(!ws.modal_open());
             })
             .unwrap();

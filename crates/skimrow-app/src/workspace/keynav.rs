@@ -101,6 +101,8 @@ actions!(
         FocusNextField,
         FocusPrevField,
         AcceptCompletion,
+        PalettePrev,
+        PaletteNext,
     ]
 );
 
@@ -287,6 +289,9 @@ fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("g g", TreeFirst, FILES_VIM),
         KeyBinding::new("shift-g", TreeLast, FILES_VIM),
         KeyBinding::new("down", FilterToTree, Some("TreeFilter")),
+        // The command palette's list, from its input.
+        KeyBinding::new("up", PalettePrev, Some("Palette")),
+        KeyBinding::new("down", PaletteNext, Some("Palette")),
         // Grid rows: Delete stages the selected rows' removal (the − button).
         KeyBinding::new("delete", GridRemoveRows, GRID),
         // The toolbar's buttons (their tooltips show these). No context:
@@ -427,6 +432,14 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         &[
             ("Keyboard shortcuts", Keys::Bound(&[&ToggleShortcuts], None)),
             ("Command palette", Keys::Bound(&[&TogglePalette], None)),
+            (
+                "Command palette: previous / next command",
+                Keys::Bound(&[&PalettePrev, &PaletteNext], Some("Palette")),
+            ),
+            (
+                "Command palette: run the highlighted one",
+                Keys::Text("Enter"),
+            ),
             ("Settings", Keys::Bound(&[&ToggleSettings], None)),
             ("Connections", Keys::Bound(&[&ToggleConnections], None)),
             ("Terminal", Keys::Bound(&[&ToggleTerminal], None)),

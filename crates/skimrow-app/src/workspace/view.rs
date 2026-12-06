@@ -1531,14 +1531,24 @@ impl Workspace {
                 let mut list = v_flex().px_3().py_1().gap(px(2.));
                 for (action, key) in keys.iter().copied() {
                     let key = shown_keys(key, window);
+                    // A long row wraps its description; the keys stay on one
+                    // line, whole.
                     list = list.child(
                         h_flex()
                             .py(px(2.))
                             .gap_3()
                             .justify_between()
-                            .child(div().text_sm().text_color(c.fg).child(action))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_sm()
+                                    .text_color(c.fg)
+                                    .child(action),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("shortcut-keys: {action}"))
                                     .flex_none()
                                     .px_1p5()
                                     .rounded_md()
@@ -1568,6 +1578,7 @@ impl Workspace {
                 .child(
                     h_flex()
                         .id("shortcuts-body")
+                        .debug_selector(|| "shortcuts-body".into())
                         .flex_1()
                         .min_h(px(0.))
                         .items_start()
@@ -1597,19 +1608,21 @@ impl Workspace {
         )
     }
 
-    fn render_palette(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette(
+        &self,
+        selected: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = palette(cx);
-        let query = self.palette_input.read(cx).value().to_lowercase();
         let mut list = v_flex()
             .id("palette-commands")
             .p_1()
             .gap(px(1.))
             .max_h(window.viewport_size().height - px(200.))
-            .overflow_y_scroll();
-        for (label, item) in self.palette_commands(cx) {
-            if !query.is_empty() && !label.to_lowercase().contains(&query) {
-                continue;
-            }
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll);
+        for (ix, (label, item)) in self.palette_matches(cx).into_iter().enumerate() {
             let keys = menu::key_hint(
                 item.hint.as_deref().unwrap_or(item.action.as_ref()),
                 item.keys_in,
@@ -1623,10 +1636,12 @@ impl Workspace {
                     .py_2()
                     .gap_3()
                     .justify_between()
+                    .rounded_sm()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(c.fg)
-                    .hover(|s| s.bg(c.hover))
+                    .when(ix == selected, |row| row.bg(c.active))
+                    .when(ix != selected, |row| row.hover(|s| s.bg(c.hover)))
                     .child(label)
                     .children(keys)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1644,6 +1659,17 @@ impl Workspace {
                         .p_2()
                         .border_b_1()
                         .border_color(c.border)
+                        // Up / Down move the highlight: the single-line input
+                        // doesn't use them, so they reach this context.
+                        .key_context("Palette")
+                        .on_action(
+                            cx.listener(|this, _: &PalettePrev, _, cx| {
+                                this.palette_step(false, cx)
+                            }),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &PaletteNext, _, cx| this.palette_step(true, cx)),
+                        )
                         .child(Input::new(&self.palette_input)),
                 )
                 .child(list),
@@ -2012,7 +2038,9 @@ impl Render for Workspace {
                     this.focus_scratch_tab(window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &TogglePalette, _, cx| this.toggle_palette(cx)))
+            .on_action(
+                cx.listener(|this, _: &TogglePalette, window, cx| this.toggle_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ClosePalette, window, cx| {
                 // An open completion menu takes Esc first (see the fn).
                 let escape = Box::new(gpui_component::input::Escape);
@@ -2135,7 +2163,10 @@ impl Render for Workspace {
             }
             Some(Modal::Settings) => Some(self.render_settings(window, cx).into_any_element()),
             Some(Modal::Shortcuts) => Some(self.render_shortcuts(window, cx).into_any_element()),
-            Some(Modal::Palette) => Some(self.render_palette(window, cx).into_any_element()),
+            Some(Modal::Palette { selected }) => Some(
+                self.render_palette(*selected, window, cx)
+                    .into_any_element(),
+            ),
             Some(Modal::ConfirmCancel(ask)) => {
                 Some(self.render_confirm_cancel(ask, cx).into_any_element())
             }
@@ -3023,6 +3054,34 @@ mod layout_tests {
                     .input_bounds()
             })
             .unwrap()
+    }
+
+    /// Every row of the shortcut sheet keeps its keys inside the sheet — a
+    /// long description wraps instead of pushing them out (one did, its keys
+    /// cut off at the edge).
+    #[gpui::test]
+    fn shortcut_keys_stay_inside_the_sheet(cx: &mut TestAppContext) {
+        let handle = new_workspace(cx);
+        cx.update(bind_keys);
+        let cx = &mut VisualTestContext::from_window(handle.into(), cx);
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        handle
+            .update(cx, |ws, _, cx| ws.show_modal(Modal::Shortcuts, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let sheet = laid_out(cx, "shortcuts-body");
+        for (_, rows) in SHORTCUTS {
+            for (what, _) in rows.iter() {
+                let keys = cx
+                    .debug_bounds(Box::leak(format!("shortcut-keys: {what}").into_boxed_str()))
+                    .unwrap_or_else(|| panic!("{what}: not drawn"));
+                // The sheet scrolls down, never sideways.
+                assert!(
+                    keys.right() <= sheet.right() + px(1.),
+                    "{what}: {keys:?} past {sheet:?}"
+                );
+            }
+        }
     }
 
     /// A Query tab is the editor over the results, half each, filling the whole

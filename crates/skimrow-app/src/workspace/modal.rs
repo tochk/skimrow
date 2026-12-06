@@ -23,7 +23,11 @@ pub(super) enum Modal {
     Connections,
     Settings,
     Shortcuts,
-    Palette,
+    /// The command palette, and which of the commands it lists is
+    /// highlighted (Enter runs it).
+    Palette {
+        selected: usize,
+    },
     /// "Cancel the running query?" — a click on a tab's loader asks it.
     ConfirmCancel(Confirm),
     /// A tab's staged changes as statements, to review before they run.
@@ -100,6 +104,10 @@ impl ModalFocus {
 impl Workspace {
     pub(super) fn modal_open(&self) -> bool {
         self.modal.is_some()
+    }
+
+    pub(super) fn palette_open(&self) -> bool {
+        matches!(self.modal, Some(Modal::Palette { .. }))
     }
 
     /// Whether dialog `m` is up (a question's data aside).
@@ -204,9 +212,7 @@ impl Workspace {
         }
         // The palette is typed into straight away. (Focusing an input needs the
         // window's `Root`, which headless test windows don't have.)
-        if self.is_modal(Modal::Palette)
-            && window.root::<gpui_component::Root>().flatten().is_some()
-        {
+        if self.palette_open() && window.root::<gpui_component::Root>().flatten().is_some() {
             self.palette_input
                 .read(cx)
                 .focus_handle(cx)
@@ -314,7 +320,7 @@ mod tests {
     fn one_dialog_at_a_time(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
-            .update(cx, |ws, _w, cx| {
+            .update(cx, |ws, window, cx| {
                 // No saved connections and no env connection: the manager opens.
                 assert!(ws.is_modal(Modal::Connections));
                 ws.toggle_settings(cx);
@@ -324,7 +330,7 @@ mod tests {
                 assert!(ws.is_modal(Modal::Shortcuts));
                 ws.toggle_shortcuts(cx);
                 assert!(!ws.modal_open());
-                ws.toggle_palette(cx);
+                ws.toggle_palette(window, cx);
                 ws.close_modal(cx);
                 assert!(!ws.modal_open());
             })
