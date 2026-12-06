@@ -73,7 +73,7 @@ use settings::SettingsPage;
 use tab::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 use tree::{NodeMeta, SchemaTree};
 pub use update::init_updates;
-use update::UpdateState;
+use update::{UpdateState, Updater};
 use util::{entry_config, entry_to_config, oneline, order_by_sql, rel_icon, window_title};
 
 actions!(
@@ -224,10 +224,8 @@ pub struct Workspace {
     /// A left-button drag selecting grid rows, while it runs (see `select.rs`).
     row_drag: Option<select::RowDrag>,
 
-    /// The updater (see `update.rs`), and whether its once-a-second repaint
-    /// (download progress) is scheduled.
-    update: UpdateState,
-    update_ticker: bool,
+    /// The updater (see `update.rs`).
+    updater: Entity<Updater>,
 
     /// Focus the active grid on the next render (see `flush_pending_focus`).
     pending_grid_focus: bool,
@@ -365,18 +363,19 @@ impl Workspace {
             let _ = weak.update(cx, |this, cx| {
                 this.save_window_geometry(window);
                 this.flush_session(cx);
-                this.install_on_quit();
+                this.install_on_quit(cx);
             });
             session::store::flush_scratch();
             true
         });
         // Cmd+Q / an app-level quit skips the window's close hook.
-        cx.on_app_quit(|this, _cx| {
-            this.install_on_quit();
+        cx.on_app_quit(|this, cx| {
+            this.install_on_quit(cx);
             async {}
         })
         .detach();
 
+        let settings_auto_update = settings.auto_update;
         let mut this = Self {
             db,
             cfg: auto.clone(),
@@ -432,8 +431,7 @@ impl Workspace {
             geom_flush: false,
             autoscroll: None,
             row_drag: None,
-            update: UpdateState::Idle,
-            update_ticker: false,
+            updater: Self::new_updater(settings_auto_update, cx),
             pending_grid_focus: false,
             root_focus: cx.focus_handle(),
         };
@@ -448,7 +446,7 @@ impl Workspace {
         }
         // Never under test: no network, no timers left running.
         #[cfg(not(test))]
-        this.start_update_checks(cx);
+        this.updater.update(cx, |u, cx| u.start_checks(cx));
         // Nor the file watcher: its events come from another thread, which the
         // test scheduler refuses (tests call `disk_changed` themselves).
         #[cfg(not(test))]

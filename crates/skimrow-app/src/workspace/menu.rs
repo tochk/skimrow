@@ -245,7 +245,7 @@ impl Workspace {
         let current = self.current_entry();
 
         // skimrow
-        let update = match &self.update {
+        let update = match self.update_state(cx) {
             UpdateState::Ready { .. } => item("Restart to Update", RestartToUpdate),
             UpdateState::Checking => item("Checking for Updates…", CheckForUpdates).enabled(false),
             UpdateState::Downloading { .. } => {

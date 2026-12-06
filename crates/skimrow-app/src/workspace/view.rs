@@ -2812,7 +2812,7 @@ impl Workspace {
     fn render_confirm_restart(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let version = self
-            .update
+            .update_state(cx)
             .release()
             .map(|r| r.version.to_string())
             .unwrap_or_default();
@@ -3210,7 +3210,7 @@ impl Workspace {
     /// once there is something to click — a downloaded update, or a newer
     /// release this copy can't install itself (opens its page).
     fn render_update_button(&self, c: Colors, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let inner = match &self.update {
+        let inner = match self.update_state(cx) {
             UpdateState::Ready { release, .. } => Button::new("update-restart")
                 .small()
                 .tab_stop(false)
@@ -3601,7 +3601,9 @@ impl Render for Workspace {
                 .tabs
                 .iter()
                 .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
-            Some(Modal::ConfirmRestart) => !matches!(self.update, UpdateState::Ready { .. }),
+            Some(Modal::ConfirmRestart) => {
+                !matches!(self.update_state(cx), UpdateState::Ready { .. })
+            }
             _ => false,
         };
         if stale {

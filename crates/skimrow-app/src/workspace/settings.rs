@@ -440,7 +440,7 @@ impl Workspace {
     /// What the updater knows, and the one button that fits (check / restart
     /// to update / download by hand).
     fn render_update_row(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = &self.update;
+        let state = self.update_state(cx);
         let text_color = match state {
             UpdateState::Failed { .. } => c.danger,
             _ => c.fg,

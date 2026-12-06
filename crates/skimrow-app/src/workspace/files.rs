@@ -1473,7 +1473,7 @@ impl Workspace {
     pub(super) fn close_window_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_window_geometry(window);
         self.flush_session(cx);
-        self.install_on_quit();
+        self.install_on_quit(cx);
         session::store::flush_scratch();
         window.remove_window();
     }
