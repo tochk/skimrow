@@ -2,13 +2,27 @@
 
 The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and what a run shows. Part of the agent notes — see `AGENTS.md`.
 
-- **Center is TABBED (Zed-style)** — `Workspace.tabs: Vec<Tab>` + `active: Option<usize>`
-  (`None` = welcome pane). Each `Tab` (id, `TabKind::{Query,Scratch,Table}`, title) OWNS
-  its `editor`/`where_input`/`order_input`/`table` Entities + ALL result+edit state (headers/
-  `edits` — rows + staged changes, `editing.md`/base_sql/last_sql/sort_state/edit_target/
-  edit_cols/editing/current_row/running) so switching tabs preserves each one's grid,
-  selection, and staged edits. Key rules baked in:
-  - **Empty ORDER BY box = primary-key order** (`Tab.table_pk`, `TableSql::new`'s
+- **Center is TABBED (Zed-style)** — `Workspace.tabs: Vec<Entity<Tab>>` + `active:
+  Option<usize>` (`None` = welcome pane). **Each tab is its own gpui entity** (`tab.rs`),
+  owning its grid (`table`) and ALL result + edit + run state (headers / `edits` — rows +
+  staged changes, `editing.md` / base_sql / last_sql / sort_state / edit_target /
+  edit_cols / editing / cursor / running …), so switching tabs preserves each one's grid,
+  selection and staged edits. **Its kind holds only what that kind uses** (`TabKind`):
+  Query / Scratch an `EditorPane` (editor, split, last statement run), File its pane + a
+  `FileDoc`, Table a `TableBrowse` (WHERE / ORDER BY / LIMIT boxes, page, count, key,
+  error box). Read them through `Tab::editor()` / `pane()` / `browse()` / `doc()` /
+  `main_input()` (the box the keyboard goes to) / `clause_input()`.
+  - **Access**: `tab(id, cx)` / `active_tab(cx)` give `&Tab` (borrowed from `cx`);
+    `tab_mut(id, cx)` gives a `GpuiBorrow` (notifies the tab when dropped — and the
+    workspace, which observes every tab from `add_tab`). A guard holds `cx` until the end
+    of its scope and borrows the whole tab through `Deref`, so prefer
+    `with_tab(id, cx, |tab| …)` (a plain `&mut Tab`, disjoint field borrows work) — or
+    `drop(guard)` before using `cx` again. NEVER keep a strong `Entity<Tab>` in a task or
+    a callback: a closed tab must be freed, its `TabSession` drop closes the DB session
+    (`tabs::closing_a_tab_closes_its_session`). The render helpers of a tab's body take
+    `&Context<Self>` (only reads + `cx.listener`), which is what lets them run on a tab
+    borrowed from `cx`.
+  - **Empty ORDER BY box = primary-key order** (`TableBrowse.pk`, `TableSql::new`'s
     `pk_order`): without any order Postgres returns rows as stored and an UPDATE moves a
     row, so after Apply's reload edited rows jumped to another page. The key is looked up
     (`DbHandle::primary_key`, shared session) before a Table tab's FIRST query —
@@ -26,18 +40,18 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
     in it clears `sort_state` (header arrows off). Do NOT re-parse the previous SQL. Query /
     Scratch tabs sort arbitrary user SQL, so they still use `util::order_by_sql`'s
     `SELECT * FROM (<base>) AS _skimrow ORDER BY …` wrapper (LIMIT hoisted out).
-  - The flat result fields were REMOVED from `Workspace`; every result/edit method takes a
-    `tab_id` and looks up `tab_mut(id)`. Toolbar/action callers pass `active_id()`.
-    `cell_input` stays SHARED on `Workspace` (only the active tab edits one cell at a time;
-    `commit/cancel_cell_edit` act on the active tab).
-  - **Async query handlers re-look-up the tab by id** — `run_sql`/`describe_async`/
-    `apply_pending` capture `tab_id` and do `this.tab_mut(tab_id)` inside the result closure,
-    bailing if the tab was closed mid-query. DON'T assume the active tab is still the one
-    that issued the query. The per-result selection clear lives here, scoped to that tab's
-    widget. Run handlers also capture `Tab.run_gen` (`begin_run` / `current_run`): a result
-    for a run that was stopped or superseded is dropped.
-  - `ResultDelegate` carries a `tab_id`; `render_th`/`render_td` resolve `ws.tab(tab_id)`
-    for editing/sort/edited-cell state (NOT global fields).
+  - Every result / edit method takes a `tab_id`; toolbar / action callers pass
+    `active_id(cx)`. `cell_input` stays SHARED on `Workspace` (only the active tab edits
+    one cell at a time; `commit/cancel_cell_edit` act on the active tab).
+  - **Async query handlers find their tab again** — `run_sql` / `describe_async` /
+    `apply_pending` capture `tab_id` and the run's `run_gen` (`begin_run`), and apply the
+    result through `with_run(tab_id, gen, cx, |tab| …)`: nothing happens when the tab was
+    closed, stopped or run again meanwhile. DON'T assume the active tab is still the one
+    that issued the query.
+  - **The grid draws from its tab, never the workspace**: `ResultDelegate` holds a weak
+    handle to its tab (set by `add_tab` through `attach`, with the shared `cell_input`)
+    and reads cursor / selection / marks / sort there; the `WeakEntity<Workspace>` it also
+    has is only for the callbacks (clicks, edits, the row menu).
   - Tables open focus-if-open-else-new (`open_table_tab`); scratch is a SINGLETON
     auto-saved tab (`focus_scratch_tab`, also `ToggleScratch`/Ctrl+Shift+E); `+` →
     `open_query_tab` ("Query N"). The tab-strip close `x` is a SEPARATE clickable sibling
@@ -111,12 +125,12 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   ("Stop applying the changes?") and shares `confirm_query_cancel`.
 
 - **Pager** (`view.rs::render_pager`, `query.rs::go_page`): `« ‹ 501–1000 of N › »`. A page
-  is the LIMIT box's rows (`tabs::page_size`; no LIMIT = no paging); `Tab.page` → `OFFSET
+  is the LIMIT box's rows (`tabs::page_size`; no LIMIT = no paging); `TableBrowse.page` → `OFFSET
   page*limit`; applying the boxes / a header sort go back to page 1, refresh stays. It holds
   still while running; over staged edits a page turn asks first (it re-reads the rows, which
   drops them — `editing.md`).
   "Last" needs the total: `count_rows` runs `SELECT count(*) … [WHERE]` ONLY then (not per
-  load — slow on big tables), caching `Tab.total_rows` (forgotten by `apply_where`), which
+  load — slow on big tables), caching `TableBrowse.total_rows` (forgotten by `apply_where`), which
   also adds "of N". `Tab.first_row` (the OFFSET as of the request) numbers the row gutter
   (`fit_gutter` widens it for 7+ digit numbers) and the label, so page 2 counts from 501.
   **Far pages are read from the end**: OFFSET makes Postgres walk every skipped row, so
@@ -133,7 +147,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   where empty = every row), mono font. Boxes: WHERE | ORDER BY | LIMIT (default 500, saved
   per tab in the session file as `limit`; older files without it get the default).
   Focus shows as the half's keyword/icon brightening (no border); red = the last run
-  failed on that box's text (`Tab.clause_error`, see the error marks in `editor.md`).
+  failed on that box's text (`TableBrowse.clause_error`, see the error marks in `editor.md`).
 
 - **Query / Scratch results** (the user's asks): no empty table. `Tab::shows_grid` = a Table
   tab, or a result WITH columns; a run whose statements returned none shows MESSAGES instead

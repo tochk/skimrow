@@ -90,7 +90,7 @@ Run / Format in the editors, the `sqls` completion client, and where errors are 
 
 - **Error marks** (`query.rs::mark_failure`): a failed run is put back where it failed using
   Postgres' 1-based character `position` (`DbError::Postgres`). Editor runs remember the
-  statement + its byte offset (`Tab.editor_run`); the token at the position
+  statement + its byte offset (`EditorPane.last_run`); the token at the position
   (`util::error_span`) gets a diagnostic (red squiggle, hover = message + DETAIL/HINT) —
   editors only (`EditorState::diagnostics_mut`). Table tabs map the position onto
   their generated SQL (`tabs.rs::TableSql`) and redden WHERE or ORDER BY. Diagnostics are

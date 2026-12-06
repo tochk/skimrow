@@ -43,6 +43,7 @@ crates/
                  staged.rs  a tab's rows + staged changes (`StagedEdits`, no gpui):
                             the editing rules, unit-tested without a window
                  edit.rs    inline editing: wraps staged.rs with cursor, status, apply
+                 discard.rs the question before staged changes are dropped
                  undo.rs    per-tab undo / redo (snapshots of `StagedEdits`)
                  select.rs  grid row selection (`RowSel`), Explorer-style mouse
                  autoscroll.rs  middle-click autoscroll of the grid
@@ -54,7 +55,8 @@ crates/
                  export.rs  CSV/JSON/INSERTs/COPY/TSV export
                  update.rs  updater state machine (check, download, restart)
                  view.rs    all render_* + impl Render
-                 grid.rs    Tab/TabKind + ResultDelegate (the grid widget's delegate)
+                 tab.rs     Tab: what each kind of tab owns, and how it is built
+                 grid.rs    ResultDelegate: the grid widget's delegate (draws a tab's rows)
                  colors.rs / util.rs   palette / pure SQL+config helpers
                  test_support.rs       shared #[cfg(test)] fixtures
                Child modules see Workspace's private fields (defined in the
@@ -122,10 +124,14 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
 - **The gpui test scheduler aborts on wakeups from other threads**: UI tests use
   `DbHandle::idle()` / `unserved()` (feature `test-support`), never
   `DbHandle::spawn()`. (`gpui.md`)
-- **Async results re-look-up what they touch.** Every DB call goes through
-  `spawn_db`; the handler finds its tab by id and drops a stale result
-  (`current_run` / `run_gen`) — the tab may be closed, stopped or re-run meanwhile.
-  (`tabs-and-results.md`)
+- **Tabs are entities** (`tab.rs`): read with `tab(id, cx)`, change with
+  `with_tab(id, cx, |tab| …)` (or `tab_mut`, dropping the guard before using `cx` again);
+  never keep a strong `Entity<Tab>` in a task or callback — a closed tab must be freed
+  (its DB session closes on drop). A kind's own state is behind `editor()` / `pane()` /
+  `browse()` / `doc()`. (`tabs-and-results.md`)
+- **Async results find their tab again.** Every DB call goes through `spawn_db`; the
+  handler applies its result with `with_run(tab_id, gen, …)`, which drops it when the tab
+  was closed, stopped or re-run meanwhile. (`tabs-and-results.md`)
 - **gpui-component**: `set_value` doesn't emit `InputEvent::Change` (use `replace_all`
   where a subscriber must hear it); switch themes with `colors::change_theme`; spinners
   with `view::spinner()`; a new icon needs its SVG in `assets.rs`. (`gpui.md`)

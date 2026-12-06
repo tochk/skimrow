@@ -669,6 +669,19 @@ impl Unserved {
         n
     }
 
+    /// The sessions closed so far (`DbHandle::close_session`, e.g. a closed
+    /// tab's); the other requests stay waiting.
+    pub fn closed_sessions(&mut self) -> Vec<Session> {
+        let mut closed = Vec::new();
+        for command in self.take_all() {
+            match command {
+                Command::CloseSession { session } => closed.push(session),
+                other => self.held.push_back(other),
+            }
+        }
+        closed
+    }
+
     /// Fail every job sent so far with `err`, and drop the other requests.
     pub fn fail_jobs(&mut self, err: DbError) {
         for command in self.take_all() {

@@ -187,7 +187,7 @@ impl Workspace {
     ) {
         // Moving to any other cell stages the edit in progress (same as Enter).
         self.commit_cell_edit(cx);
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some(mut tab) = self.tab_mut(tab_id, cx) else {
             return;
         };
         let len = tab.edits.rows.len();
@@ -201,6 +201,7 @@ impl Workspace {
         tab.current_row = cursor.map(|(r, _)| r);
         let lit = cursor.is_some_and(|(r, _)| tab.sel.contains(r, len, r));
         let table = tab.table.clone();
+        drop(tab);
         table.update(cx, |ts, cx| match cursor {
             Some((r, c)) => {
                 if !lit {
@@ -231,12 +232,12 @@ impl Workspace {
     /// Move the cursor to `row`, keeping its column (row-number gutter click,
     /// row add).
     pub(super) fn set_cursor_row(&mut self, tab_id: u64, row: usize, cx: &mut Context<Self>) {
-        let col = self.cursor_col(tab_id);
+        let col = self.cursor_col(tab_id, cx);
         self.set_cursor(tab_id, row, col, cx);
     }
 
-    pub(super) fn cursor_col(&self, tab_id: u64) -> usize {
-        self.tab(tab_id)
+    pub(super) fn cursor_col(&self, tab_id: u64, cx: &App) -> usize {
+        self.tab(tab_id, cx)
             .and_then(|t| t.cursor)
             .map_or(0, |(_, c)| c)
     }
@@ -268,22 +269,22 @@ impl Workspace {
         // `cell_input` is ONE shared entity, so moving from cell to cell never
         // changes the focus handle and no Blur fires — the previous cell has to be
         // committed here explicitly, before `editing` is repointed.
-        if self.tab(tab_id).and_then(|t| t.editing) == Some((row, col)) {
+        if self.tab(tab_id, cx).and_then(|t| t.editing) == Some((row, col)) {
             return;
         }
         // The grid takes no input while a run is reloading it.
-        if self.tab(tab_id).is_some_and(|t| t.running) {
+        if self.tab(tab_id, cx).is_some_and(|t| t.running) {
             return;
         }
         self.commit_cell_edit(cx);
-        if self.tab(tab_id).is_none_or(|t| {
+        if self.tab(tab_id, cx).is_none_or(|t| {
             t.edit_cols.get(col).is_none_or(|o| o.is_none()) || row >= t.edits.rows.len()
         }) {
             return;
         }
         // Computed and always-identity columns take no value from an edit:
         // the server refuses it at Apply.
-        let computed = self.tab(tab_id).and_then(|t| {
+        let computed = self.tab(tab_id, cx).and_then(|t| {
             let name = t.edit_cols.get(col)?.as_deref()?;
             let target = t.edit_target.as_ref()?;
             (!target.writable(name)).then(|| name.to_string())
@@ -297,7 +298,7 @@ impl Workspace {
         self.set_cursor(tab_id, row, col, cx);
 
         let text = {
-            let Some(tab) = self.tab_mut(tab_id) else {
+            let Some(mut tab) = self.tab_mut(tab_id, cx) else {
                 return;
             };
             let text = typed.unwrap_or_else(|| match tab.edits.rows.cell(row, col) {
@@ -312,7 +313,7 @@ impl Workspace {
         // single-line, and gpui's text shaper PANICS on a newline ("text argument
         // should not contain newlines"). Either way the editor gets the value in
         // full — nothing is truncated for editing.
-        let handle = if self.tab(tab_id).is_some_and(|t| t.editing_multi) {
+        let handle = if self.tab(tab_id, cx).is_some_and(|t| t.editing_multi) {
             self.cell_multi
                 .update(cx, |inp, cx| inp.set_value(text, window, cx));
             self.cell_multi.read(cx).focus_handle(cx)
@@ -330,12 +331,14 @@ impl Workspace {
     /// height from the grid, which could leave the row hidden behind it. The
     /// widget applies the scroll at its next layout, so against the new height.
     pub(super) fn reveal_value_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab(tab_id).filter(|t| t.editing_multi) else {
+        let Some((row, table)) = self
+            .tab(tab_id, cx)
+            .filter(|t| t.editing_multi)
+            .and_then(|t| Some((t.editing?.0, t.table.clone())))
+        else {
             return;
         };
-        if let Some((row, _)) = tab.editing {
-            tab.table.update(cx, |ts, cx| ts.scroll_to_row(row, cx));
-        }
+        table.update(cx, |ts, cx| ts.scroll_to_row(row, cx));
     }
 
     /// Move the cell being edited inline to the value pane, with what's typed
@@ -346,12 +349,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some(mut tab) = self.tab_mut(tab_id, cx) else {
             return;
         };
         if tab.editing.is_none() || std::mem::replace(&mut tab.editing_multi, true) {
             return;
         }
+        drop(tab);
         let inline = self.cell_input.read(cx);
         let (text, cursor) = (inline.value().to_string(), inline.cursor_position());
         self.cell_multi.update(cx, |inp, cx| {
@@ -363,24 +367,28 @@ impl Workspace {
     }
 
     pub(super) fn cancel_cell_edit(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab_mut() {
+        let was_editing = self.with_active_tab(cx, |tab| {
             tab.editing_multi = false;
-            if tab.editing.take().is_some() {
-                cx.notify();
-            }
+            tab.editing.take().is_some()
+        });
+        if was_editing == Some(true) {
+            cx.notify();
         }
     }
 
     /// Stage the active tab's cell edit (build the UPDATE and show it for review).
     pub(super) fn commit_cell_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(tab_id) = self.active_id() else {
+        let Some(tab_id) = self.active_id(cx) else {
             return;
         };
-        let multi = self.tab(tab_id).is_some_and(|t| t.editing_multi);
-        let Some((row, col)) = self.tab_mut(tab_id).and_then(|t| {
-            t.editing_multi = false;
-            t.editing.take()
-        }) else {
+        let multi = self.tab(tab_id, cx).is_some_and(|t| t.editing_multi);
+        let Some((row, col)) = self
+            .with_tab(tab_id, cx, |t| {
+                t.editing_multi = false;
+                t.editing.take()
+            })
+            .flatten()
+        else {
             return;
         };
         let text = if multi {
@@ -394,7 +402,7 @@ impl Workspace {
             CellValue::Text(text)
         };
         let step = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map_or_else(String::new, |t| cell_step(t, "edit of", col));
         self.undoable(tab_id, step, cx, |this, cx| {
             this.set_cell_value(tab_id, row, col, value, cx)
@@ -412,14 +420,16 @@ impl Workspace {
         value: CellValue,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((set, n)) = self
+            .with_tab(tab_id, cx, |tab| {
+                let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+                let set = tab.edits.set_cell(ctx, row, col, value);
+                Some((set, tab.edits.pending().len()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
-            return;
-        };
-        let set = tab.edits.set_cell(ctx, row, col, value);
-        let n = tab.edits.pending().len();
         match set {
             CellSet::Refused => return,
             CellSet::Reverted => self.status = "Reverted to original".into(),
@@ -439,19 +449,26 @@ impl Workspace {
     }
 
     fn add_blank_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((open, editable)) = self
+            .tab(tab_id, cx)
+            .map(|tab| (tab.edits.new_row(), tab.edit_target.is_some()))
+        else {
             return;
         };
-        if let Some(row) = tab.edits.new_row() {
+        if let Some(row) = open {
             self.status = "Fill the new row, then Save row (or discard it with −)".into();
             self.set_cursor_row(tab_id, row, cx);
             return;
         }
-        if tab.edit_target.is_none() {
+        if !editable {
             return;
         }
-        let columns = tab.headers.len();
-        let row = tab.edits.open_new_row(columns);
+        let Some(row) = self.with_tab(tab_id, cx, |tab| {
+            let columns = tab.headers.len();
+            tab.edits.open_new_row(columns)
+        }) else {
+            return;
+        };
         self.status = "New row — double-click cells to fill, then Save row.".into();
         self.refresh_table(tab_id, cx);
         // After the refresh, so the widget knows the row it is asked to select.
@@ -467,14 +484,16 @@ impl Workspace {
     }
 
     fn stage_new_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((saved, n)) = self
+            .with_tab(tab_id, cx, |tab| {
+                let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+                let saved = tab.edits.save_new_row(ctx);
+                Some((saved, tab.edits.pending().len()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
-            return;
-        };
-        let saved = tab.edits.save_new_row(ctx);
-        let n = tab.edits.pending().len();
         match saved {
             SaveRow::NoNewRow => return,
             SaveRow::Empty => self.status = "Fill at least one column".into(),
@@ -495,31 +514,33 @@ impl Workspace {
             return;
         }
         let step = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map_or_else(String::new, |t| duplicate_label(t).to_lowercase());
         self.undoable(tab_id, step, cx, |this, cx| this.duplicate_rows(tab_id, cx));
     }
 
     fn duplicate_rows(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let made = self.tab_mut(tab_id).and_then(|tab| {
-            let (_, col) = tab.cursor?;
-            let rows = selected_rows(tab);
-            let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
-            let (at, added) = tab.edits.duplicate(ctx, &rows)?;
-            Some((at, added, col))
-        });
+        let made = self
+            .with_tab(tab_id, cx, |tab| {
+                let (_, col) = tab.cursor?;
+                let rows = selected_rows(tab);
+                let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+                let (at, added) = tab.edits.duplicate(ctx, &rows)?;
+                Some((at, added, col))
+            })
+            .flatten();
         let Some((at, added, col)) = made else {
             self.status = "Select a row of an editable result to duplicate".into();
             cx.notify();
             return;
         };
-        let n = self.tab(tab_id).map_or(0, |t| t.edits.pending().len());
+        let n = self.tab(tab_id, cx).map_or(0, |t| t.edits.pending().len());
         self.refresh_table(tab_id, cx);
         self.set_cursor(tab_id, at, col, cx);
         if added > 1 {
             self.extend_cursor(tab_id, at + added - 1, col, cx);
         }
-        let unfilled = self.tab(tab_id).and_then(|t| {
+        let unfilled = self.tab(tab_id, cx).and_then(|t| {
             let ctx = edit_ctx(t)?;
             (at..at + added).find_map(|row| t.edits.missing_key_at(ctx, row))
         });
@@ -542,7 +563,7 @@ impl Workspace {
         col: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(text) = self.tab(tab_id).and_then(|t| {
+        let Some(text) = self.tab(tab_id, cx).and_then(|t| {
             Some(match t.edits.rows.cell(row, col)? {
                 CellValue::Text(s) => s.clone(),
                 CellValue::Null => String::new(),
@@ -574,13 +595,16 @@ impl Workspace {
             cx.notify();
             return;
         };
-        if !self.tab(tab_id).is_some_and(|t| cell_writable(t, row, col)) {
+        if !self
+            .tab(tab_id, cx)
+            .is_some_and(|t| cell_writable(t, row, col))
+        {
             self.status = "This cell can't be edited".into();
             cx.notify();
             return;
         }
         let step = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map_or_else(String::new, |t| cell_step(t, "paste into", col));
         self.undoable(tab_id, step, cx, |this, cx| {
             this.set_cell_value(tab_id, row, col, pasted_value(text), cx)
@@ -591,7 +615,7 @@ impl Workspace {
     /// row of several (`delete_rows`).
     pub(super) fn delete_current_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some((rows, step)) = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map(|t| (selected_rows(t), removal_step(t)))
         else {
             return;
@@ -608,17 +632,19 @@ impl Workspace {
     /// loaded row not deleted yet gets a DELETE, and the added rows go, with
     /// their INSERTs (and the unsaved new row). `rows` are in order.
     fn delete_rows(&mut self, tab_id: u64, rows: &[usize], cx: &mut Context<Self>) {
-        let (Some(&lo), col) = (rows.first(), self.cursor_col(tab_id)) else {
+        let (Some(&lo), col) = (rows.first(), self.cursor_col(tab_id, cx)) else {
             return;
         };
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((done, n)) = self
+            .with_tab(tab_id, cx, |tab| {
+                let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+                let done = tab.edits.remove_rows(ctx, rows);
+                Some((done, tab.edits.pending().len()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
-            return;
-        };
-        let done = tab.edits.remove_rows(ctx, rows);
-        let n = tab.edits.pending().len();
         self.refresh_table(tab_id, cx);
         if done.restored > 0 {
             let what = format!("Deletion of {} undone", rows_n(done.restored));
@@ -654,21 +680,22 @@ impl Workspace {
     /// added row with its INSERT. On a row already staged for deletion it
     /// unstages that DELETE instead (a row can't be deleted twice).
     fn delete_row(&mut self, tab_id: u64, row: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some((removal, n, col, table)) = self
+            .with_tab(tab_id, cx, |tab| {
+                let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+                let col = tab.cursor.map_or(0, |(_, c)| c);
+                let removal = tab.edits.remove_row(ctx, row);
+                if removal == Removal::NewRowDiscarded {
+                    tab.cursor = None;
+                    tab.current_row = None;
+                    tab.sel = RowSel::default();
+                }
+                Some((removal, tab.edits.pending().len(), col, tab.table.clone()))
+            })
+            .flatten()
+        else {
             return;
         };
-        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
-            return;
-        };
-        let col = tab.cursor.map_or(0, |(_, c)| c);
-        let removal = tab.edits.remove_row(ctx, row);
-        let n = tab.edits.pending().len();
-        if removal == Removal::NewRowDiscarded {
-            tab.cursor = None;
-            tab.current_row = None;
-            tab.sel = RowSel::default();
-        }
-        let table = tab.table.clone();
         let remaining = |what: &str| match n {
             0 => format!("{what} — nothing staged"),
             n => format!("{what} — {} staged", changes(n)),
@@ -702,7 +729,7 @@ impl Workspace {
     /// copy that shares the loaded rows (`staged.rs`).
     pub(super) fn refresh_table(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some((rows, table)) = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map(|t| (t.edits.rows.clone(), t.table.clone()))
         else {
             return;
@@ -716,8 +743,8 @@ impl Workspace {
     /// The statements a tab's staged changes run, as shown for review before
     /// Apply. Just the changes: they still run inside one transaction
     /// (`skimrow_db::build_batch`), but its `BEGIN` / `COMMIT` aren't shown.
-    pub(super) fn pending_statements(&self, tab_id: u64) -> Vec<String> {
-        self.tab(tab_id)
+    pub(super) fn pending_statements(&self, tab_id: u64, cx: &App) -> Vec<String> {
+        self.tab(tab_id, cx)
             .and_then(|tab| {
                 let target = tab.edit_target.as_ref()?;
                 skimrow_db::edit_statements(target, tab.edits.pending()).ok()
@@ -729,10 +756,10 @@ impl Workspace {
     /// the batch), then show the statements for review — or apply them at
     /// once when that's turned off in Settings.
     pub(super) fn request_apply(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if self.active_id() == Some(tab_id) {
+        if self.active_id(cx) == Some(tab_id) {
             self.commit_cell_edit(cx);
         }
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             return;
         };
         if tab.running {
@@ -775,7 +802,7 @@ impl Workspace {
     /// rolls the batch back and stages it again.
     pub(super) fn apply_pending(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let (target, edits, reload) = {
-            let Some(tab) = self.tab_mut(tab_id) else {
+            let Some(mut tab) = self.tab_mut(tab_id, cx) else {
                 return;
             };
             if !tab.edits.has_changes() || tab.running {
@@ -787,17 +814,17 @@ impl Workspace {
             let edits = tab.edits.take_pending();
             (target, edits, tab.last_sql.clone())
         };
-        let Some(session) = self.tab_session(tab_id) else {
+        let Some(session) = self.tab_session(tab_id, cx) else {
             // No connection: put the edits back so they aren't lost.
-            if let Some(tab) = self.tab_mut(tab_id) {
+            if let Some(mut tab) = self.tab_mut(tab_id, cx) {
                 tab.edits.restore_pending(edits);
             }
             return;
         };
-        let Some(gen) = self.begin_run(tab_id, Busy::Applying(edits.len())) else {
+        let Some(gen) = self.begin_run(tab_id, Busy::Applying(edits.len()), cx) else {
             return;
         };
-        if let Some(tab) = self.tab_mut(tab_id) {
+        if let Some(mut tab) = self.tab_mut(tab_id, cx) {
             tab.applying = Some(edits.clone());
         }
         self.status = "Applying…".into();
@@ -812,18 +839,19 @@ impl Workspace {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let current = this.current_run(tab_id, gen).is_some();
-            let Some(tab) = this.tab_mut(tab_id) else {
+            let current = this.current_run(tab_id, gen, cx).is_some();
+            let Some(since) = this.with_tab(tab_id, cx, |tab| {
+                if current {
+                    tab.running = false;
+                }
+                tab.busy_since
+            }) else {
                 return;
             };
-            if current {
-                tab.running = false;
-            }
-            let since = tab.busy_since;
             let status = match out.result {
                 Ok(()) => {
                     this.log.push(&sql, true);
-                    if let Some(tab) = this.tab_mut(tab_id) {
+                    if let Some(mut tab) = this.tab_mut(tab_id, cx) {
                         // Even after a Stop (the COMMIT beat the cancel): they're
                         // in, so they must not stay staged to be sent twice.
                         // The rows as shown are the table's now, until the
@@ -833,7 +861,9 @@ impl Workspace {
                         tab.history.clear();
                         // Rows came or went: the pager's count is stale.
                         if edits.iter().any(|e| !matches!(e, RowEdit::Update { .. })) {
-                            tab.total_rows = None;
+                            if let Some(browse) = tab.browse_mut() {
+                                browse.total_rows = None;
+                            }
                         }
                     }
                     if let Some(s) = reload {
@@ -852,7 +882,7 @@ impl Workspace {
                 Err(_) if !current => return,
                 Err(e) => {
                     // Keep the edits staged so the user can fix and retry.
-                    if let Some(tab) = this.tab_mut(tab_id) {
+                    if let Some(mut tab) = this.tab_mut(tab_id, cx) {
                         tab.applying = None;
                         tab.edits.restore_pending(edits);
                     }
@@ -880,7 +910,7 @@ mod tests {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 5, cx);
                 ws.set_cursor(id, 3, 1, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.current_row, Some(3));
                 assert_eq!(tab.cursor, Some((3, 1)));
             })
@@ -893,16 +923,16 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.add_row(id, cx);
-                let idx = ws.tab(id).unwrap().edits.new_row().expect("new row");
+                let idx = ws.tab(id, cx).unwrap().edits.new_row().expect("new row");
 
                 // Editing the new row updates memory, not a staged statement.
                 ws.begin_edit(id, idx, 0, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("7", window, cx));
                 ws.commit_cell_edit(cx);
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
 
                 ws.begin_edit(id, idx, 1, window, cx);
                 ws.cell_input
@@ -910,9 +940,9 @@ mod tests {
                 ws.commit_cell_edit(cx);
 
                 ws.save_new_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
-                let target = ws.tab(id).unwrap().edit_target.clone().unwrap();
-                let sql = ws.tab(id).unwrap().edits.pending()[0]
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
+                let target = ws.tab(id, cx).unwrap().edit_target.clone().unwrap();
+                let sql = ws.tab(id, cx).unwrap().edits.pending()[0]
                     .to_sql(&target)
                     .unwrap();
                 assert_eq!(
@@ -929,14 +959,14 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id"]);
-                load_rows(ws, id, vec![vec![CellValue::Text("1".into())]]);
+                editable_tab(ws, id, vec!["id"], cx);
+                load_rows(ws, id, vec![vec![CellValue::Text("1".into())]], cx);
                 ws.add_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 2);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.rows.len(), 2);
                 ws.delete_current_row(id, cx); // current row is the new one → discard
-                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 1);
-                assert!(ws.tab(id).unwrap().edits.new_row().is_none());
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                assert_eq!(ws.tab(id, cx).unwrap().edits.rows.len(), 1);
+                assert!(ws.tab(id, cx).unwrap().edits.new_row().is_none());
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -951,27 +981,27 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 1, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 let text = |s: &str| CellValue::Text(s.into());
                 ws.set_cell_value(id, 0, 0, text("100"), cx);
                 ws.set_cell_value(id, 0, 1, text("b"), cx);
                 assert_eq!(
-                    ws.pending_statements(id),
+                    ws.pending_statements(id, cx),
                     vec![r#"UPDATE "public"."widget" SET "id" = '100', "name" = 'b' WHERE "id" = 'r0c0'"#]
                 );
 
                 ws.set_cell_value(id, 0, 0, text("r0c0"), cx);
                 assert_eq!(
-                    ws.pending_statements(id),
+                    ws.pending_statements(id, cx),
                     vec![r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = 'r0c0'"#]
                 );
                 assert_eq!(
-                    ws.tab(id).unwrap().edits.rows.changed_cells(),
+                    ws.tab(id, cx).unwrap().edits.rows.changed_cells(),
                     HashSet::from([(0, 1)])
                 );
 
                 ws.set_cell_value(id, 0, 1, text("r0c1"), cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.edits.pending().is_empty(), "{:?}", tab.edits.pending());
                 assert!(tab.edits.rows.changed_cells().is_empty());
             })
@@ -988,7 +1018,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 2, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cell_value(id, 0, 0, CellValue::Text("100".into()), cx);
                 let update =
                     r#"UPDATE "public"."widget" SET "id" = '100' WHERE "id" = 'r0c0'"#.to_string();
@@ -996,13 +1026,13 @@ mod tests {
                 ws.set_cursor(id, 0, 1, cx);
                 ws.delete_current_row(id, cx);
                 assert_eq!(
-                    ws.pending_statements(id),
+                    ws.pending_statements(id, cx),
                     vec![r#"DELETE FROM "public"."widget" WHERE "id" = 'r0c0'"#]
                 );
 
                 ws.delete_current_row(id, cx);
-                assert_eq!(ws.pending_statements(id), vec![update]);
-                assert!(ws.tab(id).unwrap().edits.deleted().is_empty());
+                assert_eq!(ws.pending_statements(id, cx), vec![update]);
+                assert!(ws.tab(id, cx).unwrap().edits.deleted().is_empty());
             })
             .unwrap();
     }
@@ -1014,10 +1044,10 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 3, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cursor(id, 1, 0, cx);
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert!(tab.edits.is_deleted(1));
                 assert!(crate::workspace::grid::row_tint(tab, 1).is_some());
@@ -1025,7 +1055,7 @@ mod tests {
 
                 // Pressed again on the same row: no second DELETE, the first goes.
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.edits.pending().is_empty());
                 assert!(tab.edits.deleted().is_empty());
                 assert!(crate::workspace::grid::row_tint(tab, 1).is_none());
@@ -1040,11 +1070,11 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id"], 2, cx);
-                editable_tab(ws, id, vec!["id"]);
+                editable_tab(ws, id, vec!["id"], cx);
                 ws.add_row(id, cx);
                 ws.set_cursor(id, 0, 0, cx);
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 let tint = crate::workspace::grid::row_tint;
                 assert!(tint(tab, 2).is_some(), "the new row");
                 assert!(tint(tab, 1).is_none(), "a loaded row");
@@ -1063,9 +1093,9 @@ mod tests {
     ) -> u64 {
         let id = seed_query_tab(ws, window, cx);
         seed_rows(ws, id, vec!["id", "name"], 3, cx);
-        editable_tab(ws, id, vec!["id", "name"]);
+        editable_tab(ws, id, vec!["id", "name"], cx);
         if id_default {
-            ws.tab_mut(id)
+            ws.tab_mut(id, cx)
                 .unwrap()
                 .edit_target
                 .as_mut()
@@ -1076,8 +1106,8 @@ mod tests {
         id
     }
 
-    fn insert_sql(ws: &Workspace, id: u64, ix: usize) -> String {
-        let tab = ws.tab(id).unwrap();
+    fn insert_sql(ws: &Workspace, id: u64, ix: usize, cx: &App) -> String {
+        let tab = ws.tab(id, cx).unwrap();
         tab.edits.pending()[ix]
             .to_sql(tab.edit_target.as_ref().unwrap())
             .unwrap()
@@ -1094,7 +1124,7 @@ mod tests {
                 seed_rows(ws, id, vec!["id", "name"], 6, cx);
                 ws.set_cursor(id, 3, 1, cx);
                 ws.extend_cursor(id, 1, 0, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![1, 2, 3]);
                 assert_eq!(tab.cursor, Some((1, 0)));
                 assert!(in_multi_selection(tab, 2));
@@ -1102,10 +1132,10 @@ mod tests {
 
                 // Extending again keeps the first anchor.
                 ws.extend_cursor(id, 5, 0, cx);
-                assert_eq!(selected_rows(ws.tab(id).unwrap()), vec![3, 4, 5]);
+                assert_eq!(selected_rows(ws.tab(id, cx).unwrap()), vec![3, 4, 5]);
 
                 ws.set_cursor(id, 2, 0, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![2]);
                 assert!(!in_multi_selection(tab, 2));
             })
@@ -1120,25 +1150,25 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 5, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cursor(id, 2, 0, cx);
                 ws.delete_current_row(id, cx); // row 2 alone first
                 ws.set_cursor(id, 1, 0, cx);
                 ws.extend_cursor(id, 3, 0, cx);
-                assert_eq!(remove_rows_label(ws.tab(id).unwrap()), "Remove 3 rows");
+                assert_eq!(remove_rows_label(ws.tab(id, cx).unwrap()), "Remove 3 rows");
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.pending().len(), 3, "row 2 isn't deleted twice");
                 assert_eq!(*tab.edits.deleted(), [1, 2, 3].into_iter().collect());
                 assert_eq!(selected_rows(tab), vec![1, 2, 3], "the selection stays");
                 assert!(ws.status.starts_with("2 rows marked"), "{}", ws.status);
 
                 assert_eq!(
-                    remove_rows_label(ws.tab(id).unwrap()),
+                    remove_rows_label(ws.tab(id, cx).unwrap()),
                     "Undo remove of 3 rows"
                 );
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.edits.pending().is_empty());
                 assert!(tab.edits.deleted().is_empty());
             })
@@ -1158,12 +1188,12 @@ mod tests {
                 ws.set_cursor(id, 1, 1, cx);
                 ws.duplicate_row(id, cx); // row 4
                 ws.add_row(id, cx); // row 5, the new row
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 2);
 
                 ws.set_cursor(id, 2, 1, cx);
                 ws.extend_cursor(id, 5, 1, cx);
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.rows.len(), 3);
                 assert_eq!(tab.edits.new_row(), None);
                 assert_eq!(tab.edits.pending().len(), 1, "one DELETE, no INSERT left");
@@ -1186,9 +1216,9 @@ mod tests {
                 ws.add_row(id, cx); // row 3, stays last
                 ws.set_cursor(id, 0, 1, cx);
                 ws.extend_cursor(id, 1, 1, cx);
-                assert_eq!(duplicate_label(ws.tab(id).unwrap()), "Duplicate 2 rows");
+                assert_eq!(duplicate_label(ws.tab(id, cx).unwrap()), "Duplicate 2 rows");
                 ws.duplicate_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.rows.len(), 6);
                 assert_eq!(
                     *tab.edits.rows.cell(3, 1).unwrap(),
@@ -1204,7 +1234,7 @@ mod tests {
                 assert_eq!(selected_rows(tab), vec![3, 4]);
                 assert!(ws.status.starts_with("2 rows duplicated"), "{}", ws.status);
                 assert_eq!(
-                    insert_sql(ws, id, 1),
+                    insert_sql(ws, id, 1, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('r1c1')"#
                 );
             })
@@ -1220,7 +1250,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = dup_tab(ws, window, cx, true);
                 ws.duplicate_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.rows.len(), 4);
                 assert_eq!(
                     tab.edits.rows.row(3).unwrap(),
@@ -1229,7 +1259,7 @@ mod tests {
                 assert_eq!(tab.cursor, Some((3, 1)), "the cursor goes to the copy");
                 assert!(crate::workspace::grid::row_tint(tab, 3).is_some());
                 assert_eq!(
-                    insert_sql(ws, id, 0),
+                    insert_sql(ws, id, 0, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('r1c1')"#
                 );
                 assert!(ws.status.starts_with("Row duplicated"), "{}", ws.status);
@@ -1256,13 +1286,13 @@ mod tests {
                 ws.request_apply(id, cx);
                 assert_ne!(ws.modal, Some(Modal::ConfirmApply(id)));
                 assert!(ws.status.starts_with(r#"Fill "id""#), "{}", ws.status);
-                assert_eq!(ws.tab(id).unwrap().cursor, Some((3, 0)));
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((3, 0)));
 
                 ws.begin_edit(id, 3, 0, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("9", window, cx));
                 ws.commit_cell_edit(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(
                     tab.edits.pending().len(),
                     1,
@@ -1270,7 +1300,7 @@ mod tests {
                 );
                 assert!(tab.edits.rows.changed_cells().is_empty());
                 assert_eq!(
-                    insert_sql(ws, id, 0),
+                    insert_sql(ws, id, 0, cx),
                     r#"INSERT INTO "public"."widget" ("id", "name") VALUES ('9', 'r1c1')"#
                 );
                 ws.request_apply(id, cx);
@@ -1291,9 +1321,9 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 ws.commit_cell_edit(cx);
-                assert_eq!(cell(ws, id, 3, 1), CellValue::Null);
+                assert_eq!(cell(ws, id, 3, 1, cx), CellValue::Null);
                 assert_eq!(
-                    insert_sql(ws, id, 0),
+                    insert_sql(ws, id, 0, cx),
                     r#"INSERT INTO "public"."widget" DEFAULT VALUES"#
                 );
             })
@@ -1315,18 +1345,18 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("x", window, cx));
                 ws.commit_cell_edit(cx); // an UPDATE of row 0
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 3);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 3);
 
                 ws.set_cursor(id, 3, 1, cx);
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.rows.len(), 4);
                 assert_eq!(tab.edits.pending().len(), 2);
                 assert!(tab.edits.deleted().is_empty(), "no DELETE for an added row");
                 assert_eq!(tab.cursor, Some((3, 1)), "on the row that moved up");
                 let slot = tab.edits.insert_slot(3).expect("the second copy");
                 assert_eq!(
-                    insert_sql(ws, id, slot),
+                    insert_sql(ws, id, slot, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('r2c1')"#
                 );
                 assert!(ws.status.starts_with("Added row removed"), "{}", ws.status);
@@ -1343,14 +1373,14 @@ mod tests {
                 let id = dup_tab(ws, window, cx, true);
                 ws.add_row(id, cx);
                 ws.add_row(id, cx); // goes back to the open one
-                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 4);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.rows.len(), 4);
                 ws.begin_edit(id, 3, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("n", window, cx));
                 ws.commit_cell_edit(cx);
                 ws.save_new_row(id, cx);
                 ws.save_new_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(tab.edits.new_row(), None);
                 assert_eq!(tab.edits.insert_slot(3), Some(0));
@@ -1369,7 +1399,7 @@ mod tests {
                 ws.add_row(id, cx); // row 3
                 ws.set_cursor(id, 0, 1, cx);
                 ws.duplicate_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.new_row(), Some(4));
                 assert_eq!(
                     *tab.edits.rows.cell(3, 1).unwrap(),
@@ -1383,10 +1413,10 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("n", window, cx));
                 ws.commit_cell_edit(cx);
                 ws.save_new_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.insert_slot(4), Some(1));
                 assert_eq!(
-                    insert_sql(ws, id, 1),
+                    insert_sql(ws, id, 1, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('n')"#
                 );
             })
@@ -1402,17 +1432,17 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name", "total"], 2, cx);
-                editable_tab(ws, id, vec!["id", "name", "total"]);
-                {
-                    let t = ws.tab_mut(id).unwrap().edit_target.as_mut().unwrap();
+                editable_tab(ws, id, vec!["id", "name", "total"], cx);
+                ws.with_tab(id, cx, |tab| {
+                    let t = tab.edit_target.as_mut().unwrap();
                     t.defaulted = vec!["id".into(), "total".into()];
                     t.generated = vec!["total".into()];
                     t.identity_always = vec!["id".into()];
-                }
+                });
                 ws.set_cursor(id, 0, 0, cx);
                 ws.duplicate_row(id, cx);
                 assert_eq!(
-                    ws.tab(id).unwrap().edits.rows.row(2).unwrap(),
+                    ws.tab(id, cx).unwrap().edits.rows.row(2).unwrap(),
                     [
                         CellValue::Null,
                         CellValue::Text("r0c1".into()),
@@ -1420,12 +1450,12 @@ mod tests {
                     ]
                 );
                 assert_eq!(
-                    insert_sql(ws, id, 0),
+                    insert_sql(ws, id, 0, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('r0c1')"#
                 );
                 for col in [0, 2] {
                     ws.begin_edit(id, 0, col, window, cx);
-                    assert_eq!(ws.tab(id).unwrap().editing, None);
+                    assert_eq!(ws.tab(id, cx).unwrap().editing, None);
                     assert!(ws.status.contains("filled in by the database"));
                 }
             })
@@ -1442,8 +1472,8 @@ mod tests {
                 seed_rows(ws, id, vec!["id"], 2, cx);
                 ws.set_cursor(id, 0, 0, cx);
                 ws.duplicate_row(id, cx); // not editable
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
-                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 2);
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
+                assert_eq!(ws.tab(id, cx).unwrap().edits.rows.len(), 2);
             })
             .unwrap();
     }
@@ -1462,7 +1492,7 @@ mod tests {
                     Some("r2c1")
                 );
                 ws.paste_cell(id, 0, 1, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.cursor, Some((0, 1)));
                 assert_eq!(
                     *tab.edits.rows.cell(0, 1).unwrap(),
@@ -1470,7 +1500,7 @@ mod tests {
                 );
                 assert!(tab.edits.rows.is_changed(0, 1));
                 assert_eq!(
-                    ws.pending_statements(id),
+                    ws.pending_statements(id, cx),
                     [r#"UPDATE "public"."widget" SET "name" = 'r2c1' WHERE "id" = 'r0c0'"#]
                 );
 
@@ -1509,15 +1539,15 @@ mod tests {
                 ws.duplicate_row(id, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
                 ws.paste_cell(id, 3, 1, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
                 assert_eq!(
-                    insert_sql(ws, id, 0),
+                    insert_sql(ws, id, 0, cx),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('pasted')"#
                 );
 
-                ws.tab_mut(id).unwrap().edit_cols[1] = None;
+                ws.tab_mut(id, cx).unwrap().edit_cols[1] = None;
                 ws.paste_cell(id, 0, 1, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
                 assert_eq!(ws.status, "This cell can't be edited");
             })
             .unwrap();
@@ -1534,7 +1564,7 @@ mod tests {
                 ws.add_row(id, cx); // row 4
                 ws.set_cursor(id, 0, 0, cx);
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(remove_label(tab, 0), "Undo remove");
                 assert_eq!(remove_label(tab, 1), "Remove row");
                 assert_eq!(remove_label(tab, 3), "Remove added row");
@@ -1549,7 +1579,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1557,17 +1587,18 @@ mod tests {
                         CellValue::Text("1".into()),
                         CellValue::Text("alpha".into()),
                     ]],
+                    cx,
                 );
 
                 ws.begin_edit(id, 0, 1, window, cx);
-                assert_eq!(ws.tab(id).unwrap().editing, Some((0, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((0, 1)));
                 ws.cell_input
                     .update(cx, |inp, cx| inp.set_value("beta", window, cx));
                 ws.commit_cell_edit(cx);
 
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
-                let target = ws.tab(id).unwrap().edit_target.clone().unwrap();
-                let sql = ws.tab(id).unwrap().edits.pending()[0]
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
+                let target = ws.tab(id, cx).unwrap().edit_target.clone().unwrap();
+                let sql = ws.tab(id, cx).unwrap().edits.pending()[0]
                     .to_sql(&target)
                     .unwrap();
                 assert_eq!(
@@ -1575,7 +1606,7 @@ mod tests {
                     r#"UPDATE "public"."widget" SET "name" = 'beta' WHERE "id" = '1'"#
                 );
                 // Optimistic update reflects in the grid before Apply.
-                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("beta".into()));
+                assert_eq!(cell(ws, id, 0, 1, cx), CellValue::Text("beta".into()));
             })
             .unwrap();
     }
@@ -1589,7 +1620,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1597,6 +1628,7 @@ mod tests {
                         vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
                         vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
                     ],
+                    cx,
                 );
 
                 ws.begin_edit(id, 0, 1, window, cx);
@@ -1604,16 +1636,16 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("x", window, cx));
                 // Double-click another cell: no commit call in between.
                 ws.begin_edit(id, 1, 1, window, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
-                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("x".into()));
-                assert_eq!(ws.tab(id).unwrap().editing, Some((1, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
+                assert_eq!(cell(ws, id, 0, 1, cx), CellValue::Text("x".into()));
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((1, 1)));
 
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("y", window, cx));
                 // Single-click a third cell.
                 ws.set_cursor(id, 0, 0, cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
-                assert!(ws.tab(id).unwrap().editing.is_none());
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 2);
+                assert!(ws.tab(id, cx).unwrap().editing.is_none());
             })
             .unwrap();
     }
@@ -1625,7 +1657,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1633,18 +1665,19 @@ mod tests {
                         CellValue::Text("1".into()),
                         CellValue::Text("alpha".into()),
                     ]],
+                    cx,
                 );
 
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("beta", window, cx));
                 ws.cancel_cell_edit(cx);
-                assert!(ws.tab(id).unwrap().editing.is_none());
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
-                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("alpha".into()));
+                assert!(ws.tab(id, cx).unwrap().editing.is_none());
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
+                assert_eq!(cell(ws, id, 0, 1, cx), CellValue::Text("alpha".into()));
                 // The blur that follows the input unmounting must stage nothing.
                 ws.commit_cell_edit(cx);
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -1655,7 +1688,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1663,6 +1696,7 @@ mod tests {
                         vec![CellValue::Text("1".into()), CellValue::Text("a".into())],
                         vec![CellValue::Text("2".into()), CellValue::Text("b".into())],
                     ],
+                    cx,
                 );
 
                 // Edit two different rows; both stage without replacing each other.
@@ -1675,11 +1709,11 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("y", window, cx));
                 ws.commit_cell_edit(cx);
 
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 2);
                 // Shown for review as just the changes — the BEGIN / COMMIT
                 // they run inside stays out of sight.
                 assert_eq!(
-                    ws.pending_statements(id),
+                    ws.pending_statements(id, cx),
                     [
                         r#"UPDATE "public"."widget" SET "name" = 'x' WHERE "id" = '1'"#,
                         r#"UPDATE "public"."widget" SET "name" = 'y' WHERE "id" = '2'"#,
@@ -1692,7 +1726,7 @@ mod tests {
     /// Stage one UPDATE on a fresh editable Query tab; returns its id.
     fn staged_change(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> u64 {
         let id = seed_query_tab(ws, window, cx);
-        editable_tab(ws, id, vec!["id", "name"]);
+        editable_tab(ws, id, vec!["id", "name"], cx);
         load_rows(
             ws,
             id,
@@ -1700,6 +1734,7 @@ mod tests {
                 CellValue::Text("1".into()),
                 CellValue::Text("a".into()),
             ]],
+            cx,
         );
         ws.begin_edit(id, 0, 1, window, cx);
         ws.cell_input
@@ -1722,7 +1757,7 @@ mod tests {
 
                 ws.apply_dont_ask = true;
                 ws.close_modal(cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
                 assert!(ws.settings.confirm_apply);
 
                 // Asking again starts with the box unticked again.
@@ -1739,7 +1774,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1747,14 +1782,15 @@ mod tests {
                         CellValue::Text("1".into()),
                         CellValue::Text("a".into()),
                     ]],
+                    cx,
                 );
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("b", window, cx));
 
                 ws.apply_active(window, cx);
-                assert_eq!(ws.tab(id).unwrap().editing, None);
-                assert_eq!(ws.pending_statements(id).len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().editing, None);
+                assert_eq!(ws.pending_statements(id, cx).len(), 1);
                 assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
             })
             .unwrap();
@@ -1775,7 +1811,7 @@ mod tests {
                 assert_eq!(ws.modal, None);
                 assert!(!ws.settings.confirm_apply);
                 assert_eq!(
-                    ws.tab(id).unwrap().edits.pending().len(),
+                    ws.tab(id, cx).unwrap().edits.pending().len(),
                     1,
                     "kept for a retry"
                 );
@@ -1805,7 +1841,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 load_rows(
                     ws,
                     id,
@@ -1813,6 +1849,7 @@ mod tests {
                         CellValue::Text("1".into()),
                         CellValue::Text("alpha".into()),
                     ]],
+                    cx,
                 );
 
                 // Edit to a new value: stages + marks the cell.
@@ -1820,8 +1857,8 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("beta", window, cx));
                 ws.commit_cell_edit(cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
-                assert!(ws.tab(id).unwrap().edits.rows.is_changed(0, 1));
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
+                assert!(ws.tab(id, cx).unwrap().edits.rows.is_changed(0, 1));
 
                 // Edit back to the original value: the staged edit is dropped and
                 // the cell is no longer marked.
@@ -1830,11 +1867,11 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("alpha", window, cx));
                 ws.commit_cell_edit(cx);
                 assert!(
-                    ws.tab(id).unwrap().edits.pending().is_empty(),
+                    ws.tab(id, cx).unwrap().edits.pending().is_empty(),
                     "edit reverted → no pending"
                 );
-                assert!(!ws.tab(id).unwrap().edits.rows.is_changed(0, 1));
-                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("alpha".into()));
+                assert!(!ws.tab(id, cx).unwrap().edits.rows.is_changed(0, 1));
+                assert_eq!(cell(ws, id, 0, 1, cx), CellValue::Text("alpha".into()));
             })
             .unwrap();
     }
@@ -1844,8 +1881,8 @@ mod tests {
         let id = seed_query_tab(ws, window, cx);
         ws.conn = Some(1);
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
-        editable_tab(ws, id, vec!["id", "name"]);
-        ws.tab_mut(id).unwrap().last_sql = Some("SELECT * FROM widget".into());
+        editable_tab(ws, id, vec!["id", "name"], cx);
+        ws.tab_mut(id, cx).unwrap().last_sql = Some("SELECT * FROM widget".into());
         ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
         id
     }
@@ -1860,18 +1897,18 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = staged_tab(ws, window, cx);
                 ws.apply_pending(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.running);
                 assert_eq!(tab.busy, Busy::Applying(1));
                 assert_eq!(tab.loader(), Some(Loader::OverData));
                 assert!(tab.edits.pending().is_empty());
                 // Locked: no cell editing, no re-run.
                 ws.begin_edit(id, 0, 1, window, cx);
-                assert!(ws.tab(id).unwrap().editing.is_none());
+                assert!(ws.tab(id, cx).unwrap().editing.is_none());
                 assert!(ws.refuse_if_running(id, cx));
                 assert!(ws.status.contains("being applied"), "{}", ws.status);
                 ws.cancel_tab(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(!tab.running);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert!(ws.status.contains("still staged"), "{}", ws.status);
@@ -1882,8 +1919,8 @@ mod tests {
         assert_eq!(unserved.answer_applies(Ok(())), 1);
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _| {
-                let tab = ws.tab(id).unwrap();
+            .update(cx, |ws, _w, cx| {
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(
                     tab.edits.pending().is_empty() && tab.edits.rows.changed_cells().is_empty()
                 );
@@ -1912,8 +1949,8 @@ mod tests {
         );
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _| {
-                let tab = ws.tab(id).unwrap();
+            .update(cx, |ws, _w, cx| {
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(!tab.running);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert!(tab.edits.rows.is_changed(0, 1));

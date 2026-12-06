@@ -227,7 +227,7 @@ impl Workspace {
     /// The menus as they stand: labels, actions, which are on and checked.
     pub(super) fn app_menus(&self, edit: EditFocus, cx: &App) -> Vec<AppMenu> {
         let mac = cfg!(target_os = "macos");
-        let tab = self.active_tab();
+        let tab = self.active_tab(cx);
         let running = tab.is_some_and(|t| t.running);
         let sql = tab.is_some_and(|t| t.runs_sql()) && !running;
         let has_result = tab.is_some_and(|t| !t.headers.is_empty());
@@ -283,7 +283,7 @@ impl Workspace {
 
         // File
         let can_save = tab
-            .and_then(|t| t.doc.as_ref().map(|d| t.file_needs_save() && !d.saving))
+            .and_then(|t| t.doc().map(|d| t.file_needs_save() && !d.saving))
             .unwrap_or(false);
         let mut file = vec![
             item("New Query", NewQueryTab).into(),
@@ -830,12 +830,12 @@ impl Workspace {
             .on_action(pane!(SaveFile, |this, window, cx| this
                 .save_active_file(window, cx)))
             .on_action(pane!(ApplyStaged, |this, _window, cx| {
-                if let Some(id) = this.active_id() {
+                if let Some(id) = this.active_id(cx) {
                     this.request_apply(id, cx)
                 }
             }))
             .on_action(pane!(CloseOtherTabs, |this, _window, cx| {
-                if let Some(id) = this.active_id() {
+                if let Some(id) = this.active_id(cx) {
                     this.close_other_tabs(id, cx)
                 }
             }))
@@ -1197,12 +1197,12 @@ mod tests {
                 assert!(!on(ws, "Data", "Apply Changes", cx));
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 3, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 assert!(on(ws, "Query", "Run", cx));
                 assert!(on(ws, "File", "Close Tab", cx));
                 assert!(on(ws, "Data", "Add Row", cx));
                 assert!(!on(ws, "Query", "Stop", cx));
-                ws.tab_mut(id).unwrap().running = true;
+                ws.tab_mut(id, cx).unwrap().running = true;
                 assert!(on(ws, "Query", "Stop", cx));
                 assert!(!on(ws, "Query", "Run", cx));
                 assert!(!on(ws, "Data", "Add Row", cx));

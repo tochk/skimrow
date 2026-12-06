@@ -230,7 +230,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     `render` consumes it. It replaces any tabs opened while not connected (no merge)
     and is skipped under `SKIMROW_SELFTEST`.
   - **Restored tabs don't query on connect.** A Table tab is built with
-    `needs_load`; `render` → `load_restored_tab` runs it when it is the ACTIVE tab
+    `TableBrowse.needs_load`; `render` → `load_restored_tab` runs it when it is the ACTIVE tab
     (render, not `activate_tab`, because `close_tab` & co. move `active` directly).
     A Query tab gets its text back and is never auto-run (it may be a `DELETE`).
   - Saves: `mark_session_dirty` (tab open/close/activate + `InputEvent::Change` on

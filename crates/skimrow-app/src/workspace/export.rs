@@ -15,7 +15,7 @@ fn export_dir() -> PathBuf {
 /// relation, else the described edit target, else the literal `result`.
 fn export_table_name(tab: &Tab) -> String {
     let q = |s: &str| s.replace('"', "\"\"");
-    if let TabKind::Table { schema, table } = &tab.kind {
+    if let TabKind::Table { schema, table, .. } = &tab.kind {
         format!("\"{}\".\"{}\"", q(schema), q(table))
     } else if let Some(t) = &tab.edit_target {
         format!("\"{}\".\"{}\"", q(&t.schema), q(&t.table))
@@ -27,7 +27,7 @@ fn export_table_name(tab: &Tab) -> String {
 /// A filesystem-safe default file name for an exported result.
 fn export_basename(tab: &Tab) -> String {
     let raw = match &tab.kind {
-        TabKind::Table { schema, table } => format!("{schema}.{table}"),
+        TabKind::Table { schema, table, .. } => format!("{schema}.{table}"),
         _ => tab.title.clone(),
     };
     let name: String = raw
@@ -124,7 +124,7 @@ impl Workspace {
         // Build the bytes + default name while borrowing the tab, then drop the
         // borrow before touching `self.status` / spawning.
         let prepared = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| !t.headers.is_empty())
             .map(|tab| {
                 let data = match fmt {
@@ -180,7 +180,7 @@ impl Workspace {
     /// Copy the active tab's result to the clipboard as TSV (spreadsheet paste).
     pub(super) fn copy_active_tsv(&mut self, cx: &mut Context<Self>) {
         let payload = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| !t.headers.is_empty())
             .map(|t| {
                 let rows = t.edits.rows.to_vec();
@@ -212,10 +212,11 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "total", "name"], 1, cx);
-                editable_tab(ws, id, vec!["id", "total", "name"]);
-                let tab = ws.tab_mut(id).unwrap();
-                tab.edit_target.as_mut().unwrap().generated = vec!["total".into()];
-                let tab = ws.tab(id).unwrap();
+                editable_tab(ws, id, vec!["id", "total", "name"], cx);
+                ws.with_tab(id, cx, |tab| {
+                    tab.edit_target.as_mut().unwrap().generated = vec!["total".into()]
+                });
+                let tab = ws.tab(id, cx).unwrap();
                 let keep = sql_export_columns(tab);
                 assert_eq!(keep, [0, 2]);
                 let (headers, rows) = pick_columns(tab, &keep);

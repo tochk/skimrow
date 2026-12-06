@@ -158,7 +158,7 @@ impl Workspace {
         // Tabbing into the grid puts the cursor on a cell, so there's
         // something to see (and to move from).
         if let Some((id, true)) = self
-            .active_tab()
+            .active_tab(cx)
             .map(|t| (t.id, t.cursor.is_none() && t.grid_focus.is_focused(window)))
         {
             self.set_cursor(id, 0, 0, cx);

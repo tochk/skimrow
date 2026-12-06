@@ -2,29 +2,83 @@
 //! query builders (`table_query` / `apply_where`).
 
 use super::*;
-use gpui::Pixels;
+use gpui::{GpuiBorrow, Pixels};
 
 impl Workspace {
     // ---- tab management --------------------------------------------------
 
-    pub(super) fn tab(&self, id: u64) -> Option<&Tab> {
-        self.tabs.iter().find(|t| t.id == id)
+    /// Tab `id`.
+    pub(super) fn tab<'a>(&self, id: u64, cx: &'a App) -> Option<&'a Tab> {
+        self.tabs.iter().map(|t| t.read(cx)).find(|t| t.id == id)
     }
 
-    pub(super) fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.id == id)
+    /// Tab `id`, to change. The tab is notified when the borrow ends — and
+    /// the workspace with it, which observes every tab (`add_tab`).
+    pub(super) fn tab_mut<'a>(&self, id: u64, cx: &'a mut App) -> Option<GpuiBorrow<'a, Tab>> {
+        let tab = self.tab_entity(id, cx)?;
+        Some(tab.as_mut(cx))
     }
 
-    pub(super) fn active_tab(&self) -> Option<&Tab> {
-        self.active.and_then(|i| self.tabs.get(i))
+    /// Change tab `id` with `f` (`None`: no such tab), giving it back — and
+    /// `cx` — as soon as `f` is done. A plain `&mut Tab`, so `f` can borrow
+    /// its fields separately.
+    pub(super) fn with_tab<R>(
+        &self,
+        id: u64,
+        cx: &mut App,
+        f: impl FnOnce(&mut Tab) -> R,
+    ) -> Option<R> {
+        let mut tab = self.tab_mut(id, cx)?;
+        Some(f(&mut tab))
     }
 
-    pub(super) fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.active.and_then(|i| self.tabs.get_mut(i))
+    /// `with_tab` on the active tab.
+    pub(super) fn with_active_tab<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut Tab) -> R,
+    ) -> Option<R> {
+        let mut tab = self.active_tab_mut(cx)?;
+        Some(f(&mut tab))
     }
 
-    pub(super) fn active_id(&self) -> Option<u64> {
-        self.active_tab().map(|t| t.id)
+    /// Tab `id`'s entity. A task or a callback that outlives this call holds
+    /// it WEAKLY (`downgrade`): a closed tab must go away — its `TabSession`
+    /// closes its database session on drop.
+    pub(super) fn tab_entity(&self, id: u64, cx: &App) -> Option<Entity<Tab>> {
+        self.tabs.iter().find(|t| t.read(cx).id == id).cloned()
+    }
+
+    pub(super) fn active_tab<'a>(&self, cx: &'a App) -> Option<&'a Tab> {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .map(|t| t.read(cx))
+    }
+
+    pub(super) fn active_tab_mut<'a>(&self, cx: &'a mut App) -> Option<GpuiBorrow<'a, Tab>> {
+        let tab = self.active.and_then(|i| self.tabs.get(i))?.clone();
+        Some(tab.as_mut(cx))
+    }
+
+    pub(super) fn active_id(&self, cx: &App) -> Option<u64> {
+        self.active_tab(cx).map(|t| t.id)
+    }
+
+    /// Every tab, in strip order.
+    pub(super) fn all_tabs<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Tab> + 'a {
+        self.tabs.iter().map(move |t| t.read(cx))
+    }
+
+    /// Put `tab` last in the strip, as an entity the workspace observes (a
+    /// change to it redraws the window), and tell its grid which tab it draws.
+    pub(super) fn add_tab(&mut self, tab: Tab, cx: &mut Context<Self>) -> Entity<Tab> {
+        let entity = cx.new(|_| tab);
+        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        let table = entity.read(cx).table.clone();
+        let (weak, cell_input) = (entity.downgrade(), self.cell_input.clone());
+        table.update(cx, |ts, _| ts.delegate_mut().attach(weak, cell_input));
+        self.tabs.push(entity.clone());
+        entity
     }
 
     /// Make tab `idx` active: stage any in-flight cell edit (leaving a cell any
@@ -38,8 +92,8 @@ impl Workspace {
         self.active = Some(idx);
         // Auto-reveal: a Table tab selects + scrolls to its node in the sidebar.
         // A File tab, its file in the Files view.
-        match &self.tabs[idx].kind {
-            TabKind::Table { schema, table } => {
+        match &self.tabs[idx].read(cx).kind {
+            TabKind::Table { schema, table, .. } => {
                 let (s, t) = (schema.clone(), table.clone());
                 self.reveal_relation(&s, &t, cx);
             }
@@ -57,13 +111,10 @@ impl Workspace {
     /// Focus the active tab's text input: the SQL editor, or the WHERE filter on
     /// a Table tab (whose generated editor is hidden).
     pub(super) fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
-        let focus = match tab.kind {
-            TabKind::Table { .. } => tab.where_input.clone(),
-            _ => tab.editor.clone(),
-        };
+        let focus = tab.main_input().clone();
         // Focusing a gpui-component input touches the window's `Root` layer, which
         // only exists under a real app (not in headless `#[gpui::test]` windows).
         if window.root::<gpui_component::Root>().flatten().is_some() {
@@ -107,13 +158,12 @@ impl Workspace {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let n = session::next_query_n(
-            self.tabs
-                .iter()
-                .filter(|t| matches!(t.kind, TabKind::Query))
+            self.all_tabs(cx)
+                .filter(|t| matches!(t.kind, TabKind::Query(_)))
                 .map(|t| t.title.as_str()),
         );
         let tab = Tab::query(id, n, self.lsp_slot.clone(), window, cx);
-        self.tabs.push(tab);
+        self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
 
@@ -125,16 +175,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(idx) = self.tabs.iter().position(
-            |t| matches!(&t.kind, TabKind::Table { schema: s, table: tt } if *s == schema && *tt == table),
-        ) {
+        let found = self.all_tabs(cx).position(
+            |t| matches!(&t.kind, TabKind::Table { schema: s, table: tt, .. } if *s == schema && *tt == table),
+        );
+        if let Some(idx) = found {
             self.activate_tab(idx, window, cx);
             return;
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = Tab::table(id, schema, table, self.lsp_slot.clone(), window, cx);
-        self.tabs.push(tab);
+        self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
         self.apply_where(id, cx);
     }
@@ -148,51 +199,60 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        let (Some(conn), Some(tab)) = (self.conn, self.tab(tab_id)) else {
+        let (Some(conn), Some(tab)) = (self.conn, self.tab(tab_id, cx)) else {
             return then(self, cx);
         };
-        let TabKind::Table { schema, table } = &tab.kind else {
+        let TabKind::Table {
+            schema,
+            table,
+            browse,
+        } = &tab.kind
+        else {
             return then(self, cx);
         };
-        if tab.table_pk.is_some() {
+        if browse.pk.is_some() {
             return then(self, cx);
         }
         let (schema, table) = (schema.clone(), table.clone());
-        let Some(gen) = self.begin_run(tab_id, Busy::LoadingTable) else {
+        let Some(gen) = self.begin_run(tab_id, Busy::LoadingTable, cx) else {
             return;
         };
         let db = self.db.clone();
         let fut = async move { db.primary_key(conn, schema, table).await };
         self.spawn_db(cx, fut, move |this, pk, cx| {
-            let Some(tab) = this.current_run(tab_id, gen) else {
+            let Some(since) = this.with_run(tab_id, gen, cx, |tab| {
+                tab.running = false;
+                if let Some(browse) = tab.browse_mut() {
+                    browse.pk = Some(pk.unwrap_or_default());
+                }
+                tab.busy_since
+            }) else {
                 return;
             };
-            tab.running = false;
-            tab.table_pk = Some(pk.unwrap_or_default());
-            let since = tab.busy_since;
             this.chain_run(tab_id, since, cx, then);
             // Still the table's first load, as far as the loader says.
-            if let Some(tab) = this.tab_mut(tab_id).filter(|t| t.running) {
-                tab.busy = Busy::LoadingTable;
-            }
+            this.with_tab(tab_id, cx, |tab| {
+                if tab.running {
+                    tab.busy = Busy::LoadingTable;
+                }
+            });
         });
         cx.notify();
     }
 
     /// Focus the singleton scratch tab, opening it if absent.
     pub(super) fn focus_scratch_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.kind, TabKind::Scratch))
-        {
+        let found = self
+            .all_tabs(cx)
+            .position(|t| matches!(t.kind, TabKind::Scratch(_)));
+        if let Some(idx) = found {
             self.activate_tab(idx, window, cx);
             return;
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = Tab::scratch(id, self.conn_key.clone(), self.lsp_slot.clone(), window, cx);
-        self.tabs.push(tab);
+        self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
 
@@ -203,12 +263,11 @@ impl Workspace {
 
     /// Keep only `id` (tab-strip context menu "Close Others").
     pub(super) fn close_other_tabs(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.tabs.iter().any(|t| t.id == id) {
+        if !self.all_tabs(cx).any(|t| t.id == id) {
             return;
         }
         let others = self
-            .tabs
-            .iter()
+            .all_tabs(cx)
             .map(|t| t.id)
             .filter(|&t| t != id)
             .collect();
@@ -217,16 +276,16 @@ impl Workspace {
 
     /// Drop every tab after `id` (tab-strip context menu "Close to the Right").
     pub(super) fn close_tabs_right(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+        let Some(idx) = self.all_tabs(cx).position(|t| t.id == id) else {
             return;
         };
-        let right = self.tabs[idx + 1..].iter().map(|t| t.id).collect();
+        let right = self.tabs[idx + 1..].iter().map(|t| t.read(cx).id).collect();
         self.close_tabs(right, cx);
     }
 
     /// Drop every tab (tab-strip context menu "Close All").
     pub(super) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
-        let all = self.tabs.iter().map(|t| t.id).collect();
+        let all = self.all_tabs(cx).map(|t| t.id).collect();
         self.close_tabs(all, cx);
     }
 
@@ -235,8 +294,7 @@ impl Workspace {
     /// then closes them, or not).
     fn close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
         if ids.is_empty()
-            || self.ask_discard(&ids, discard::AfterDiscard::Close(ids.clone()), cx)
-            || self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
+            || self.ask_before_closing(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
         {
             return;
         }
@@ -247,24 +305,23 @@ impl Workspace {
     /// kept; else the first kept one at or after its place takes over (the
     /// neighbour sliding into the slot), else the last kept one.
     pub(super) fn remove_tabs(&mut self, ids: &[u64], cx: &mut Context<Self>) {
-        if !self.tabs.iter().any(|t| ids.contains(&t.id)) {
+        if !self.all_tabs(cx).any(|t| ids.contains(&t.id)) {
             return;
         }
         let active = self.active.unwrap_or(0);
         let next = self
-            .tabs
-            .iter()
+            .all_tabs(cx)
             .enumerate()
             .filter(|(_, t)| !ids.contains(&t.id))
             .find(|&(i, _)| i >= active)
             .map(|(_, t)| t.id);
-        self.tabs.retain(|t| !ids.contains(&t.id));
+        self.tabs.retain(|t| !ids.contains(&t.read(cx).id));
         self.active = match next {
-            Some(id) => self.tabs.iter().position(|t| t.id == id),
+            Some(id) => self.all_tabs(cx).position(|t| t.id == id),
             None => self.tabs.len().checked_sub(1),
         };
         // A closed file's directory may not need watching any more.
-        self.sync_watches();
+        self.sync_watches(cx);
         self.mark_session_dirty(cx);
         cx.notify();
     }
@@ -278,12 +335,15 @@ impl Workspace {
         height: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_mut(tab_id) else {
-            return;
-        };
         let split = editor_split_at(y, height);
-        if (tab.editor_split - split).abs() > f32::EPSILON {
-            tab.editor_split = split;
+        let moved = self.with_tab(tab_id, cx, |tab| match tab.pane_mut() {
+            Some(pane) if (pane.split - split).abs() > f32::EPSILON => {
+                pane.split = split;
+                true
+            }
+            _ => false,
+        });
+        if moved == Some(true) {
             cx.notify();
         }
     }
@@ -297,12 +357,13 @@ impl Workspace {
         height: Pixels,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_mut(tab_id) else {
-            return;
-        };
         let split = editor_split_at(y, height);
-        if (tab.value_split - split).abs() > f32::EPSILON {
+        let moved = self.with_tab(tab_id, cx, |tab| {
+            let moved = (tab.value_split - split).abs() > f32::EPSILON;
             tab.value_split = split;
+            moved
+        });
+        if moved == Some(true) {
             self.reveal_value_row(tab_id, cx);
             cx.notify();
         }
@@ -318,17 +379,22 @@ impl Workspace {
     }
 
     fn table_sql(&self, tab_id: u64, cx: &App) -> Option<TableSql> {
-        let tab = self.tab(tab_id)?;
-        let TabKind::Table { schema, table } = &tab.kind else {
+        let tab = self.tab(tab_id, cx)?;
+        let TabKind::Table {
+            schema,
+            table,
+            browse,
+        } = &tab.kind
+        else {
             return None;
         };
-        let w = tab.where_input.read(cx).value();
-        let o = tab.order_input.read(cx).value();
-        let l = tab.limit_input.read(cx).value();
+        let w = browse.where_input.read(cx).value();
+        let o = browse.order_input.read(cx).value();
+        let l = browse.limit_input.read(cx).value();
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let relation = format!("{}.{}", quote(schema), quote(table));
-        let pk_order = tab
-            .table_pk
+        let pk_order = browse
+            .pk
             .iter()
             .flatten()
             .map(|c| quote(c))
@@ -340,8 +406,8 @@ impl Workspace {
             o.trim(),
             &pk_order,
             l.trim(),
-            tab.page,
-            tab.total_rows,
+            browse.page,
+            browse.total_rows,
         ))
     }
 
@@ -350,7 +416,7 @@ impl Workspace {
     /// (a page read from the far end). `(0, false)` unless it is a Table
     /// tab's page.
     pub(super) fn table_page_of(&self, tab_id: u64, sql: &str, cx: &App) -> (usize, bool) {
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             return (0, false);
         };
         match self.table_sql(tab_id, cx) {
@@ -401,8 +467,8 @@ impl Workspace {
         .into_iter()
         .find_map(|(start, clause)| start.filter(|&s| at >= s).map(|s| (s, clause)))?;
         let len = self
-            .tab(tab_id)?
-            .clause_input(clause)
+            .tab(tab_id, cx)?
+            .clause_input(clause)?
             .read(cx)
             .value()
             .chars()
@@ -420,15 +486,17 @@ impl Workspace {
             return;
         }
         if !matches!(
-            self.tab(tab_id).map(|t| &t.kind),
+            self.tab(tab_id, cx).map(|t| &t.kind),
             Some(TabKind::Table { .. })
         ) {
             return;
         }
-        if let Some(tab) = self.tab_mut(tab_id) {
+        if let Some(mut tab) = self.tab_mut(tab_id, cx) {
             tab.sort_state = None;
-            tab.page = 0;
-            tab.total_rows = None;
+            if let Some(browse) = tab.browse_mut() {
+                browse.page = 0;
+                browse.total_rows = None;
+            }
         }
         self.with_table_pk(tab_id, cx, move |this, cx| {
             let sql = this.table_query(tab_id, cx);
@@ -449,7 +517,7 @@ const SPLIT_MIN_PANE: Pixels = px(60.);
 pub(super) fn editor_split_at(y: Pixels, height: Pixels) -> f32 {
     let room = height - SPLIT_HANDLE_H;
     if room < SPLIT_MIN_PANE * 2. {
-        return grid::EDITOR_SPLIT;
+        return tab::EDITOR_SPLIT;
     }
     let editor = (y - SPLIT_HANDLE_H / 2.).clamp(SPLIT_MIN_PANE, room - SPLIT_MIN_PANE);
     editor / room
@@ -464,12 +532,15 @@ pub(super) fn page_size(limit: &str) -> Option<usize> {
 /// running, and without a LIMIT (no pages). Over staged edits a page turn
 /// asks first (it re-reads the rows, which drops them: `discard.rs`).
 pub(super) fn page_moves(tab: &Tab, cx: &App) -> (bool, bool) {
-    let size = page_size(&tab.limit_input.read(cx).value());
+    let Some(browse) = tab.browse() else {
+        return (false, false);
+    };
+    let size = page_size(&browse.limit_input.read(cx).value());
     let loaded = tab.edits.rows.loaded_len();
     let idle = size.is_some() && !tab.running;
-    let back = idle && tab.page > 0;
+    let back = idle && browse.page > 0;
     let more = idle
-        && match tab.total_rows {
+        && match browse.total_rows {
             Some(total) => tab.first_row + loaded < total,
             None => size.is_some_and(|n| loaded >= n),
         };
@@ -589,31 +660,63 @@ mod tests {
         assert_eq!(editor_split_at(px(0.), h), 0.1);
         assert_eq!(editor_split_at(px(9999.), h), 0.9);
         // …and with no room for both, it's an even split.
-        assert_eq!(editor_split_at(px(30.), px(100.)), grid::EDITOR_SPLIT);
+        assert_eq!(editor_split_at(px(30.), px(100.)), tab::EDITOR_SPLIT);
     }
 
     /// With the ORDER BY box empty, rows come in primary-key order (so an
     /// UPDATE doesn't move them between pages); a typed order wins, and errors
     /// in the fallback aren't pinned on the empty box. Far pages read from the
     /// end reverse it like any other order.
+    /// A closed tab is let go: its database session closes with it (which
+    /// rolls back a transaction it left open). Tabs are entities — nothing may
+    /// keep one alive past its close.
+    #[gpui::test]
+    fn closing_a_tab_closes_its_session(cx: &mut TestAppContext) {
+        let (window, mut unserved) = unserved_workspace(cx);
+        let id = window
+            .update(cx, |ws, window, cx| {
+                ws.conn = Some(1);
+                let id = seed_query_tab(ws, window, cx);
+                ws.tab_mut(id, cx).unwrap().base_sql = Some("SELECT 1".into());
+                ws.reload_data(id, cx);
+                assert!(ws.tab(id, cx).unwrap().running, "it holds a session now");
+                ws.close_tab(id, cx);
+                assert!(ws.tab(id, cx).is_none());
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unserved.closed_sessions(),
+            vec![skimrow_db::Session::new(1, id)]
+        );
+    }
+
     #[gpui::test]
     fn empty_order_falls_back_to_the_primary_key(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "pairs".into(), window, cx);
-                let id = ws.active_id().unwrap();
+                let id = ws.active_id(cx).unwrap();
                 let base = "SELECT * FROM \"public\".\"pairs\"";
                 // Not looked up yet (no connection): no order at all.
                 assert_eq!(ws.table_query(id, cx), format!("{base} LIMIT 500"));
 
-                ws.tab_mut(id).unwrap().table_pk = Some(vec!["c".into(), "a\"b".into()]);
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().pk =
+                    Some(vec!["c".into(), "a\"b".into()]);
                 let sql = ws.table_query(id, cx);
                 assert_eq!(sql, format!(r#"{base} ORDER BY "c", "a""b" LIMIT 500"#));
                 let pos = sql.find("ORDER BY").unwrap() as u32 + 12;
                 assert_eq!(ws.clause_at(id, &sql, pos, cx), None);
 
-                let order = ws.tab(id).unwrap().order_input.clone();
+                let order = ws
+                    .tab(id, cx)
+                    .unwrap()
+                    .browse()
+                    .unwrap()
+                    .order_input
+                    .clone();
                 order.update(cx, |i, cx| i.set_value("name DESC", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -623,9 +726,9 @@ mod tests {
 
                 // Last of 3 pages of 500: read backwards from the end.
                 {
-                    let tab = ws.tab_mut(id).unwrap();
-                    tab.page = 2;
-                    tab.total_rows = Some(1200);
+                    let mut tab = ws.tab_mut(id, cx).unwrap();
+                    tab.browse_mut().unwrap().page = 2;
+                    tab.browse_mut().unwrap().total_rows = Some(1200);
                 }
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -633,8 +736,8 @@ mod tests {
                 );
 
                 // A view: no key, no order.
-                ws.tab_mut(id).unwrap().table_pk = Some(vec![]);
-                ws.tab_mut(id).unwrap().page = 0;
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().pk = Some(vec![]);
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().page = 0;
                 assert_eq!(ws.table_query(id, cx), format!("{base} LIMIT 500"));
             })
             .unwrap();
@@ -646,8 +749,14 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
-                let input = ws.tab(id).unwrap().where_input.clone();
+                let id = ws.active_id(cx).unwrap();
+                let input = ws
+                    .tab(id, cx)
+                    .unwrap()
+                    .browse()
+                    .unwrap()
+                    .where_input
+                    .clone();
                 input.update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -670,14 +779,20 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
+                let id = ws.active_id(cx).unwrap();
                 let base = "SELECT * FROM \"public\".\"users\"";
-                let limit = ws.tab(id).unwrap().limit_input.clone();
+                let limit = ws
+                    .tab(id, cx)
+                    .unwrap()
+                    .browse()
+                    .unwrap()
+                    .limit_input
+                    .clone();
                 limit.update(cx, |i, cx| i.set_value("50", window, cx));
 
                 ws.go_page(id, PageMove::Next, cx);
                 ws.go_page(id, PageMove::Next, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 2);
+                assert_eq!(ws.tab(id, cx).unwrap().page(), 2);
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} LIMIT 50 OFFSET 100")
@@ -686,16 +801,16 @@ mod tests {
                 assert_eq!(ws.table_query(id, cx), format!("{base} LIMIT 50 OFFSET 50"));
                 // Refresh stays on the page.
                 ws.reload_data(id, cx);
-                let shown = ws.tab(id).unwrap().base_sql.clone().unwrap();
+                let shown = ws.tab(id, cx).unwrap().base_sql.clone().unwrap();
                 assert!(shown.ends_with("OFFSET 50"), "{shown}");
 
                 ws.go_page(id, PageMove::First, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
+                assert_eq!(ws.tab(id, cx).unwrap().page(), 0);
                 // Last page: from the counted total (counting needs a connection,
                 // so without one nothing moves).
                 ws.go_page(id, PageMove::Last, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
-                ws.tab_mut(id).unwrap().total_rows = Some(120);
+                assert_eq!(ws.tab(id, cx).unwrap().page(), 0);
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().total_rows = Some(120);
                 ws.go_page(id, PageMove::Last, cx);
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -703,13 +818,16 @@ mod tests {
                 );
 
                 // Applying the boxes starts over: first page, total forgotten.
-                ws.tab(id)
+                ws.tab(id, cx)
+                    .unwrap()
+                    .browse()
                     .unwrap()
                     .where_input
+                    .clone()
                     .update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 ws.apply_where(id, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
-                assert_eq!(ws.tab(id).unwrap().total_rows, None);
+                assert_eq!(ws.tab(id, cx).unwrap().page(), 0);
+                assert_eq!(ws.tab(id, cx).unwrap().browse().unwrap().total_rows, None);
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} WHERE id > 5 LIMIT 50")
@@ -719,19 +837,22 @@ mod tests {
                     ws.table_count_query(id, cx).unwrap(),
                     "SELECT count(*) FROM \"public\".\"users\" WHERE id > 5"
                 );
-                ws.tab(id)
+                ws.tab(id, cx)
+                    .unwrap()
+                    .browse()
                     .unwrap()
                     .where_input
+                    .clone()
                     .update(cx, |i, cx| i.set_value("", window, cx));
 
                 ws.go_page(id, PageMove::Next, cx);
-                ws.tab_mut(id).unwrap().headers = vec!["id".into()];
+                ws.tab_mut(id, cx).unwrap().headers = vec!["id".into()];
                 ws.toggle_sort(id, 0, window, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
+                assert_eq!(ws.tab(id, cx).unwrap().page(), 0);
 
                 // No LIMIT: every row, and nothing to page by.
                 limit.update(cx, |i, cx| i.set_value("", window, cx));
-                ws.tab_mut(id).unwrap().page = 3;
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().page = 3;
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} ORDER BY \"id\" ASC")
@@ -753,25 +874,28 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
-                ws.tab(id)
+                let id = ws.active_id(cx).unwrap();
+                ws.tab(id, cx)
+                    .unwrap()
+                    .browse()
                     .unwrap()
                     .limit_input
+                    .clone()
                     .update(cx, |i, cx| i.set_value("50", window, cx));
                 seed_rows(ws, id, vec!["id"], 50, cx);
-                let page = |ws: &Workspace| ws.tab(id).unwrap().page;
+                let page = |ws: &Workspace, cx: &App| ws.tab(id, cx).unwrap().page();
 
                 ws.page_key(PageMove::Prev, cx);
                 ws.page_key(PageMove::First, cx);
-                assert_eq!(page(ws), 0);
+                assert_eq!(page(ws, cx), 0);
                 // A full page loaded: there may be more.
                 ws.page_key(PageMove::Next, cx);
-                assert_eq!(page(ws), 1);
+                assert_eq!(page(ws, cx), 1);
                 ws.page_key(PageMove::Prev, cx);
-                assert_eq!(page(ws), 0);
+                assert_eq!(page(ws, cx), 0);
 
                 // Over staged edits it asks; confirmed, the page turns.
-                ws.tab_mut(id)
+                ws.tab_mut(id, cx)
                     .unwrap()
                     .edits
                     .restore_pending(vec![RowEdit::Delete {
@@ -779,19 +903,20 @@ mod tests {
                     }]);
                 ws.page_key(PageMove::Next, cx);
                 assert!(ws.is_modal(Modal::ConfirmDiscard));
-                assert_eq!(page(ws), 0);
+                assert_eq!(page(ws, cx), 0);
                 ws.confirm_discard(window, cx);
-                assert_eq!(page(ws), 1);
-                assert!(!ws.tab(id).unwrap().edits.has_changes());
+                assert_eq!(page(ws, cx), 1);
+                assert!(!ws.tab(id, cx).unwrap().edits.has_changes());
                 ws.page_key(PageMove::Prev, cx);
-                assert_eq!(page(ws), 0);
+                assert_eq!(page(ws, cx), 0);
 
                 // Counted, and these are the last rows: no further.
-                let tab = ws.tab_mut(id).unwrap();
-                tab.total_rows = Some(50);
+                ws.with_tab(id, cx, |tab| {
+                    tab.browse_mut().unwrap().total_rows = Some(50)
+                });
                 ws.page_key(PageMove::Next, cx);
                 ws.page_key(PageMove::Last, cx);
-                assert_eq!(page(ws), 0);
+                assert_eq!(page(ws, cx), 0);
             })
             .unwrap();
     }
@@ -804,13 +929,12 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
+                let id = ws.active_id(cx).unwrap();
                 let base = "SELECT * FROM \"public\".\"users\"";
-                let tab = ws.tab(id).unwrap();
-                tab.limit_input
-                    .update(cx, |i, cx| i.set_value("50", window, cx));
-                tab.order_input
-                    .update(cx, |i, cx| i.set_value("id", window, cx));
+                let browse = ws.tab(id, cx).unwrap().browse().unwrap();
+                let (limit, order) = (browse.limit_input.clone(), browse.order_input.clone());
+                limit.update(cx, |i, cx| i.set_value("50", window, cx));
+                order.update(cx, |i, cx| i.set_value("id", window, cx));
                 let page = |ws: &Workspace, cx: &App| {
                     let sql = ws.table_query(id, cx);
                     let at = ws.table_page_of(id, &sql, cx);
@@ -827,7 +951,7 @@ mod tests {
                     )
                 );
 
-                ws.tab_mut(id).unwrap().total_rows = Some(120);
+                ws.tab_mut(id, cx).unwrap().browse_mut().unwrap().total_rows = Some(120);
                 ws.go_page(id, PageMove::Last, cx);
                 assert_eq!(
                     page(ws, cx),
@@ -848,17 +972,18 @@ mod tests {
                 );
 
                 // An ORDER BY that can't be flipped, or none: forward.
-                let tab = ws.tab_mut(id).unwrap();
-                tab.page = 2;
-                tab.order_input
-                    .update(cx, |i, cx| i.set_value("id USING <", window, cx));
+                ws.with_tab(id, cx, |tab| tab.browse_mut().unwrap().page = 2);
+                order.update(cx, |i, cx| i.set_value("id USING <", window, cx));
                 assert_eq!(
                     page(ws, cx).0,
                     format!("{base} ORDER BY id USING < LIMIT 50 OFFSET 100")
                 );
-                ws.tab(id)
+                ws.tab(id, cx)
+                    .unwrap()
+                    .browse()
                     .unwrap()
                     .order_input
+                    .clone()
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 assert_eq!(
                     page(ws, cx),
@@ -876,9 +1001,12 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
-                let tab = ws.tab(id).unwrap();
-                let (filter, limit) = (tab.where_input.clone(), tab.limit_input.clone());
+                let id = ws.active_id(cx).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
+                let (filter, limit) = (
+                    tab.browse().unwrap().where_input.clone(),
+                    tab.browse().unwrap().limit_input.clone(),
+                );
                 filter.update(cx, |i, cx| i.set_value("id >", window, cx));
                 limit.update(cx, |i, cx| i.set_value("ten", window, cx));
                 let sql = ws.table_query(id, cx);
@@ -900,11 +1028,11 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let id = ws.active_id().unwrap();
-                ws.tab_mut(id).unwrap().headers = vec!["id".into(), "name".into()];
-                ws.tab(id)
+                let id = ws.active_id(cx).unwrap();
+                ws.tab_mut(id, cx).unwrap().headers = vec!["id".into(), "name".into()];
+                ws.tab(id, cx)
                     .unwrap()
-                    .where_input
+                    .browse().unwrap().where_input.clone()
                     .update(cx, |i, cx| i.set_value("id > 5", window, cx));
 
                 ws.toggle_sort(id, 1, window, cx);
@@ -925,9 +1053,9 @@ mod tests {
                 );
 
                 // A hand-typed clause is used verbatim.
-                ws.tab(id)
+                ws.tab(id, cx)
                     .unwrap()
-                    .order_input
+                    .browse().unwrap().order_input.clone()
                     .update(cx, |i, cx| i.set_value("name DESC NULLS LAST", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -946,8 +1074,8 @@ mod tests {
                 ws.open_query_tab(window, cx);
                 ws.open_query_tab(window, cx);
                 assert_eq!(ws.tabs.len(), 2);
-                assert_eq!(ws.tabs[0].title, "Query 1");
-                assert_eq!(ws.tabs[1].title, "Query 2");
+                assert_eq!(ws.tabs[0].read(cx).title, "Query 1");
+                assert_eq!(ws.tabs[1].read(cx).title, "Query 2");
                 assert_eq!(ws.active, Some(1));
             })
             .unwrap();
@@ -976,7 +1104,7 @@ mod tests {
                 seed_query_tab(ws, window, cx);
                 ws.close_other_tabs(mid, cx);
                 assert_eq!(ws.tabs.len(), 1);
-                assert_eq!(ws.tabs[0].id, mid);
+                assert_eq!(ws.tabs[0].read(cx).id, mid);
                 assert_eq!(ws.active, Some(0));
             })
             .unwrap();
@@ -1035,9 +1163,8 @@ mod tests {
                 ws.focus_scratch_tab(window, cx);
                 ws.focus_scratch_tab(window, cx);
                 let n = ws
-                    .tabs
-                    .iter()
-                    .filter(|t| matches!(t.kind, TabKind::Scratch))
+                    .all_tabs(cx)
+                    .filter(|t| matches!(t.kind, TabKind::Scratch(_)))
                     .count();
                 assert_eq!(n, 1);
             })
@@ -1052,32 +1179,34 @@ mod tests {
                 // Open table A and select a row (both the widget's own highlight
                 // and our `current_row`).
                 ws.open_table_tab("public".into(), "aaa".into(), window, cx);
-                let a = ws.active_id().unwrap();
-                let a_table = ws.tab(a).unwrap().table.clone();
+                let a = ws.active_id(cx).unwrap();
+                let a_table = ws.tab(a, cx).unwrap().table.clone();
                 seed_rows(ws, a, vec!["id"], 5, cx);
                 a_table.update(cx, |ts, cx| ts.set_selected_row(4, cx));
                 ws.set_cursor(a, 4, 0, cx);
-                assert_eq!(ws.tab(a).unwrap().current_row, Some(4));
+                assert_eq!(ws.tab(a, cx).unwrap().current_row, Some(4));
 
                 // Open table B: a brand-new tab with its own (empty) selection.
                 ws.open_table_tab("public".into(), "bbb".into(), window, cx);
-                let b = ws.active_id().unwrap();
+                let b = ws.active_id(cx).unwrap();
                 assert_ne!(a, b);
-                assert_eq!(ws.tab(b).unwrap().current_row, None);
-                assert_eq!(ws.tab(b).unwrap().table.read(cx).selected_row(), None);
+                assert_eq!(ws.tab(b, cx).unwrap().current_row, None);
+                assert_eq!(ws.tab(b, cx).unwrap().table.read(cx).selected_row(), None);
 
                 // Switch back to A: its selection is intact (tabs keep their state).
-                let a_idx = ws.tabs.iter().position(|t| t.id == a).unwrap();
+                let a_idx = ws.all_tabs(cx).position(|t| t.id == a).unwrap();
                 ws.activate_tab(a_idx, window, cx);
-                assert_eq!(ws.tab(a).unwrap().current_row, Some(4));
-                assert_eq!(ws.tab(a).unwrap().table.read(cx).selected_row(), Some(4));
+                assert_eq!(ws.tab(a, cx).unwrap().current_row, Some(4));
+                assert_eq!(
+                    ws.tab(a, cx).unwrap().table.read(cx).selected_row(),
+                    Some(4)
+                );
 
                 // Re-opening A's table focuses the SAME tab (focus-if-open, no dup).
                 ws.open_table_tab("public".into(), "aaa".into(), window, cx);
-                assert_eq!(ws.active_id(), Some(a));
+                assert_eq!(ws.active_id(cx), Some(a));
                 let n = ws
-                    .tabs
-                    .iter()
+                    .all_tabs(cx)
                     .filter(|t| matches!(&t.kind, TabKind::Table { table, .. } if table == "aaa"))
                     .count();
                 assert_eq!(n, 1);

@@ -49,6 +49,7 @@ mod select;
 mod session;
 mod settings;
 mod staged;
+mod tab;
 mod tabs;
 mod tree;
 mod undo;
@@ -60,7 +61,6 @@ use autoscroll::AutoScroll;
 use colors::{palette, Colors};
 use conn::ConnForm;
 use files::{FileTree, SidebarView};
-use grid::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 pub use keynav::bind_nav_keys;
 use keynav::*;
 pub(crate) use keynav::{ctrl_and_cmd, primary};
@@ -69,6 +69,7 @@ use menu::MenuBar;
 use modal::{Modal, ModalFocus};
 use query::QueryLog;
 use settings::SettingsPage;
+use tab::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 use tree::{NodeMeta, SchemaTree};
 pub use update::init_updates;
 use update::UpdateState;
@@ -193,7 +194,7 @@ pub struct Workspace {
     unsaved: Option<files::Unsaved>,
 
     /// Open center tabs and the index of the active one (None = welcome pane).
-    tabs: Vec<Tab>,
+    tabs: Vec<Entity<Tab>>,
     active: Option<usize>,
     /// Monotonic id source for tabs + the "Query N" counter.
     next_tab_id: u64,
@@ -364,7 +365,7 @@ impl Workspace {
             |this, _input, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { .. } => this.commit_and_advance(cx),
                 // Not when the edit just moved on to the value pane.
-                InputEvent::Blur if !this.active_tab().is_some_and(|t| t.editing_multi) => {
+                InputEvent::Blur if !this.active_tab(cx).is_some_and(|t| t.editing_multi) => {
                     this.commit_cell_edit(cx)
                 }
                 _ => {}
@@ -380,7 +381,7 @@ impl Workspace {
                 secondary: true, ..
             } = event
             {
-                this.pending_grid_focus |= this.active_tab().is_some_and(|t| t.editing.is_some());
+                this.pending_grid_focus |= this.active_tab(cx).is_some_and(|t| t.editing.is_some());
                 this.commit_cell_edit(cx);
             }
         })
@@ -623,13 +624,13 @@ impl Workspace {
     }
 
     /// Whether anything shows a loader with an elapsed counter.
-    fn waiting(&self) -> bool {
-        self.connecting.is_some() || self.tabs.iter().any(|t| t.running)
+    fn waiting(&self, cx: &App) -> bool {
+        self.connecting.is_some() || self.all_tabs(cx).any(|t| t.running)
     }
 
     /// Repaint once a second while `waiting` (see `wait_ticker`).
     pub(super) fn tick_wait_labels(&mut self, cx: &mut Context<Self>) {
-        if self.wait_ticker || !self.waiting() {
+        if self.wait_ticker || !self.waiting(cx) {
             return;
         }
         self.wait_ticker = true;
@@ -639,7 +640,7 @@ impl Workspace {
                 .await;
             let go_on = this
                 .update(cx, |this, cx| {
-                    let waiting = this.waiting();
+                    let waiting = this.waiting(cx);
                     this.wait_ticker = waiting;
                     if waiting {
                         cx.notify();
@@ -709,7 +710,7 @@ impl Workspace {
             PaletteCmd::Undo => self.undo_active(false, cx),
             PaletteCmd::Redo => self.undo_active(true, cx),
             PaletteCmd::DuplicateRow => {
-                if let Some(id) = self.active_id() {
+                if let Some(id) = self.active_id(cx) {
                     self.duplicate_row(id, cx)
                 }
             }

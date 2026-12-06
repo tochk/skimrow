@@ -83,7 +83,7 @@ UI-framework behaviour that fails silently or only at runtime, and the fixes in 
   Linux, so it looked Windows-only. gpui lays out in DEVICE pixels (`taffy.rs` multiplies by
   `scale_factor`). Now `view.rs::editor_split` builds the split from flex WEIGHTS
   (`weighted`/`fill`: grow = share, basis 0, min 0) — no percentages — with our own drag
-  handle (`EditorSplitDrag`, `Tab.editor_split`, default `grid::EDITOR_SPLIT` = half;
+  handle (`EditorSplitDrag`, `EditorPane.split`, default `tab::EDITOR_SPLIT` = half;
   `tabs::editor_split_at` clamps panes to 60px; double-click = half again). The results pane
   is there only while `Tab::has_output` (rows, plan, error, messages or a run's loader);
   otherwise the editor fills the tab (the user's ask) — see "Query / Scratch results" in `tabs-and-results.md`.
