@@ -2,15 +2,30 @@
 
 The grid widget as we use it, the cell cursor and row selection, and staged edits (Apply, undo). Part of the agent notes — see `AGENTS.md`.
 
+- **Rows + staged changes = `Tab.edits: StagedEdits`** (`workspace/staged.rs`, no gpui in
+  it: its tests are plain `#[test]`s). `GridRows` = the rows as LOADED (an `Rc`, never
+  changed) + an overlay of the cells edits changed + the rows added after the loaded ones.
+  Cloning one is three refcounts: the grid delegate (`ResultDelegate.rows`, handed over by
+  `refresh_table` after an edit, `set` for a new result) and every undo step hold their own
+  copy without copying the result, and a change copies only the overlay (`Rc::make_mut`).
+  The blue cell marks ARE the overlay's changed cells (no separate set to keep in step).
+  `GridRows` compares the loaded rows by IDENTITY — undo compares whole states after every
+  action. `StagedEdits` adds `pending` (the `RowEdit`s), the loaded rows staged for
+  deletion and the new-row flag; its operations — `set_cell`, `open_new_row`,
+  `save_new_row`, `duplicate`, `remove_row(s)`, `take_pending` / `restore_pending` /
+  `commit` / `discard` — keep them in step, and take an `EditCtx` (the target + `edit_cols`).
+  `edit.rs`'s `Workspace` methods wrap them with the cursor, the status line and the grid
+  refresh. Read cells with `tab.edits.rows.cell(row, col)`; export copies the rows out once
+  (`to_vec`).
 - Inline editing couples the table delegate to the workspace: `ResultDelegate`
   holds `WeakEntity<Workspace>`, reads editing state in `render_td`, and calls back
-  via `weak.update(...)`. Edits accumulate in `pending: Vec<RowEdit>` (optimistically
+  via `weak.update(...)`. Edits accumulate in `Tab.edits` (optimistically
   shown in the grid, + a blue "N changes staged" toolbar badge). **Apply** = the green ✓
   next to Run / Ctrl+S / the badge → `edit.rs::request_apply`: stages the cell being typed,
   then opens `Modal::ConfirmApply(tab)` listing `pending_statements` (`skimrow_db::edit_statements`
   — the statements WITHOUT their wrapping; the batch runs atomically via `apply_edits`).
   **What the batch is** (`skimrow-db/src/edit.rs`): staged edits address a loaded row by
-  its primary key AS LOADED (`row_pk` reads `orig_rows`), and `edit_statements` merges each
+  its primary key AS LOADED (`StagedEdits::row_key` reads the loaded rows), and `edit_statements` merges each
   row's UPDATEs into one (at its first one's place) and drops the UPDATEs of a row that is
   also deleted — so editing a key cell back finds its UPDATE, and a changed key can't
   strand the row's other edits. It runs as `BEGIN … COMMIT`, or — when the tab's session
@@ -54,18 +69,18 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   each cell's LEFT edge, skipped for column 0, added in `render_th` and all three
   `render_td` branches (before the dirty gutter, so that paints over it). Left edge,
   not right: the widget pads the header's inner flex on the right (`offset_pr`), so a
-  right-edge rule would sit 8px off from the body's. `edited_cells:
-  HashSet<(row,col)>` tracks them, cleared whenever `pending` is. **Row changes tint the
+  right-edge rule would sit 8px off from the body's. The marked cells are the
+  overlay's changed cells (`GridRows::is_changed`). **Row changes tint the
   whole row** (`grid.rs::row_tint`, gutter included, wins over the blue cell marker): light
-  red = staged DELETE (`Tab.deleted_rows`, cleared with `edited_cells`), light green = a row
-  past the loaded ones (`row >= orig_rows.len()`: the new row / staged INSERTs). − on a row
+  red = staged DELETE (`StagedEdits::is_deleted`), light green = a row
+  past the loaded ones (`GridRows::is_added`: the new row / staged INSERTs). − on a row
   already staged for deletion UNSTAGES that DELETE (`delete_current_row`), never twice.
-  **Added rows = staged INSERTs, by position** (`edit.rs::insert_slot`): the rows past
-  `orig_rows` are the staged INSERTs in staging order, then — always LAST — the unsaved new
-  row (`new_row_idx`, at most one: `+` with one open goes back to it). Every path keeps that
-  invariant: Save row stages + clears `new_row_idx` (so it can't stage twice), a duplicate is
-  inserted BEFORE an open new row, − on an added row removes the row AND its INSERT, editing
-  one of its cells REWRITES its INSERT (`insert_values`: non-NULL, writable, deduped
+  **Added rows = staged INSERTs, by position** (`StagedEdits::insert_slot`): the rows past
+  the loaded ones are the staged INSERTs in staging order, then — always LAST — the unsaved
+  new row (`StagedEdits::new_row()`, at most one: `+` with one open goes back to it). Every
+  path keeps that invariant: Save row stages + clears the new-row flag (so it can't stage
+  twice), a duplicate is inserted BEFORE an open new row, − on an added row removes the row
+  AND its INSERT, editing one of its cells REWRITES its INSERT (`EditCtx::insert_values`: non-NULL, writable, deduped
   columns; none = `INSERT … DEFAULT VALUES`). **Duplicate row** (`duplicate_row`, Ctrl+D
   on `"Grid && !vim"` — vim's Ctrl+D pages; Cmd+D on macOS — toolbar copy-plus, palette, row
   menu; the user's design):
@@ -90,9 +105,9 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   empty = NULL; `cell_writable` gates it. The remove label follows the row
   (`edit::remove_label`, also the − tooltip). Grid Ctrl+C/V/D are bound PER OS: the menu
   shows an action's last-bound keys, and `cmd-*` off macOS read "Win+C".
-  `orig_rows` snapshots
-  the loaded values: editing a cell back to its original drops the staged `Update`
-  (`remove_pending_update`, which also dedups re-edits of the same cell) and unmarks it.
+  The loaded rows never change: editing a cell back to its loaded value drops the staged
+  `Update` (`StagedEdits::set_cell`, which also replaces a re-edit of the same cell) and
+  unmarks it.
   **Commit rules**: Enter, Tab, blur, moving to another cell, and switching tabs
   (`activate_tab` commits before `active` moves) all STAGE the edit; only Esc
   discards — unless `Settings.esc_saves_edit` is on, then Esc stages too
@@ -158,9 +173,8 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   "Redo change" — no toolbar buttons (the user's call). Each tab has its own `Tab.history`;
   one ACTION = one step, however many rows: cell edit (`commit_cell_edit`), paste, add row,
   Save row, duplicate, − / Delete (mark, take back, remove added rows, discard the new row).
-  - **Snapshots, not inverse ops**: a step is the tab's whole staged-change state
-    (`EditState`: `pending`, `edited_cells`, `deleted_rows`, `new_row_idx`, the added rows,
-    and only the CHANGED cells of the loaded rows — the rest equal `orig_rows`). The actions
+  - **Snapshots, not inverse ops**: a step is a clone of the tab's `StagedEdits` (cheap: it
+    shares the loaded rows and copies only the overlay). The actions
     keep several structures in step (added rows ↔ INSERTs by position, marks ↔ statements);
     putting all of them back at once can't desync them. Undo stack holds the BEFORE state,
     redo the AFTER; both keep the cursor + selection anchor from before AND after (undo
@@ -170,9 +184,27 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
     state CHANGED — so refusals / no-ops leave nothing, and any recorded step clears redo.
     `History.recording` makes a nested wrapped call part of the outer step. A new entry point
     that changes staged state must go through it (or undo will skip over its change).
-  - **Forgotten with the rows**: `run_sql`'s success (every new result), `start_query`
-    (Refresh / Run / sort / page clear `pending` there) and Apply's success. A failed or
+  - **Forgotten with the rows**: `run_sql`'s success (every new result: a fresh
+    `StagedEdits`), `query.rs::drop_staged` — Refresh / Run / a filter / page (`start_query`)
+    and a header sort: the staged changes go, the grid shows the loaded rows at once (the
+    user's call: a sort re-reads the database and drops them, like Refresh; before, it kept
+    the statements and left the marks on the old row positions) — and Apply's success
+    (`commit()`: the rows as shown become the loaded ones until the reload). A failed or
     stopped Apply keeps it (the edits are staged again). Refused while the tab runs.
+- **Asked before they're dropped** (`workspace/discard.rs`, the user's ask): Refresh, Run, a
+  filter's Enter, a header sort, the pager and closing a tab (any close: ×, Ctrl+W, middle
+  click, Close Others / Right / All) first ask "Discard 3 staged changes?" when the tab has
+  staged changes or an unsaved new row — `ask_discard(ids, AfterDiscard, cx)` at the top of
+  each entry point (after `refuse_if_running`). The dialog (`Modal::ConfirmDiscard`, the
+  question in `Workspace.discard`): Cancel / "Discard and refresh" (… run, sort, change
+  page, close), no Apply button (the user's call: the toolbar has one). Confirmed, the tabs'
+  changes go (`drop_staged`) and the action runs again — finding nothing left to ask about;
+  a close skips the drop and goes on to the unsaved-files question (which may keep the tab,
+  its staged changes too). A cell being typed into is staged first, so it counts. Settings
+  → Queries & Data "Ask before … drop staged changes" (`Settings.confirm_discard_edits`,
+  default on); "Don't ask again" counts only with Discard and clears it. Off, the actions
+  just drop them. Window close, Quit, switching / closing the connection don't ask (yet).
+  `render` closes the dialog once its tabs have nothing left to lose.
   - **Bindings**: on `"skimrow && !Input && !Terminal"` — NOT context-less, which would
     outrank the inputs' own `ctrl-z`/`ctrl-y` (`Input` binds them; `!` checks the WHOLE focus
     path), and the terminal keeps Ctrl+Z (suspend) / Ctrl+Y (yank). vim Ctrl+R vs Refresh's
@@ -183,7 +215,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
 
 - **Row-number gutter + our own column resize** (`grid.rs`). Grid column 0 is a
   row-number column, so **grid column `i+1` renders result column `i`** — everything the
-  `Workspace` stores (`sort_state`, `edit_cols`, `editing`, `edited_cells`) stays in
+  `Workspace` stores (`sort_state`, `edit_cols`, `editing`, the changed cells) stays in
   RESULT-column space and `render_th`/`render_td` are the only places that map. The gutter
   is `Column::fixed_left()` (stays pinned while scrolling horizontally) and resizable like
   any column. Column widths live in the delegate's `Column`s; `TableState::refresh(cx)`
@@ -214,7 +246,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   value showed only its middle line and a 20-line one bled over its neighbours. `td_text`
   is now `whitespace_nowrap` + `overflow_hidden` + `text_ellipsis`, and `display_text`
   flattens the value (`\n`→`⏎`, tab→space) and caps it at `CELL_MAX_CHARS` (300).
-  **That cap is DISPLAY-only** — `begin_edit` reads the raw string from `tab.rows`, and
+  **That cap is DISPLAY-only** — `begin_edit` reads the raw string from `Tab.edits.rows`, and
   export/copy read the rows too, so nothing is ever truncated for editing or saving.
   - **Editing a multi-line value in the inline input PANICS gpui**: `text_system.rs`
     asserts "text argument should not contain newlines" when it shapes a single line.

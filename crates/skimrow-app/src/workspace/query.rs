@@ -1,6 +1,7 @@
 //! Query execution: run/explain the active tab, sorting, SQL formatting,
 //! and the query log.
 
+use super::staged::StagedEdits;
 use super::*;
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_component::RopeExt as _;
@@ -230,6 +231,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.ask_discard(&[id], discard::AfterDiscard::Run(id), cx) {
+            return;
+        }
+        let Some(tab) = self.tab(id) else { return };
         if matches!(tab.kind, TabKind::Table { .. }) {
             self.apply_where(id, cx);
         } else if let Some(stmt) = self.editor_statement(id, cx) {
@@ -387,7 +392,9 @@ impl Workspace {
     /// Re-run a tab's current query/table from the DB (discards staged edits),
     /// keeping its filter and sort.
     pub(super) fn reload_data(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if self.refuse_if_running(tab_id, cx) {
+        if self.refuse_if_running(tab_id, cx)
+            || self.ask_discard(&[tab_id], discard::AfterDiscard::Refresh(tab_id), cx)
+        {
             return;
         }
         let Some(tab) = self.tab(tab_id) else {
@@ -417,7 +424,9 @@ impl Workspace {
     /// WHERE, ORDER BY and header sort. The last page needs the row count;
     /// without one yet it is counted first (`count_rows`).
     pub(super) fn go_page(&mut self, tab_id: u64, to: PageMove, cx: &mut Context<Self>) {
-        if self.refuse_if_running(tab_id, cx) {
+        if self.refuse_if_running(tab_id, cx)
+            || self.ask_discard(&[tab_id], discard::AfterDiscard::Page(tab_id, to), cx)
+        {
             return;
         }
         let Some(size) = self
@@ -514,17 +523,27 @@ impl Workspace {
             tab.sort_state = sort;
             tab.edit_target = None;
             tab.edit_cols.clear();
-            tab.editing = None;
-            tab.pending.clear();
-            tab.edited_cells.clear();
-            tab.deleted_rows.clear();
-            tab.history.clear();
             tab.plan = None;
         }
+        self.drop_staged(tab_id, cx);
         // The cell cursor is deliberately left alone: `run_sql` clamps it to the
         // rows that come back, so a refresh / re-sort keeps your place.
         self.run_sql(tab_id, shown, cx);
         self.describe_async(tab_id, base, cx);
+    }
+
+    /// Drop a tab's staged changes, and the undo history of them: Refresh, Run,
+    /// a new filter and a header sort read the rows again. The rows as loaded
+    /// show until the new ones are in.
+    pub(super) fn drop_staged(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        tab.editing = None;
+        tab.editing_multi = false;
+        tab.edits.discard();
+        tab.history.clear();
+        self.refresh_table(tab_id, cx);
     }
 
     /// Find out whether `sql`'s rows are editable, as part of the run just
@@ -607,7 +626,6 @@ impl Workspace {
                 return;
             };
             tab.editing = None;
-            tab.new_row_idx = None;
             tab.last_sql = Some(sql.clone());
             tab.last_page = page;
         }
@@ -671,14 +689,15 @@ impl Workspace {
                         [] => format!("{affected} row(s) affected in {elapsed:?}"),
                         many => format!("{} statements in {elapsed:?}", many.len()),
                     };
-                    let (table, cursor) = {
+                    let (table, cursor, grid_rows) = {
                         let Some(tab) = this.tab_mut(tab_id) else {
                             return;
                         };
                         tab.messages = messages;
                         tab.headers = headers.clone();
-                        tab.rows = rows.clone();
-                        tab.orig_rows = rows.clone();
+                        // A new result: nothing is staged on it (the rows are
+                        // held once, shared with the grid).
+                        tab.edits = StagedEdits::new(rows);
                         tab.capped_total = capped_total;
                         // Undo steps describe the rows that were here.
                         tab.history.clear();
@@ -694,10 +713,10 @@ impl Workspace {
                         tab.cursor = keynav::clamp_cursor(start, n, headers.len());
                         tab.sel = Default::default();
                         tab.current_row = tab.cursor.map(|(r, _)| r);
-                        (tab.table.clone(), tab.cursor)
+                        (tab.table.clone(), tab.cursor, tab.edits.rows.clone())
                     };
                     table.update(cx, |ts, cx| {
-                        ts.delegate_mut().set(&headers, rows);
+                        ts.delegate_mut().set(&headers, grid_rows);
                         ts.delegate_mut().fit_gutter(first_row + n);
                         ts.refresh(cx);
                         match cursor {
@@ -762,7 +781,10 @@ impl Workspace {
             s.db.cancel(s.session);
         }
         // A stopped Apply rolls back: its changes are staged again, at once.
-        let restored = tab.applying.take().map(|edits| tab.pending = edits);
+        let restored = tab
+            .applying
+            .take()
+            .map(|edits| tab.edits.restore_pending(edits));
         self.status = match restored {
             Some(()) => "Apply cancelled — the changes are still staged".into(),
             None => "Cancelled".into(),
@@ -968,6 +990,12 @@ impl Workspace {
         if self.refuse_if_running(tab_id, cx) {
             return;
         }
+        // A sort reads the rows again, like Refresh: the staged changes go
+        // (their marks would land on other rows) — after asking.
+        if self.ask_discard(&[tab_id], discard::AfterDiscard::Sort(tab_id, col_ix), cx) {
+            return;
+        }
+        self.drop_staged(tab_id, cx);
         let (next, base, headers, is_table) = {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
@@ -1051,6 +1079,7 @@ mod tests {
     use super::*;
     use crate::workspace::test_support::*;
     use gpui::TestAppContext;
+    use skimrow_db::EditTarget;
 
     #[gpui::test]
     fn header_click_cycles_sort(cx: &mut TestAppContext) {
@@ -1070,6 +1099,38 @@ mod tests {
                 assert_eq!(ws.tab(id).unwrap().sort_state, Some((0, true))); // descending
                 ws.toggle_sort(id, 0, window, cx);
                 assert_eq!(ws.tab(id).unwrap().sort_state, None); // cleared
+            })
+            .unwrap();
+    }
+
+    /// A header sort reads the rows again and drops the staged changes, like
+    /// Refresh (after asking) — marks, added rows, statements and their undo
+    /// history.
+    #[gpui::test]
+    fn header_sort_drops_staged_changes(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.tab_mut(id).unwrap().base_sql = Some("SELECT * FROM widget".into());
+                ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
+                ws.add_row(id, cx);
+                assert!(ws.tab(id).unwrap().can_undo());
+                ws.toggle_sort(id, 1, window, cx);
+                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                ws.confirm_discard(window, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.sort_state, Some((1, false)));
+                assert!(!tab.edits.has_changes());
+                assert!(!tab.edits.rows.is_changed(0, 1));
+                assert_eq!(tab.edits.rows.len(), 2, "the added row is gone");
+                assert_eq!(
+                    *tab.edits.rows.cell(0, 1).unwrap(),
+                    CellValue::Text("r0c1".into())
+                );
+                assert!(!tab.can_undo());
             })
             .unwrap();
     }
@@ -1222,7 +1283,7 @@ mod tests {
         window
             .update(cx, |ws, _, _| {
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 3);
+                assert_eq!(tab.edits.rows.len(), 3);
                 assert_eq!(tab.capped_total, Some(25_000));
                 assert!(
                     ws.status.starts_with("First 3 of 25,000 rows"),

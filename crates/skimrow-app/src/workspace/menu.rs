@@ -498,7 +498,7 @@ impl Workspace {
         let data = vec![
             item("Apply Changes", ApplyStaged)
                 .hint(ApplyEdits)
-                .enabled(tab.is_some_and(|t| !t.pending.is_empty()) && !running)
+                .enabled(tab.is_some_and(|t| t.edits.has_changes()) && !running)
                 .into(),
             item("Undo Change", UndoEdit)
                 .keys_in("skimrow")

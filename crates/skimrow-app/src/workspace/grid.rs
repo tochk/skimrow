@@ -16,7 +16,6 @@ use gpui_component::{
     Icon, Sizable as _,
 };
 use skimrow_db::{CellValue, DbError, DbHandle, EditTarget, RowEdit, Session};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -24,6 +23,7 @@ use std::time::Instant;
 use super::colors::{palette, Colors};
 use super::select::{Press, RowSel};
 use super::session;
+use super::staged::{GridRows, StagedEdits};
 use super::Workspace;
 use crate::lsp::{self, LspSlot, SqlCompletion};
 
@@ -87,7 +87,8 @@ impl Render for ResizeCol {
 /// the `Workspace`, which owns all editing state.
 pub(crate) struct ResultDelegate {
     columns: Vec<Column>,
-    rows: Vec<Vec<CellValue>>,
+    /// The tab's rows as last handed over (a cheap copy: see `staged.rs`).
+    rows: GridRows,
     ws: WeakEntity<Workspace>,
     /// The tab this grid belongs to; render reads that tab's editing state.
     tab_id: u64,
@@ -101,14 +102,15 @@ impl ResultDelegate {
     fn new(ws: WeakEntity<Workspace>, tab_id: u64) -> Self {
         Self {
             columns: Vec::new(),
-            rows: Vec::new(),
+            rows: GridRows::default(),
             ws,
             tab_id,
             resize_grab: None,
         }
     }
 
-    pub(crate) fn set(&mut self, headers: &[String], rows: Vec<Vec<CellValue>>) {
+    /// A new result: its columns and rows.
+    pub(crate) fn set(&mut self, headers: &[String], rows: GridRows) {
         // `p_0()` zeroes the widget's own cell padding (`table_cell_padding`,
         // 8px/4px) so OUR td element fills the whole cell box — otherwise the
         // edit/edited highlight paints inside that padding and reads visibly
@@ -139,6 +141,11 @@ impl ResultDelegate {
             .collect();
         self.rows = rows;
         self.resize_grab = None;
+    }
+
+    /// The same result's rows, changed by an edit.
+    pub(crate) fn set_rows(&mut self, rows: GridRows) {
+        self.rows = rows;
     }
 
     /// Widen the row-number gutter to fit numbers up to `last` (deep pages
@@ -367,7 +374,7 @@ impl TableDelegate for ResultDelegate {
         };
         let can_paste = cx.read_from_clipboard().is_some_and(|c| c.text().is_some());
         let ws = ws.read(cx);
-        let Some(tab) = ws.tab(tab_id).filter(|t| row_ix < t.rows.len()) else {
+        let Some(tab) = ws.tab(tab_id).filter(|t| row_ix < t.edits.rows.len()) else {
             return menu;
         };
         let cursor_col = tab.cursor.filter(|(r, _)| *r == row_ix).map(|(_, c)| c);
@@ -481,7 +488,7 @@ impl TableDelegate for ResultDelegate {
         // RESULT column index (what the tab's edit/sort state is keyed by); every
         // data cell sits right of the gutter, so all of them get a separator.
         let col_ix = col_ix - 1;
-        let cell = self.rows.get(row_ix).and_then(|r| r.get(col_ix)).cloned();
+        let cell = self.rows.cell(row_ix, col_ix);
 
         let Some(ws_entity) = self.ws.upgrade() else {
             return td_text(cell, c).into_any_element();
@@ -492,12 +499,12 @@ impl TableDelegate for ResultDelegate {
         };
         let editing = tab.editing == Some((row_ix, col_ix));
         let editable = tab.edit_cols.get(col_ix).is_some_and(|o| o.is_some());
-        let edited = tab.edited_cells.contains(&(row_ix, col_ix));
+        let edited = tab.edits.rows.is_changed(row_ix, col_ix);
         let tint = row_tint(tab, row_ix);
         // An empty cell of an added row is left out of its INSERT: where the
         // server fills that column in, the cell says so instead of "NULL".
         let default_hint = matches!(cell, Some(CellValue::Null))
-            && row_ix >= tab.orig_rows.len()
+            && row_ix >= tab.edits.rows.loaded_len()
             && tab
                 .edit_cols
                 .get(col_ix)
@@ -652,9 +659,9 @@ fn selection_bg(cx: &App) -> gpui::Hsla {
 /// staged DELETE, green for a row added in the grid (past the loaded rows —
 /// the unsaved new row and staged INSERTs).
 pub(crate) fn row_tint(tab: &Tab, row: usize) -> Option<(u32, u32)> {
-    if tab.deleted_rows.contains(&row) {
+    if tab.edits.is_deleted(row) {
         Some((DELETED_BG, DELETED_HOVER))
-    } else if row >= tab.orig_rows.len() && row < tab.rows.len() {
+    } else if tab.edits.rows.is_added(row) {
         Some((ADDED_BG, ADDED_HOVER))
     } else {
         None
@@ -760,10 +767,10 @@ fn cursor_ring() -> gpui::Div {
         .border_color(rgba(CURSOR_RING))
 }
 
-fn td_text(cell: Option<CellValue>, c: Colors) -> gpui::Div {
+fn td_text(cell: Option<&CellValue>, c: Colors) -> gpui::Div {
     let base = td_box();
     match cell {
-        Some(CellValue::Text(s)) => base.text_color(c.fg).child(display_text(&s)),
+        Some(CellValue::Text(s)) => base.text_color(c.fg).child(display_text(s)),
         Some(CellValue::Null) => base.text_color(c.fg_null).child("NULL"),
         None => base.child(""),
     }
@@ -792,7 +799,7 @@ fn td_box() -> gpui::Div {
 pub(crate) const CELL_MAX_CHARS: usize = 300;
 
 /// Flattens a value for DISPLAY only — the inline editor loads the raw string
-/// from `tab.rows`, and export/copy use the raw rows too, so a newline survives
+/// from the tab's rows, and export/copy use the raw rows too, so a newline survives
 /// a round trip through the grid. Line breaks become `⏎` (as in Zed / DataGrip)
 /// rather than vanishing, which would make two different values look identical.
 fn display_text(s: &str) -> String {
@@ -931,8 +938,8 @@ pub(crate) struct Tab {
 
     // Current result.
     pub(crate) headers: Vec<String>,
-    pub(crate) rows: Vec<Vec<CellValue>>,
-    pub(crate) orig_rows: Vec<Vec<CellValue>>,
+    /// The result's rows and the changes staged on them (`staged.rs`).
+    pub(crate) edits: StagedEdits,
     pub(crate) base_sql: Option<String>,
     pub(crate) last_sql: Option<String>,
     /// `last_sql`'s page: its first row's number and whether it was read
@@ -967,12 +974,6 @@ pub(crate) struct Tab {
     /// Put the cursor on the first cell when the next result lands (the tab was
     /// opened from the keyboard, before it had any rows to stand on).
     pub(crate) cursor_on_load: bool,
-    pub(crate) new_row_idx: Option<usize>,
-    pub(crate) pending: Vec<RowEdit>,
-    pub(crate) edited_cells: HashSet<(usize, usize)>,
-    /// Rows with a staged DELETE (tinted red; pressing − again unstages it).
-    /// Cleared wherever `edited_cells` is.
-    pub(crate) deleted_rows: HashSet<usize>,
     /// The tab's own undo / redo history of those staged changes (Ctrl+Z /
     /// Ctrl+Y, `undo.rs`). Forgotten whenever the rows are read again.
     pub(crate) history: super::undo::History,
@@ -1333,8 +1334,7 @@ impl Tab {
             table,
             grid_focus,
             headers: Vec::new(),
-            rows: Vec::new(),
-            orig_rows: Vec::new(),
+            edits: StagedEdits::default(),
             base_sql: None,
             last_sql: None,
             last_page: (0, false),
@@ -1348,10 +1348,6 @@ impl Tab {
             sel: RowSel::default(),
             menu_cell: None,
             cursor_on_load: false,
-            new_row_idx: None,
-            pending: Vec::new(),
-            edited_cells: HashSet::new(),
-            deleted_rows: HashSet::new(),
             history: Default::default(),
             running: false,
             busy: Busy::Running,
@@ -1625,6 +1621,29 @@ mod tests {
         assert_eq!(display_text(&exact), exact);
     }
 
+    /// The grid is handed the tab's rows without a copy of them: an edit
+    /// shares the loaded rows, and the grid shows the edited value.
+    #[gpui::test]
+    fn the_grid_shares_the_loaded_rows(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 3, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.set_cell_value(id, 1, 1, CellValue::Text("x".into()), cx);
+                let tab = ws.tab(id).unwrap();
+                let grid = tab.table.read(cx).delegate().rows.clone();
+                assert!(grid.shares_loaded(&tab.edits.rows));
+                assert_eq!(grid.cell(1, 1), Some(&CellValue::Text("x".into())));
+                assert_eq!(
+                    grid.loaded_cell(1, 1),
+                    Some(&CellValue::Text("r1c1".into()))
+                );
+            })
+            .unwrap();
+    }
+
     /// The grid has one more column than the result (the row-number gutter),
     /// dragged widths survive a re-run of the same query, and a column never
     /// shrinks below its default width.
@@ -1638,14 +1657,17 @@ mod tests {
                 let headers = vec!["id".to_string(), "name".to_string()];
                 table.update(cx, |ts, _cx| {
                     let d = ts.delegate_mut();
-                    d.set(&headers, vec![vec![CellValue::Null, CellValue::Null]]);
+                    d.set(
+                        &headers,
+                        GridRows::new(vec![vec![CellValue::Null, CellValue::Null]]),
+                    );
                     assert_eq!(d.columns.len(), headers.len() + 1);
                     assert_eq!(d.columns[ROWNUM_COL].width, ROWNUM_W);
                     assert_eq!(d.columns[1].name.as_ref(), "id");
 
                     // Widen "name", then re-run the same query: the width sticks.
                     assert!(d.set_col_width(2, px(300.)));
-                    d.set(&headers, vec![]);
+                    d.set(&headers, GridRows::default());
                     assert_eq!(d.columns[2].width, px(300.));
 
                     // Below the default is clamped (and reported as no change).

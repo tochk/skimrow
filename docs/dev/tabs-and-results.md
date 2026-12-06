@@ -4,9 +4,9 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
 
 - **Center is TABBED (Zed-style)** — `Workspace.tabs: Vec<Tab>` + `active: Option<usize>`
   (`None` = welcome pane). Each `Tab` (id, `TabKind::{Query,Scratch,Table}`, title) OWNS
-  its `editor`/`where_input`/`order_input`/`table` Entities + ALL result+edit state (headers/rows/
-  orig_rows/base_sql/last_sql/sort_state/edit_target/edit_cols/editing/current_row/
-  new_row_idx/pending/edited_cells/running) so switching tabs preserves each one's grid,
+  its `editor`/`where_input`/`order_input`/`table` Entities + ALL result+edit state (headers/
+  `edits` — rows + staged changes, `editing.md`/base_sql/last_sql/sort_state/edit_target/
+  edit_cols/editing/current_row/running) so switching tabs preserves each one's grid,
   selection, and staged edits. Key rules baked in:
   - **Empty ORDER BY box = primary-key order** (`Tab.table_pk`, `TableSql::new`'s
     `pk_order`): without any order Postgres returns rows as stored and an UPDATE moves a
@@ -113,7 +113,8 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
 - **Pager** (`view.rs::render_pager`, `query.rs::go_page`): `« ‹ 501–1000 of N › »`. A page
   is the LIMIT box's rows (`tabs::page_size`; no LIMIT = no paging); `Tab.page` → `OFFSET
   page*limit`; applying the boxes / a header sort go back to page 1, refresh stays. It holds
-  still while running and over staged edits (a page turn re-reads rows → would drop them).
+  still while running; over staged edits a page turn asks first (it re-reads the rows, which
+  drops them — `editing.md`).
   "Last" needs the total: `count_rows` runs `SELECT count(*) … [WHERE]` ONLY then (not per
   load — slow on big tables), caching `Tab.total_rows` (forgotten by `apply_where`), which
   also adds "of N". `Tab.first_row` (the OFFSET as of the request) numbers the row gutter

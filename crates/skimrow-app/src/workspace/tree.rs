@@ -781,7 +781,7 @@ impl Workspace {
         }
         if self
             .active_tab()
-            .is_some_and(|t| t.cursor.is_none() && !t.rows.is_empty())
+            .is_some_and(|t| t.cursor.is_none() && !t.edits.rows.is_empty())
         {
             let id = self.active_id().unwrap_or_default();
             self.set_cursor(id, 0, 0, cx);

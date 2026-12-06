@@ -360,7 +360,7 @@ impl Workspace {
                 if t.editing.is_some() {
                     what.push("a cell being edited".to_string());
                 }
-                match t.pending.len() {
+                match t.edits.pending().len() {
                     0 => {}
                     1 => what.push("1 staged change".into()),
                     n => what.push(format!("{n} staged changes")),

@@ -2,6 +2,7 @@
 //! (review, apply-in-one-transaction, cancel).
 
 use super::select::{RowSel, Select};
+use super::staged::{CellSet, EditCtx, Removal, SaveRow};
 use super::*;
 
 /// A value the grid's one-line editor can't hold (a line break) or show in any
@@ -10,63 +11,16 @@ fn wants_value_pane(text: &str) -> bool {
     text.contains('\n') || text.len() > super::grid::CELL_MAX_CHARS
 }
 
-/// Which entry of the tab's `pending` is the staged INSERT drawn as grid row
-/// `row`. The rows past the loaded ones are the staged INSERTs, in the order
-/// they were staged — then, last, the unsaved new row if one is open.
-pub(super) fn insert_slot(tab: &Tab, row: usize) -> Option<usize> {
-    let mut k = row.checked_sub(tab.orig_rows.len())?;
-    if row >= tab.rows.len() || tab.new_row_idx == Some(row) {
-        return None;
-    }
-    if tab.new_row_idx.is_some_and(|n| n < row) {
-        k -= 1;
-    }
-    tab.pending
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e, RowEdit::Insert { .. }))
-        .nth(k)
-        .map(|(i, _)| i)
+/// The tab's edit context (its table and the column behind each result
+/// column), when its result is editable.
+pub(super) fn edit_ctx(tab: &Tab) -> Option<EditCtx<'_>> {
+    EditCtx::new(&tab.edit_target, &tab.edit_cols)
 }
 
-/// What an INSERT of the grid row `row` sets: every column backed by a table
-/// column an edit may write, once, except the empty ones — those are left out,
-/// so the server's default (or NULL) applies.
-fn insert_values(tab: &Tab, row: &[CellValue], target: &EditTarget) -> Vec<(String, CellValue)> {
-    let mut values: Vec<(String, CellValue)> = Vec::new();
-    for (i, real) in tab.edit_cols.iter().enumerate() {
-        let (Some(name), Some(CellValue::Text(s))) = (real, row.get(i)) else {
-            continue;
-        };
-        if target.writable(name) && !values.iter().any(|(c, _)| c == name) {
-            values.push((name.clone(), CellValue::Text(s.clone())));
-        }
-    }
-    values
-}
-
-/// A key column the INSERT of added row `row` leaves out although the server
-/// can't fill it in: (result column, column name).
-fn missing_key_at(tab: &Tab, row: usize) -> Option<(usize, String)> {
-    let target = tab.edit_target.as_ref()?;
-    let RowEdit::Insert { values } = tab.pending.get(insert_slot(tab, row)?)? else {
-        return None;
-    };
-    let pk = target
-        .pk_columns
-        .iter()
-        .find(|pk| !target.has_default(pk) && !values.iter().any(|(c, _)| c == *pk))?;
-    let col = tab
-        .edit_cols
-        .iter()
-        .position(|c| c.as_deref() == Some(pk.as_str()))?;
-    Some((col, pk.clone()))
-}
-
-/// The first added row missing such a key: (grid row, result column, name).
+/// The first added row missing a key the server can't fill in: (grid row,
+/// result column, column name).
 pub(super) fn missing_key(tab: &Tab) -> Option<(usize, usize, String)> {
-    (tab.orig_rows.len()..tab.rows.len())
-        .find_map(|row| missing_key_at(tab, row).map(|(col, key)| (row, col, key)))
+    tab.edits.missing_key(edit_ctx(tab)?)
 }
 
 /// Whether cell `(row, col)` can take a value from an edit or a paste: a row
@@ -74,7 +28,7 @@ pub(super) fn missing_key(tab: &Tab) -> Option<(usize, usize, String)> {
 /// and no run on the tab.
 pub(super) fn cell_writable(tab: &Tab, row: usize, col: usize) -> bool {
     !tab.running
-        && row < tab.rows.len()
+        && row < tab.edits.rows.len()
         && tab.edit_target.as_ref().is_some_and(|target| {
             tab.edit_cols
                 .get(col)
@@ -103,34 +57,26 @@ fn pasted_value(text: String) -> CellValue {
 /// unsaved new row, drop an added row's INSERT, undo a staged DELETE, or
 /// stage one.
 pub(super) fn remove_label(tab: &Tab, row: usize) -> &'static str {
-    if tab.new_row_idx == Some(row) {
-        "Discard new row"
-    } else if insert_slot(tab, row).is_some() {
-        "Remove added row"
-    } else if tab.deleted_rows.contains(&row) {
-        "Undo remove"
-    } else {
-        "Remove row"
-    }
+    tab.edits.remove_label(row)
 }
 
 /// The selected rows, in order (`Tab.sel`: the range from the anchor to the
 /// cursor's row, plus the rows Ctrl+click picked). Empty without a cursor.
 pub(super) fn selected_rows(tab: &Tab) -> Vec<usize> {
     tab.cursor
-        .map_or_else(Vec::new, |(cur, _)| tab.sel.rows(cur, tab.rows.len()))
+        .map_or_else(Vec::new, |(cur, _)| tab.sel.rows(cur, tab.edits.rows.len()))
 }
 
 /// Whether grid row `row` is selected.
 pub(super) fn row_selected(tab: &Tab, row: usize) -> bool {
     tab.cursor
-        .is_some_and(|(cur, _)| tab.sel.contains(cur, tab.rows.len(), row))
+        .is_some_and(|(cur, _)| tab.sel.contains(cur, tab.edits.rows.len(), row))
 }
 
 /// How many rows are selected.
 fn selected_count(tab: &Tab) -> usize {
     tab.cursor
-        .map_or(0, |(cur, _)| tab.sel.count(cur, tab.rows.len()))
+        .map_or(0, |(cur, _)| tab.sel.count(cur, tab.edits.rows.len()))
 }
 
 /// Whether `row` is part of a selection of SEVERAL rows (a lone cursor row
@@ -148,9 +94,9 @@ pub(super) fn remove_rows_label(tab: &Tab) -> String {
         _ => {}
     }
     let n = rows.len();
-    if rows.iter().all(|r| tab.deleted_rows.contains(r)) {
+    if rows.iter().all(|&r| tab.edits.is_deleted(r)) {
         format!("Undo remove of {n} rows")
-    } else if rows.iter().all(|&r| r >= tab.orig_rows.len()) {
+    } else if rows.iter().all(|&r| tab.edits.rows.is_added(r)) {
         format!("Remove {n} added rows")
     } else {
         format!("Remove {n} rows")
@@ -176,7 +122,7 @@ fn cell_step(tab: &Tab, what: &str, col: usize) -> String {
 /// An undo step's name for − on the selection: what it does to those rows.
 fn removal_step(tab: &Tab) -> String {
     let rows = selected_rows(tab);
-    if !rows.is_empty() && rows.iter().all(|r| tab.deleted_rows.contains(r)) {
+    if !rows.is_empty() && rows.iter().all(|&r| tab.edits.is_deleted(r)) {
         match rows.len() {
             1 => "restore row".into(),
             n => format!("restore {n} rows"),
@@ -194,6 +140,11 @@ fn rows_n(n: usize) -> String {
 /// "1 change" / "3 changes".
 pub(super) fn changes(n: usize) -> String {
     format!("{n} change{}", if n == 1 { "" } else { "s" })
+}
+
+/// The status line once something is staged.
+fn staged_status(n: usize) -> String {
+    format!("{} staged — review, then Apply.", changes(n))
 }
 
 impl Workspace {
@@ -239,7 +190,7 @@ impl Workspace {
         let Some(tab) = self.tab_mut(tab_id) else {
             return;
         };
-        let len = tab.rows.len();
+        let len = tab.edits.rows.len();
         let cursor = keynav::clamp_cursor(Some((row, col)), len, tab.headers.len());
         let from = tab.cursor.map(|(r, _)| r);
         tab.sel = match cursor {
@@ -325,10 +276,9 @@ impl Workspace {
             return;
         }
         self.commit_cell_edit(cx);
-        if self
-            .tab(tab_id)
-            .is_none_or(|t| t.edit_cols.get(col).is_none_or(|o| o.is_none()) || row >= t.rows.len())
-        {
+        if self.tab(tab_id).is_none_or(|t| {
+            t.edit_cols.get(col).is_none_or(|o| o.is_none()) || row >= t.edits.rows.len()
+        }) {
             return;
         }
         // Computed and always-identity columns take no value from an edit:
@@ -350,7 +300,7 @@ impl Workspace {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
             };
-            let text = typed.unwrap_or_else(|| match tab.rows.get(row).and_then(|r| r.get(col)) {
+            let text = typed.unwrap_or_else(|| match tab.edits.rows.cell(row, col) {
                 Some(CellValue::Text(s)) => s.clone(),
                 _ => String::new(),
             });
@@ -462,103 +412,22 @@ impl Workspace {
         value: CellValue,
         cx: &mut Context<Self>,
     ) {
-        // The unsaved new row accumulates in memory until "Save row".
-        if Some(row) == self.tab(tab_id).and_then(|t| t.new_row_idx) {
-            if let Some(tab) = self.tab_mut(tab_id) {
-                if let Some(c) = tab.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                    *c = value;
-                }
-            }
-            self.refresh_table(tab_id, cx);
-            cx.notify();
-            return;
-        }
-
-        let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
-            return;
-        };
-        // An added row (Save row / duplicate): the edit rewrites its INSERT.
-        if let Some(tab) = self.tab_mut(tab_id) {
-            if let Some(slot) = insert_slot(tab, row) {
-                if let Some(c) = tab.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                    *c = value;
-                }
-                let values = insert_values(tab, &tab.rows[row], &target);
-                tab.pending[slot] = RowEdit::Insert { values };
-                self.refresh_table(tab_id, cx);
-                cx.notify();
-                return;
-            }
-        }
-        let Some(real_col) = self
-            .tab(tab_id)
-            .and_then(|t| t.edit_cols.get(col).and_then(|o| o.clone()))
-        else {
-            return;
-        };
-        // The row's key as loaded, not as edited (see `row_pk`).
-        let Some(pk) = self.row_pk(tab_id, row, &target) else {
-            return;
-        };
-
-        // Drop any earlier staged change for this same cell, so re-editing a cell
-        // replaces (not stacks) its UPDATE and reverting clears it cleanly.
-        self.remove_pending_update(tab_id, &pk, &real_col);
-
-        let reverted = self
-            .tab(tab_id)
-            .and_then(|t| t.orig_rows.get(row).and_then(|r| r.get(col)))
-            == Some(&value);
-        if reverted {
-            // Edited back to the original value: nothing to save. Drop the marker
-            // and the staged edit (already removed above).
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.edited_cells.remove(&(row, col));
-            }
-            self.status = "Reverted to original".into();
-        } else {
-            self.stage(
-                tab_id,
-                RowEdit::Update {
-                    pk,
-                    set: vec![(real_col, value.clone())],
-                },
-                &target,
-                cx,
-            );
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.edited_cells.insert((row, col));
-            }
-        }
-        // Reflect the value in the grid immediately. Cancel/Apply both reload the
-        // authoritative rows.
-        if let Some(tab) = self.tab_mut(tab_id) {
-            if let Some(c) = tab.rows.get_mut(row).and_then(|r| r.get_mut(col)) {
-                *c = value;
-            }
-        }
-        self.refresh_table(tab_id, cx);
-        cx.notify();
-    }
-
-    /// Remove any staged `Update` for the given PK that sets `col` (used to
-    /// dedup re-edits and to drop an edit reverted to its original value).
-    pub(super) fn remove_pending_update(
-        &mut self,
-        tab_id: u64,
-        pk: &[(String, CellValue)],
-        col: &str,
-    ) {
         let Some(tab) = self.tab_mut(tab_id) else {
             return;
         };
-        tab.pending.retain_mut(|e| match e {
-            RowEdit::Update { pk: p, set } if p.as_slice() == pk => {
-                set.retain(|(c, _)| c != col);
-                !set.is_empty()
-            }
-            _ => true,
-        });
+        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
+            return;
+        };
+        let set = tab.edits.set_cell(ctx, row, col, value);
+        let n = tab.edits.pending().len();
+        match set {
+            CellSet::Refused => return,
+            CellSet::Reverted => self.status = "Reverted to original".into(),
+            CellSet::Staged => self.status = staged_status(n),
+            CellSet::NewRow | CellSet::Added => {}
+        }
+        self.refresh_table(tab_id, cx);
+        cx.notify();
     }
 
     /// Append a blank editable row; cells are filled by double-clicking. One at
@@ -570,28 +439,23 @@ impl Workspace {
     }
 
     fn add_blank_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if let Some(idx) = self.tab(tab_id).and_then(|t| t.new_row_idx) {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        if let Some(row) = tab.edits.new_row() {
             self.status = "Fill the new row, then Save row (or discard it with −)".into();
-            self.set_cursor_row(tab_id, idx, cx);
+            self.set_cursor_row(tab_id, row, cx);
             return;
         }
-        {
-            let Some(tab) = self.tab_mut(tab_id) else {
-                return;
-            };
-            if tab.edit_target.is_none() {
-                return;
-            }
-            let blank = vec![CellValue::Null; tab.headers.len()];
-            tab.rows.push(blank);
-            tab.new_row_idx = Some(tab.rows.len() - 1);
+        if tab.edit_target.is_none() {
+            return;
         }
+        let columns = tab.headers.len();
+        let row = tab.edits.open_new_row(columns);
         self.status = "New row — double-click cells to fill, then Save row.".into();
         self.refresh_table(tab_id, cx);
         // After the refresh, so the widget knows the row it is asked to select.
-        if let Some(idx) = self.tab(tab_id).and_then(|t| t.new_row_idx) {
-            self.set_cursor_row(tab_id, idx, cx);
-        }
+        self.set_cursor_row(tab_id, row, cx);
         cx.notify();
     }
 
@@ -603,29 +467,20 @@ impl Workspace {
     }
 
     fn stage_new_row(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let (target, values) = {
-            let Some(tab) = self.tab(tab_id) else { return };
-            let (Some(idx), Some(target)) = (tab.new_row_idx, tab.edit_target.clone()) else {
-                return;
-            };
-            let Some(row) = tab.rows.get(idx) else {
-                return;
-            };
-            (target.clone(), insert_values(tab, row, &target))
-        };
-        if values.is_empty() {
-            self.status = "Fill at least one column".into();
-            cx.notify();
+        let Some(tab) = self.tab_mut(tab_id) else {
             return;
+        };
+        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
+            return;
+        };
+        let saved = tab.edits.save_new_row(ctx);
+        let n = tab.edits.pending().len();
+        match saved {
+            SaveRow::NoNewRow => return,
+            SaveRow::Empty => self.status = "Fill at least one column".into(),
+            SaveRow::Staged => self.status = staged_status(n),
         }
-        // Staged, it's an added row like a duplicate: editing it rewrites its
-        // INSERT, − unstages it — and Save row can't stage it twice.
-        if self.stage(tab_id, RowEdit::Insert { values }, &target, cx) {
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.new_row_idx = None;
-            }
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// Duplicate the selected rows (the cursor's row, or every row of a Shift
@@ -646,67 +501,28 @@ impl Workspace {
     }
 
     fn duplicate_rows(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let prepared = self.tab(tab_id).and_then(|tab| {
-            let target = tab.edit_target.clone()?;
+        let made = self.tab_mut(tab_id).and_then(|tab| {
             let (_, col) = tab.cursor?;
-            let copies = selected_rows(tab)
-                .into_iter()
-                .filter_map(|row| {
-                    let copy: Vec<CellValue> = tab
-                        .rows
-                        .get(row)?
-                        .iter()
-                        .enumerate()
-                        .map(
-                            |(i, v)| match tab.edit_cols.get(i).and_then(|c| c.as_deref()) {
-                                Some(name) if target.pk_columns.iter().any(|p| p == name) => {
-                                    CellValue::Null
-                                }
-                                Some(name) if !target.writable(name) => CellValue::Null,
-                                _ => v.clone(),
-                            },
-                        )
-                        .collect();
-                    let values = insert_values(tab, &copy, &target);
-                    Some((copy, values))
-                })
-                .collect::<Vec<_>>();
-            // Before the unsaved new row, which stays last.
-            let at = tab.new_row_idx.unwrap_or(tab.rows.len());
-            (!copies.is_empty()).then_some((target, copies, at, col))
+            let rows = selected_rows(tab);
+            let ctx = EditCtx::new(&tab.edit_target, &tab.edit_cols)?;
+            let (at, added) = tab.edits.duplicate(ctx, &rows)?;
+            Some((at, added, col))
         });
-        let Some((target, copies, at, col)) = prepared else {
+        let Some((at, added, col)) = made else {
             self.status = "Select a row of an editable result to duplicate".into();
             cx.notify();
             return;
         };
-        // Staged in row order: the k-th added row is the k-th staged INSERT.
-        let mut added = 0;
-        for (copy, values) in copies {
-            if !self.stage(tab_id, RowEdit::Insert { values }, &target, cx) {
-                break;
-            }
-            let Some(tab) = self.tab_mut(tab_id) else {
-                return;
-            };
-            tab.rows.insert(at + added, copy);
-            if let Some(idx) = tab.new_row_idx.as_mut() {
-                *idx += 1;
-            }
-            added += 1;
-        }
-        if added == 0 {
-            return;
-        }
-        let n = self.tab(tab_id).map_or(0, |t| t.pending.len());
+        let n = self.tab(tab_id).map_or(0, |t| t.edits.pending().len());
         self.refresh_table(tab_id, cx);
         self.set_cursor(tab_id, at, col, cx);
         if added > 1 {
             self.extend_cursor(tab_id, at + added - 1, col, cx);
         }
-        let unfilled = self
-            .tab(tab_id)
-            .and_then(|t| (at..at + added).find_map(|row| missing_key_at(t, row)));
+        let unfilled = self.tab(tab_id).and_then(|t| {
+            let ctx = edit_ctx(t)?;
+            (at..at + added).find_map(|row| t.edits.missing_key_at(ctx, row))
+        });
         let what = match added {
             1 => "Row duplicated".to_string(),
             n => format!("{n} rows duplicated"),
@@ -727,7 +543,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(text) = self.tab(tab_id).and_then(|t| {
-            Some(match t.rows.get(row)?.get(col)? {
+            Some(match t.edits.rows.cell(row, col)? {
                 CellValue::Text(s) => s.clone(),
                 CellValue::Null => String::new(),
             })
@@ -790,96 +606,40 @@ impl Workspace {
     /// Several rows at once. When every one of them is staged for deletion,
     /// those DELETEs are unstaged (like − on one such row). Otherwise each
     /// loaded row not deleted yet gets a DELETE, and the added rows go, with
-    /// their INSERTs (and the unsaved new row).
-    /// `rows` are in order.
+    /// their INSERTs (and the unsaved new row). `rows` are in order.
     fn delete_rows(&mut self, tab_id: u64, rows: &[usize], cx: &mut Context<Self>) {
-        let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
-            return;
-        };
         let (Some(&lo), col) = (rows.first(), self.cursor_col(tab_id)) else {
             return;
         };
-        let undo = self
-            .tab(tab_id)
-            .is_some_and(|t| rows.iter().all(|r| t.deleted_rows.contains(r)));
-        if undo {
-            let pks: Vec<_> = rows
-                .iter()
-                .filter_map(|&r| self.row_pk(tab_id, r, &target))
-                .collect();
-            let n = {
-                let Some(tab) = self.tab_mut(tab_id) else {
-                    return;
-                };
-                tab.pending
-                    .retain(|e| !matches!(e, RowEdit::Delete { pk } if pks.contains(pk)));
-                for r in rows {
-                    tab.deleted_rows.remove(r);
-                }
-                tab.pending.len()
-            };
-            let what = format!("Deletion of {} undone", rows_n(rows.len()));
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
+            return;
+        };
+        let done = tab.edits.remove_rows(ctx, rows);
+        let n = tab.edits.pending().len();
+        self.refresh_table(tab_id, cx);
+        if done.restored > 0 {
+            let what = format!("Deletion of {} undone", rows_n(done.restored));
             self.status = match n {
                 0 => format!("{what} — nothing staged"),
                 n => format!("{what} — {} staged", changes(n)),
             };
-            self.refresh_table(tab_id, cx);
             cx.notify();
             return;
         }
-        let loaded = self.tab(tab_id).map_or(0, |t| t.orig_rows.len());
-        // Loaded rows first: removing added rows doesn't move them.
-        let mut deleted = 0;
-        for &r in rows.iter().filter(|r| **r < loaded) {
-            if self.tab(tab_id).is_none_or(|t| t.deleted_rows.contains(&r)) {
-                continue;
-            }
-            let Some(pk) = self.row_pk(tab_id, r, &target) else {
-                continue;
-            };
-            if !self.stage(tab_id, RowEdit::Delete { pk }, &target, cx) {
-                break;
-            }
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.deleted_rows.insert(r);
-            }
-            deleted += 1;
-        }
-        // Then the added rows, bottom up so the ones above keep their places.
-        let mut removed = 0;
-        for &r in rows.iter().rev().filter(|r| **r >= loaded) {
-            let Some(tab) = self.tab_mut(tab_id) else {
-                return;
-            };
-            if r >= tab.rows.len() {
-                continue;
-            }
-            if tab.new_row_idx == Some(r) {
-                tab.new_row_idx = None;
-            } else if let Some(slot) = insert_slot(tab, r) {
-                tab.pending.remove(slot);
-                if let Some(idx) = tab.new_row_idx.as_mut().filter(|idx| **idx > r) {
-                    *idx -= 1;
-                }
-            } else {
-                continue;
-            }
-            tab.rows.remove(r);
-            removed += 1;
-        }
-        self.refresh_table(tab_id, cx);
-        if removed > 0 {
+        if done.removed > 0 {
             // The rows below moved up: the selection no longer covers the
             // same rows, so it's back to the cursor alone.
             self.set_cursor(tab_id, lo, col, cx);
         }
-        let n = self.tab(tab_id).map_or(0, |t| t.pending.len());
         let mut what = Vec::new();
-        if deleted > 0 {
-            what.push(format!("{} marked for deletion", rows_n(deleted)));
+        if done.marked > 0 {
+            what.push(format!("{} marked for deletion", rows_n(done.marked)));
         }
-        if removed > 0 {
-            what.push(format!("{} added removed", rows_n(removed)));
+        if done.removed > 0 {
+            what.push(format!("{} added removed", rows_n(done.removed)));
         }
         if !what.is_empty() {
             self.status = match n {
@@ -890,122 +650,67 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Stage a DELETE for `row`, or discard the unsaved new row. On a row
-    /// already staged for deletion it unstages that DELETE instead (a row
-    /// can't be deleted twice).
+    /// Stage a DELETE for `row`, or discard the unsaved new row, or remove an
+    /// added row with its INSERT. On a row already staged for deletion it
+    /// unstages that DELETE instead (a row can't be deleted twice).
     fn delete_row(&mut self, tab_id: u64, row: usize, cx: &mut Context<Self>) {
-        if Some(row) == self.tab(tab_id).and_then(|t| t.new_row_idx) {
-            if let Some(tab) = self.tab_mut(tab_id) {
-                if row < tab.rows.len() {
-                    tab.rows.remove(row);
-                }
-                tab.new_row_idx = None;
-                tab.current_row = None;
-                tab.cursor = None;
-                tab.sel = RowSel::default();
-            }
-            self.status = "New row discarded".into();
-            self.refresh_table(tab_id, cx);
-            if let Some(table) = self.tab(tab_id).map(|t| t.table.clone()) {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        let Some(ctx) = EditCtx::new(&tab.edit_target, &tab.edit_cols) else {
+            return;
+        };
+        let col = tab.cursor.map_or(0, |(_, c)| c);
+        let removal = tab.edits.remove_row(ctx, row);
+        let n = tab.edits.pending().len();
+        if removal == Removal::NewRowDiscarded {
+            tab.cursor = None;
+            tab.current_row = None;
+            tab.sel = RowSel::default();
+        }
+        let table = tab.table.clone();
+        let remaining = |what: &str| match n {
+            0 => format!("{what} — nothing staged"),
+            n => format!("{what} — {} staged", changes(n)),
+        };
+        match removal {
+            Removal::Nothing => return,
+            Removal::NewRowDiscarded => {
+                self.status = "New row discarded".into();
+                self.refresh_table(tab_id, cx);
                 table.update(cx, |ts, cx| ts.clear_selection(cx));
             }
-            cx.notify();
-            return;
-        }
-        // An added row: drop its INSERT and the row with it.
-        let removed = self.tab_mut(tab_id).and_then(|tab| {
-            let slot = insert_slot(tab, row)?;
-            tab.pending.remove(slot);
-            tab.rows.remove(row);
-            if let Some(idx) = tab.new_row_idx.as_mut().filter(|idx| **idx > row) {
-                *idx -= 1;
+            Removal::AddedRemoved => {
+                self.refresh_table(tab_id, cx);
+                // The row that took its place (or the one above, at the end).
+                self.set_cursor(tab_id, row, col, cx);
+                self.status = remaining("Added row removed");
             }
-            Some((tab.pending.len(), tab.cursor.map_or(0, |(_, c)| c)))
-        });
-        if let Some((n, col)) = removed {
-            self.refresh_table(tab_id, cx);
-            // The row that took its place (or the one above, at the end).
-            self.set_cursor(tab_id, row, col, cx);
-            self.status = match n {
-                0 => "Added row removed — nothing staged".into(),
-                n => format!("Added row removed — {} staged", changes(n)),
-            };
-            cx.notify();
-            return;
-        }
-        let Some(target) = self.tab(tab_id).and_then(|t| t.edit_target.clone()) else {
-            return;
-        };
-        let Some(pk) = self.row_pk(tab_id, row, &target) else {
-            return;
-        };
-        if self
-            .tab(tab_id)
-            .is_some_and(|t| t.deleted_rows.contains(&row))
-        {
-            let n = {
-                let Some(tab) = self.tab_mut(tab_id) else {
-                    return;
-                };
-                tab.pending
-                    .retain(|e| !matches!(e, RowEdit::Delete { pk: p } if *p == pk));
-                tab.deleted_rows.remove(&row);
-                tab.pending.len()
-            };
-            self.status = match n {
-                0 => "Deletion undone — nothing staged".into(),
-                n => format!("Deletion undone — {} staged", changes(n)),
-            };
-            self.refresh_table(tab_id, cx);
-            cx.notify();
-            return;
-        }
-        if self.stage(tab_id, RowEdit::Delete { pk }, &target, cx) {
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.deleted_rows.insert(row);
+            Removal::Restored => {
+                self.status = remaining("Deletion undone");
+                self.refresh_table(tab_id, cx);
             }
-            self.refresh_table(tab_id, cx);
+            Removal::Marked => {
+                self.status = staged_status(n);
+                self.refresh_table(tab_id, cx);
+            }
         }
+        cx.notify();
     }
 
+    /// Hand the tab's rows (after an edit) to its grid. Cheap: the grid gets a
+    /// copy that shares the loaded rows (`staged.rs`).
     pub(super) fn refresh_table(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some((headers, rows, table)) = self
+        let Some((rows, table)) = self
             .tab(tab_id)
-            .map(|t| (t.headers.clone(), t.rows.clone(), t.table.clone()))
+            .map(|t| (t.edits.rows.clone(), t.table.clone()))
         else {
             return;
         };
         table.update(cx, |ts, cx| {
-            ts.delegate_mut().set(&headers, rows);
+            ts.delegate_mut().set_rows(rows);
             ts.refresh(cx);
         });
-    }
-
-    /// Add an edit to the tab's staged batch. Edits accumulate across the table
-    /// and are all applied in one transaction on Apply. False = not staged.
-    pub(super) fn stage(
-        &mut self,
-        tab_id: u64,
-        edit: RowEdit,
-        target: &EditTarget,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        // Validate the statement builds before queueing it.
-        if let Err(e) = edit.to_sql(target) {
-            self.status = format!("Cannot build statement: {e}");
-            cx.notify();
-            return false;
-        }
-        let n = {
-            let Some(tab) = self.tab_mut(tab_id) else {
-                return false;
-            };
-            tab.pending.push(edit);
-            tab.pending.len()
-        };
-        self.status = format!("{} staged — review, then Apply.", changes(n));
-        cx.notify();
-        true
     }
 
     /// The statements a tab's staged changes run, as shown for review before
@@ -1015,7 +720,7 @@ impl Workspace {
         self.tab(tab_id)
             .and_then(|tab| {
                 let target = tab.edit_target.as_ref()?;
-                skimrow_db::edit_statements(target, &tab.pending).ok()
+                skimrow_db::edit_statements(target, tab.edits.pending()).ok()
             })
             .unwrap_or_default()
     }
@@ -1033,7 +738,7 @@ impl Workspace {
         if tab.running {
             return;
         }
-        if tab.pending.is_empty() {
+        if !tab.edits.has_changes() {
             self.status = "No changes to apply".into();
             cx.notify();
             return;
@@ -1073,19 +778,19 @@ impl Workspace {
             let Some(tab) = self.tab_mut(tab_id) else {
                 return;
             };
-            if tab.pending.is_empty() || tab.running {
+            if !tab.edits.has_changes() || tab.running {
                 return;
             }
             let Some(target) = tab.edit_target.clone() else {
                 return;
             };
-            let edits = std::mem::take(&mut tab.pending);
+            let edits = tab.edits.take_pending();
             (target, edits, tab.last_sql.clone())
         };
         let Some(session) = self.tab_session(tab_id) else {
             // No connection: put the edits back so they aren't lost.
             if let Some(tab) = self.tab_mut(tab_id) {
-                tab.pending = edits;
+                tab.edits.restore_pending(edits);
             }
             return;
         };
@@ -1121,12 +826,10 @@ impl Workspace {
                     if let Some(tab) = this.tab_mut(tab_id) {
                         // Even after a Stop (the COMMIT beat the cancel): they're
                         // in, so they must not stay staged to be sent twice.
+                        // The rows as shown are the table's now, until the
+                        // reload replaces them.
                         tab.applying = None;
-                        if !current {
-                            tab.pending.clear();
-                        }
-                        tab.edited_cells.clear();
-                        tab.deleted_rows.clear();
+                        tab.edits.commit();
                         tab.history.clear();
                         // Rows came or went: the pager's count is stale.
                         if edits.iter().any(|e| !matches!(e, RowEdit::Update { .. })) {
@@ -1151,7 +854,7 @@ impl Workspace {
                     // Keep the edits staged so the user can fix and retry.
                     if let Some(tab) = this.tab_mut(tab_id) {
                         tab.applying = None;
-                        tab.pending = edits;
+                        tab.edits.restore_pending(edits);
                     }
                     this.log.push(&sql, false);
                     format!("Apply failed: {e}")
@@ -1160,32 +863,6 @@ impl Workspace {
             this.status = status;
         });
         cx.notify();
-    }
-
-    /// Primary-key (name, value AS LOADED) pairs for loaded row `row` of
-    /// `tab_id`: what its staged UPDATE / DELETE address it by, whatever its
-    /// key cells were edited to since (the statements merge a row's UPDATEs
-    /// into one, so the loaded key is right for all of them — and editing a
-    /// key cell back finds the UPDATE it staged). `None` past the loaded rows.
-    pub(super) fn row_pk(
-        &self,
-        tab_id: u64,
-        row: usize,
-        target: &EditTarget,
-    ) -> Option<Vec<(String, CellValue)>> {
-        let tab = self.tab(tab_id)?;
-        let r = tab.orig_rows.get(row)?;
-        target
-            .pk_columns
-            .iter()
-            .map(|pk| {
-                let idx = tab
-                    .edit_cols
-                    .iter()
-                    .position(|c| c.as_deref() == Some(pk.as_str()))?;
-                Some((pk.clone(), r.get(idx).cloned().unwrap_or(CellValue::Null)))
-            })
-            .collect()
     }
 }
 
@@ -1218,14 +895,14 @@ mod tests {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
                 ws.add_row(id, cx);
-                let idx = ws.tab(id).unwrap().new_row_idx.expect("new row");
+                let idx = ws.tab(id).unwrap().edits.new_row().expect("new row");
 
                 // Editing the new row updates memory, not a staged statement.
                 ws.begin_edit(id, idx, 0, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("7", window, cx));
                 ws.commit_cell_edit(cx);
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
 
                 ws.begin_edit(id, idx, 1, window, cx);
                 ws.cell_input
@@ -1233,9 +910,11 @@ mod tests {
                 ws.commit_cell_edit(cx);
 
                 ws.save_new_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 let target = ws.tab(id).unwrap().edit_target.clone().unwrap();
-                let sql = ws.tab(id).unwrap().pending[0].to_sql(&target).unwrap();
+                let sql = ws.tab(id).unwrap().edits.pending()[0]
+                    .to_sql(&target)
+                    .unwrap();
                 assert_eq!(
                     sql,
                     r#"INSERT INTO "public"."widget" ("id", "name") VALUES ('7', 'zed')"#
@@ -1253,11 +932,11 @@ mod tests {
                 editable_tab(ws, id, vec!["id"]);
                 load_rows(ws, id, vec![vec![CellValue::Text("1".into())]]);
                 ws.add_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().rows.len(), 2);
+                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 2);
                 ws.delete_current_row(id, cx); // current row is the new one → discard
-                assert_eq!(ws.tab(id).unwrap().rows.len(), 1);
-                assert!(ws.tab(id).unwrap().new_row_idx.is_none());
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 1);
+                assert!(ws.tab(id).unwrap().edits.new_row().is_none());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -1287,14 +966,14 @@ mod tests {
                     vec![r#"UPDATE "public"."widget" SET "name" = 'b' WHERE "id" = 'r0c0'"#]
                 );
                 assert_eq!(
-                    ws.tab(id).unwrap().edited_cells,
+                    ws.tab(id).unwrap().edits.rows.changed_cells(),
                     HashSet::from([(0, 1)])
                 );
 
                 ws.set_cell_value(id, 0, 1, text("r0c1"), cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty(), "{:?}", tab.pending);
-                assert!(tab.edited_cells.is_empty());
+                assert!(tab.edits.pending().is_empty(), "{:?}", tab.edits.pending());
+                assert!(tab.edits.rows.changed_cells().is_empty());
             })
             .unwrap();
     }
@@ -1323,7 +1002,7 @@ mod tests {
 
                 ws.delete_current_row(id, cx);
                 assert_eq!(ws.pending_statements(id), vec![update]);
-                assert!(ws.tab(id).unwrap().deleted_rows.is_empty());
+                assert!(ws.tab(id).unwrap().edits.deleted().is_empty());
             })
             .unwrap();
     }
@@ -1339,16 +1018,16 @@ mod tests {
                 ws.set_cursor(id, 1, 0, cx);
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.pending.len(), 1);
-                assert!(tab.deleted_rows.contains(&1));
+                assert_eq!(tab.edits.pending().len(), 1);
+                assert!(tab.edits.is_deleted(1));
                 assert!(crate::workspace::grid::row_tint(tab, 1).is_some());
                 assert!(crate::workspace::grid::row_tint(tab, 0).is_none());
 
                 // Pressed again on the same row: no second DELETE, the first goes.
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty());
-                assert!(tab.deleted_rows.is_empty());
+                assert!(tab.edits.pending().is_empty());
+                assert!(tab.edits.deleted().is_empty());
                 assert!(crate::workspace::grid::row_tint(tab, 1).is_none());
             })
             .unwrap();
@@ -1363,7 +1042,8 @@ mod tests {
                 seed_rows(ws, id, vec!["id"], 2, cx);
                 editable_tab(ws, id, vec!["id"]);
                 ws.add_row(id, cx);
-                ws.tab_mut(id).unwrap().deleted_rows.insert(0);
+                ws.set_cursor(id, 0, 0, cx);
+                ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
                 let tint = crate::workspace::grid::row_tint;
                 assert!(tint(tab, 2).is_some(), "the new row");
@@ -1398,7 +1078,7 @@ mod tests {
 
     fn insert_sql(ws: &Workspace, id: u64, ix: usize) -> String {
         let tab = ws.tab(id).unwrap();
-        tab.pending[ix]
+        tab.edits.pending()[ix]
             .to_sql(tab.edit_target.as_ref().unwrap())
             .unwrap()
     }
@@ -1448,8 +1128,8 @@ mod tests {
                 assert_eq!(remove_rows_label(ws.tab(id).unwrap()), "Remove 3 rows");
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.pending.len(), 3, "row 2 isn't deleted twice");
-                assert_eq!(tab.deleted_rows, [1, 2, 3].into_iter().collect());
+                assert_eq!(tab.edits.pending().len(), 3, "row 2 isn't deleted twice");
+                assert_eq!(*tab.edits.deleted(), [1, 2, 3].into_iter().collect());
                 assert_eq!(selected_rows(tab), vec![1, 2, 3], "the selection stays");
                 assert!(ws.status.starts_with("2 rows marked"), "{}", ws.status);
 
@@ -1459,8 +1139,8 @@ mod tests {
                 );
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty());
-                assert!(tab.deleted_rows.is_empty());
+                assert!(tab.edits.pending().is_empty());
+                assert!(tab.edits.deleted().is_empty());
             })
             .unwrap();
     }
@@ -1478,17 +1158,17 @@ mod tests {
                 ws.set_cursor(id, 1, 1, cx);
                 ws.duplicate_row(id, cx); // row 4
                 ws.add_row(id, cx); // row 5, the new row
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 2);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
 
                 ws.set_cursor(id, 2, 1, cx);
                 ws.extend_cursor(id, 5, 1, cx);
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 3);
-                assert_eq!(tab.new_row_idx, None);
-                assert_eq!(tab.pending.len(), 1, "one DELETE, no INSERT left");
-                assert!(matches!(tab.pending[0], RowEdit::Delete { .. }));
-                assert!(tab.deleted_rows.contains(&2));
+                assert_eq!(tab.edits.rows.len(), 3);
+                assert_eq!(tab.edits.new_row(), None);
+                assert_eq!(tab.edits.pending().len(), 1, "one DELETE, no INSERT left");
+                assert!(matches!(tab.edits.pending()[0], RowEdit::Delete { .. }));
+                assert!(tab.edits.is_deleted(2));
                 assert_eq!(tab.cursor, Some((2, 1)));
                 assert_eq!(selected_rows(tab), vec![2]);
             })
@@ -1509,12 +1189,18 @@ mod tests {
                 assert_eq!(duplicate_label(ws.tab(id).unwrap()), "Duplicate 2 rows");
                 ws.duplicate_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 6);
-                assert_eq!(tab.rows[3][1], CellValue::Text("r0c1".into()));
-                assert_eq!(tab.rows[4][1], CellValue::Text("r1c1".into()));
-                assert_eq!(tab.new_row_idx, Some(5));
-                assert_eq!(insert_slot(tab, 3), Some(0));
-                assert_eq!(insert_slot(tab, 4), Some(1));
+                assert_eq!(tab.edits.rows.len(), 6);
+                assert_eq!(
+                    *tab.edits.rows.cell(3, 1).unwrap(),
+                    CellValue::Text("r0c1".into())
+                );
+                assert_eq!(
+                    *tab.edits.rows.cell(4, 1).unwrap(),
+                    CellValue::Text("r1c1".into())
+                );
+                assert_eq!(tab.edits.new_row(), Some(5));
+                assert_eq!(tab.edits.insert_slot(3), Some(0));
+                assert_eq!(tab.edits.insert_slot(4), Some(1));
                 assert_eq!(selected_rows(tab), vec![3, 4]);
                 assert!(ws.status.starts_with("2 rows duplicated"), "{}", ws.status);
                 assert_eq!(
@@ -1535,9 +1221,9 @@ mod tests {
                 let id = dup_tab(ws, window, cx, true);
                 ws.duplicate_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 4);
+                assert_eq!(tab.edits.rows.len(), 4);
                 assert_eq!(
-                    tab.rows[3],
+                    tab.edits.rows.row(3).unwrap(),
                     [CellValue::Null, CellValue::Text("r1c1".into())]
                 );
                 assert_eq!(tab.cursor, Some((3, 1)), "the cursor goes to the copy");
@@ -1577,8 +1263,12 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("9", window, cx));
                 ws.commit_cell_edit(cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.pending.len(), 1, "rewritten, not a second change");
-                assert!(tab.edited_cells.is_empty());
+                assert_eq!(
+                    tab.edits.pending().len(),
+                    1,
+                    "rewritten, not a second change"
+                );
+                assert!(tab.edits.rows.changed_cells().is_empty());
                 assert_eq!(
                     insert_sql(ws, id, 0),
                     r#"INSERT INTO "public"."widget" ("id", "name") VALUES ('9', 'r1c1')"#
@@ -1601,7 +1291,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 ws.commit_cell_edit(cx);
-                assert_eq!(ws.tab(id).unwrap().rows[3][1], CellValue::Null);
+                assert_eq!(cell(ws, id, 3, 1), CellValue::Null);
                 assert_eq!(
                     insert_sql(ws, id, 0),
                     r#"INSERT INTO "public"."widget" DEFAULT VALUES"#
@@ -1625,16 +1315,16 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("x", window, cx));
                 ws.commit_cell_edit(cx); // an UPDATE of row 0
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 3);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 3);
 
                 ws.set_cursor(id, 3, 1, cx);
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 4);
-                assert_eq!(tab.pending.len(), 2);
-                assert!(tab.deleted_rows.is_empty(), "no DELETE for an added row");
+                assert_eq!(tab.edits.rows.len(), 4);
+                assert_eq!(tab.edits.pending().len(), 2);
+                assert!(tab.edits.deleted().is_empty(), "no DELETE for an added row");
                 assert_eq!(tab.cursor, Some((3, 1)), "on the row that moved up");
-                let slot = insert_slot(tab, 3).expect("the second copy");
+                let slot = tab.edits.insert_slot(3).expect("the second copy");
                 assert_eq!(
                     insert_sql(ws, id, slot),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('r2c1')"#
@@ -1653,7 +1343,7 @@ mod tests {
                 let id = dup_tab(ws, window, cx, true);
                 ws.add_row(id, cx);
                 ws.add_row(id, cx); // goes back to the open one
-                assert_eq!(ws.tab(id).unwrap().rows.len(), 4);
+                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 4);
                 ws.begin_edit(id, 3, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("n", window, cx));
@@ -1661,9 +1351,9 @@ mod tests {
                 ws.save_new_row(id, cx);
                 ws.save_new_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.pending.len(), 1);
-                assert_eq!(tab.new_row_idx, None);
-                assert_eq!(insert_slot(tab, 3), Some(0));
+                assert_eq!(tab.edits.pending().len(), 1);
+                assert_eq!(tab.edits.new_row(), None);
+                assert_eq!(tab.edits.insert_slot(3), Some(0));
             })
             .unwrap();
     }
@@ -1680,10 +1370,13 @@ mod tests {
                 ws.set_cursor(id, 0, 1, cx);
                 ws.duplicate_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.new_row_idx, Some(4));
-                assert_eq!(tab.rows[3][1], CellValue::Text("r0c1".into()));
-                assert_eq!(insert_slot(tab, 3), Some(0));
-                assert_eq!(insert_slot(tab, 4), None, "the new row isn't staged");
+                assert_eq!(tab.edits.new_row(), Some(4));
+                assert_eq!(
+                    *tab.edits.rows.cell(3, 1).unwrap(),
+                    CellValue::Text("r0c1".into())
+                );
+                assert_eq!(tab.edits.insert_slot(3), Some(0));
+                assert_eq!(tab.edits.insert_slot(4), None, "the new row isn't staged");
 
                 ws.begin_edit(id, 4, 1, window, cx);
                 ws.cell_input
@@ -1691,7 +1384,7 @@ mod tests {
                 ws.commit_cell_edit(cx);
                 ws.save_new_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(insert_slot(tab, 4), Some(1));
+                assert_eq!(tab.edits.insert_slot(4), Some(1));
                 assert_eq!(
                     insert_sql(ws, id, 1),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('n')"#
@@ -1719,7 +1412,7 @@ mod tests {
                 ws.set_cursor(id, 0, 0, cx);
                 ws.duplicate_row(id, cx);
                 assert_eq!(
-                    ws.tab(id).unwrap().rows[2],
+                    ws.tab(id).unwrap().edits.rows.row(2).unwrap(),
                     [
                         CellValue::Null,
                         CellValue::Text("r0c1".into()),
@@ -1749,8 +1442,8 @@ mod tests {
                 seed_rows(ws, id, vec!["id"], 2, cx);
                 ws.set_cursor(id, 0, 0, cx);
                 ws.duplicate_row(id, cx); // not editable
-                assert!(ws.tab(id).unwrap().pending.is_empty());
-                assert_eq!(ws.tab(id).unwrap().rows.len(), 2);
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 2);
             })
             .unwrap();
     }
@@ -1771,14 +1464,17 @@ mod tests {
                 ws.paste_cell(id, 0, 1, cx);
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.cursor, Some((0, 1)));
-                assert_eq!(tab.rows[0][1], CellValue::Text("r2c1".into()));
-                assert!(tab.edited_cells.contains(&(0, 1)));
+                assert_eq!(
+                    *tab.edits.rows.cell(0, 1).unwrap(),
+                    CellValue::Text("r2c1".into())
+                );
+                assert!(tab.edits.rows.is_changed(0, 1));
                 assert_eq!(
                     ws.pending_statements(id),
                     [r#"UPDATE "public"."widget" SET "name" = 'r2c1' WHERE "id" = 'r0c0'"#]
                 );
 
-                ws.tab_mut(id).unwrap().rows[1][1] = CellValue::Null;
+                ws.set_cell_value(id, 1, 1, CellValue::Null, cx);
                 ws.copy_cell(id, 1, 1, cx);
                 assert_eq!(
                     cx.read_from_clipboard()
@@ -1813,7 +1509,7 @@ mod tests {
                 ws.duplicate_row(id, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
                 ws.paste_cell(id, 3, 1, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 assert_eq!(
                     insert_sql(ws, id, 0),
                     r#"INSERT INTO "public"."widget" ("name") VALUES ('pasted')"#
@@ -1821,7 +1517,7 @@ mod tests {
 
                 ws.tab_mut(id).unwrap().edit_cols[1] = None;
                 ws.paste_cell(id, 0, 1, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 assert_eq!(ws.status, "This cell can't be edited");
             })
             .unwrap();
@@ -1869,18 +1565,17 @@ mod tests {
                     .update(cx, |inp, cx| inp.set_value("beta", window, cx));
                 ws.commit_cell_edit(cx);
 
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 let target = ws.tab(id).unwrap().edit_target.clone().unwrap();
-                let sql = ws.tab(id).unwrap().pending[0].to_sql(&target).unwrap();
+                let sql = ws.tab(id).unwrap().edits.pending()[0]
+                    .to_sql(&target)
+                    .unwrap();
                 assert_eq!(
                     sql,
                     r#"UPDATE "public"."widget" SET "name" = 'beta' WHERE "id" = '1'"#
                 );
                 // Optimistic update reflects in the grid before Apply.
-                assert_eq!(
-                    ws.tab(id).unwrap().rows[0][1],
-                    CellValue::Text("beta".into())
-                );
+                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("beta".into()));
             })
             .unwrap();
     }
@@ -1909,15 +1604,15 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("x", window, cx));
                 // Double-click another cell: no commit call in between.
                 ws.begin_edit(id, 1, 1, window, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
-                assert_eq!(ws.tab(id).unwrap().rows[0][1], CellValue::Text("x".into()));
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("x".into()));
                 assert_eq!(ws.tab(id).unwrap().editing, Some((1, 1)));
 
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("y", window, cx));
                 // Single-click a third cell.
                 ws.set_cursor(id, 0, 0, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 2);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
                 assert!(ws.tab(id).unwrap().editing.is_none());
             })
             .unwrap();
@@ -1945,14 +1640,11 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("beta", window, cx));
                 ws.cancel_cell_edit(cx);
                 assert!(ws.tab(id).unwrap().editing.is_none());
-                assert!(ws.tab(id).unwrap().pending.is_empty());
-                assert_eq!(
-                    ws.tab(id).unwrap().rows[0][1],
-                    CellValue::Text("alpha".into())
-                );
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("alpha".into()));
                 // The blur that follows the input unmounting must stage nothing.
                 ws.commit_cell_edit(cx);
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -1983,7 +1675,7 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("y", window, cx));
                 ws.commit_cell_edit(cx);
 
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 2);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 2);
                 // Shown for review as just the changes — the BEGIN / COMMIT
                 // they run inside stays out of sight.
                 assert_eq!(
@@ -2030,7 +1722,7 @@ mod tests {
 
                 ws.apply_dont_ask = true;
                 ws.close_modal(cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 assert!(ws.settings.confirm_apply);
 
                 // Asking again starts with the box unticked again.
@@ -2082,7 +1774,11 @@ mod tests {
                 ws.confirm_apply(id, cx);
                 assert_eq!(ws.modal, None);
                 assert!(!ws.settings.confirm_apply);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1, "kept for a retry");
+                assert_eq!(
+                    ws.tab(id).unwrap().edits.pending().len(),
+                    1,
+                    "kept for a retry"
+                );
 
                 ws.request_apply(id, cx);
                 assert_eq!(ws.modal, None, "no review once turned off");
@@ -2110,22 +1806,22 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 editable_tab(ws, id, vec!["id", "name"]);
-                {
-                    let tab = ws.tab_mut(id).unwrap();
-                    tab.rows = vec![vec![
+                load_rows(
+                    ws,
+                    id,
+                    vec![vec![
                         CellValue::Text("1".into()),
                         CellValue::Text("alpha".into()),
-                    ]];
-                    tab.orig_rows = tab.rows.clone();
-                }
+                    ]],
+                );
 
                 // Edit to a new value: stages + marks the cell.
                 ws.begin_edit(id, 0, 1, window, cx);
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("beta", window, cx));
                 ws.commit_cell_edit(cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
-                assert!(ws.tab(id).unwrap().edited_cells.contains(&(0, 1)));
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert!(ws.tab(id).unwrap().edits.rows.is_changed(0, 1));
 
                 // Edit back to the original value: the staged edit is dropped and
                 // the cell is no longer marked.
@@ -2134,14 +1830,11 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("alpha", window, cx));
                 ws.commit_cell_edit(cx);
                 assert!(
-                    ws.tab(id).unwrap().pending.is_empty(),
+                    ws.tab(id).unwrap().edits.pending().is_empty(),
                     "edit reverted → no pending"
                 );
-                assert!(!ws.tab(id).unwrap().edited_cells.contains(&(0, 1)));
-                assert_eq!(
-                    ws.tab(id).unwrap().rows[0][1],
-                    CellValue::Text("alpha".into())
-                );
+                assert!(!ws.tab(id).unwrap().edits.rows.is_changed(0, 1));
+                assert_eq!(cell(ws, id, 0, 1), CellValue::Text("alpha".into()));
             })
             .unwrap();
     }
@@ -2152,13 +1845,8 @@ mod tests {
         ws.conn = Some(1);
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
         editable_tab(ws, id, vec!["id", "name"]);
-        let tab = ws.tab_mut(id).unwrap();
-        tab.last_sql = Some("SELECT * FROM widget".into());
-        tab.pending = vec![RowEdit::Update {
-            pk: vec![("id".into(), CellValue::Text("r0c0".into()))],
-            set: vec![("name".into(), CellValue::Text("x".into()))],
-        }];
-        tab.edited_cells.insert((0, 1));
+        ws.tab_mut(id).unwrap().last_sql = Some("SELECT * FROM widget".into());
+        ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
         id
     }
 
@@ -2176,7 +1864,7 @@ mod tests {
                 assert!(tab.running);
                 assert_eq!(tab.busy, Busy::Applying(1));
                 assert_eq!(tab.loader(), Some(Loader::OverData));
-                assert!(tab.pending.is_empty());
+                assert!(tab.edits.pending().is_empty());
                 // Locked: no cell editing, no re-run.
                 ws.begin_edit(id, 0, 1, window, cx);
                 assert!(ws.tab(id).unwrap().editing.is_none());
@@ -2185,7 +1873,7 @@ mod tests {
                 ws.cancel_tab(id, cx);
                 let tab = ws.tab(id).unwrap();
                 assert!(!tab.running);
-                assert_eq!(tab.pending.len(), 1);
+                assert_eq!(tab.edits.pending().len(), 1);
                 assert!(ws.status.contains("still staged"), "{}", ws.status);
                 id
             })
@@ -2196,7 +1884,9 @@ mod tests {
         window
             .update(cx, |ws, _w, _| {
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty() && tab.edited_cells.is_empty());
+                assert!(
+                    tab.edits.pending().is_empty() && tab.edits.rows.changed_cells().is_empty()
+                );
                 assert!(tab.applying.is_none());
                 // …and it reloads.
                 assert!(tab.running && tab.busy == Busy::Running);
@@ -2225,8 +1915,8 @@ mod tests {
             .update(cx, |ws, _w, _| {
                 let tab = ws.tab(id).unwrap();
                 assert!(!tab.running);
-                assert_eq!(tab.pending.len(), 1);
-                assert!(tab.edited_cells.contains(&(0, 1)));
+                assert_eq!(tab.edits.pending().len(), 1);
+                assert!(tab.edits.rows.is_changed(0, 1));
                 assert!(ws.status.starts_with("Apply failed"), "{}", ws.status);
             })
             .unwrap();

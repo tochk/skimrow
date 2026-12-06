@@ -8,6 +8,12 @@ the linked notes (`docs/dev/`) have the details and the reasons.
 - **Apply**: an UPDATE / DELETE that matches no row is not an error. (`editing.md`)
 - **No Revert button or key**: Refresh discards the staged edits and reloads,
   which is the same thing. (`editing.md`)
+- **A header sort re-reads the rows and drops the staged edits**, like
+  Refresh — it doesn't refuse, and doesn't keep them. (`editing.md`)
+- **Dropping staged edits asks first** — Refresh, Run, a filter, a sort, the
+  pager, closing a tab — with Cancel / Discard (no Apply button) and a Settings
+  checkbox to turn it off. The pager isn't disabled over staged edits any
+  more: it asks. (`editing.md`)
 - **Undo / redo of staged edits** by key and palette only, no toolbar buttons.
   (`editing.md`)
 - **No second run while one is on** in a tab: it would only queue behind the

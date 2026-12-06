@@ -508,7 +508,7 @@ impl Workspace {
             // Zed's "modified" dot, in the ×'s place until the chip is hovered.
             let dot = if tab.in_transaction {
                 Some(TX_AMBER)
-            } else if !tab.pending.is_empty() || tab.file_dirty() {
+            } else if tab.edits.has_changes() || tab.file_dirty() {
                 Some(PENDING_BLUE)
             } else {
                 None
@@ -784,7 +784,7 @@ impl Workspace {
         // Red only when actionable. Disabled, it takes the button's own (dimmed)
         // text color — a fixed one would make it look live.
         let del_enabled = editable && tab.current_row.is_some() && !tab.running;
-        let can_apply = !tab.pending.is_empty() && !tab.running;
+        let can_apply = tab.edits.has_changes() && !tab.running;
         let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(c.border);
         let del_icon = Icon::empty()
             .path("icons/minus.svg")
@@ -941,7 +941,7 @@ impl Workspace {
             );
         }
         if let (Some(total), true) = (tab.capped_total, tab.shows_grid()) {
-            let shown = tab.orig_rows.len();
+            let shown = tab.edits.rows.loaded_len();
             toolbar = toolbar.child(divider()).child(
                 div()
                     .id("capped-badge")
@@ -969,8 +969,8 @@ impl Workspace {
                     })),
             );
         }
-        if !tab.pending.is_empty() {
-            let n = tab.pending.len();
+        if tab.edits.has_changes() {
+            let n = tab.edits.pending().len();
             toolbar = toolbar.child(divider()).child(
                 div()
                     .id("pending-badge")
@@ -1013,7 +1013,7 @@ impl Workspace {
         if let Some(badge) = Self::disk_badge(tab, cx) {
             toolbar = toolbar.child(divider()).child(badge);
         }
-        if tab.new_row_idx.is_some() {
+        if tab.edits.new_row().is_some() {
             toolbar = toolbar.child(
                 Button::new("save-row")
                     .tab_stop(false)
@@ -1493,6 +1493,72 @@ impl Workspace {
         self.modal_layer(v_flex().mt(px(120.)).w(px(460.)).child(body), cx)
     }
 
+    /// "Discard 3 staged changes?" — before an action drops them
+    /// (`discard.rs`).
+    fn render_confirm_discard(
+        &self,
+        ask: &discard::DiscardAsk,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = palette(cx);
+        let tabs: Vec<&Tab> = ask.tabs.iter().filter_map(|&id| self.tab(id)).collect();
+        let closing = matches!(ask.then, discard::AfterDiscard::Close(_));
+        let question = match tabs.as_slice() {
+            [tab] => format!("Discard {}?", discard::unapplied_label(tab)),
+            _ => format!("Discard the staged changes in {} tabs?", tabs.len()),
+        };
+        let detail = match (closing, tabs.as_slice()) {
+            (true, [tab]) => format!("Closing “{}” drops them — nothing is applied.", tab.title),
+            (true, _) => "Closing the tabs drops them — nothing is applied.".to_string(),
+            (false, _) => {
+                "This reads the rows again from the database — the changes aren't applied."
+                    .to_string()
+            }
+        };
+        let confirm = ask.then.button();
+        let body =
+            v_flex()
+                .p_4()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.fg)
+                        .child(question),
+                )
+                .child(div().text_xs().text_color(c.fg_dim).child(detail))
+                .child(
+                    h_flex()
+                        .pt_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div().flex_1().child(
+                                Checkbox::new("discard-dont-ask")
+                                    .label("Don't ask again")
+                                    .checked(self.discard_dont_ask)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.discard_dont_ask = *on;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(Button::new("discard-cancel").label("Cancel").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
+                        ))
+                        .child(
+                            Button::new("discard-confirm")
+                                .label(confirm)
+                                .danger()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_discard(window, cx)
+                                })),
+                        ),
+                );
+        self.modal_layer(v_flex().mt(px(120.)).w(px(460.)).child(body), cx)
+    }
+
     /// "Trust this SSH server?" — its host key isn't in any known_hosts file
     /// yet, as `ssh` asks on a first connect.
     fn render_trust_host_key(
@@ -1893,14 +1959,14 @@ impl Workspace {
 
     /// A Table tab's pager: `« ‹ 501–1000 of 12000 › »`. A page is LIMIT rows,
     /// so without a LIMIT there's nothing to page; it also holds still while a
-    /// query runs and over staged edits (turning the page re-reads the rows,
-    /// which would drop them). There's more to see while a page comes back full
+    /// query runs (over staged edits a page turn asks first: it re-reads the
+    /// rows, which drops them). There's more to see while a page comes back full
     /// — or, once the total is known, until it's reached. The total comes from
     /// the `count(*)` that "last page" runs (not one per load: it can be slow on
     /// a big table).
     fn render_pager(tab: &Tab, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = tab.id;
-        let loaded = tab.orig_rows.len();
+        let loaded = tab.edits.rows.loaded_len();
         let (back, more) = tabs::page_moves(tab, cx);
         let mut label = if loaded == 0 {
             "No rows".to_string()
@@ -3516,7 +3582,7 @@ impl Render for Workspace {
         }
         // Its changes are gone (tab closed, reloaded): nothing to apply.
         if let Some(Modal::ConfirmApply(id)) = self.modal {
-            if self.tab(id).is_none_or(|t| t.pending.is_empty()) {
+            if self.tab(id).is_none_or(|t| !t.edits.has_changes()) {
                 self.modal = None;
             }
         }
@@ -3531,6 +3597,18 @@ impl Render for Workspace {
         {
             self.modal = None;
             self.unsaved = None;
+        }
+        // The staged changes it asks about are gone (applied, undone, the tab
+        // closed): nothing left to ask. It lives only as long as its dialog.
+        if self.modal != Some(Modal::ConfirmDiscard) {
+            self.discard = None;
+        } else if self.discard.as_ref().is_none_or(|d| {
+            d.tabs
+                .iter()
+                .all(|&id| self.tab(id).is_none_or(|t| !t.edits.has_unapplied()))
+        }) {
+            self.modal = None;
+            self.discard = None;
         }
         // Nothing to restart into any more (installing, or it failed).
         if self.modal == Some(Modal::ConfirmRestart)
@@ -3553,6 +3631,10 @@ impl Render for Workspace {
             }
             Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
             Some(Modal::ConfirmUnsaved) => Some(self.render_confirm_unsaved(cx).into_any_element()),
+            Some(Modal::ConfirmDiscard) => self
+                .discard
+                .as_ref()
+                .map(|ask| self.render_confirm_discard(ask, cx).into_any_element()),
             Some(Modal::TrustHostKey) => self
                 .host_key
                 .as_ref()
@@ -4499,7 +4581,7 @@ mod layout_tests {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["a", "b"], 50, cx);
                 editable_tab(ws, id, vec!["a", "b"]);
-                ws.tab_mut(id).unwrap().rows[0][0] = CellValue::Text("one\ntwo".into());
+                set_loaded(ws, id, 0, 0, CellValue::Text("one\ntwo".into()));
                 ws.begin_edit(id, 0, 0, window, cx);
             })
             .unwrap();

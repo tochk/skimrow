@@ -718,7 +718,7 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        if tab.rows.is_empty() || tab.headers.is_empty() || tab.plan.is_some() {
+        if tab.edits.rows.is_empty() || tab.headers.is_empty() || tab.plan.is_some() {
             return;
         }
         let (id, cursor, handle) = (tab.id, tab.cursor, tab.grid_focus.clone());
@@ -965,10 +965,10 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        if tab.editing.is_some() || tab.running || tab.rows.is_empty() {
+        if tab.editing.is_some() || tab.running || tab.edits.rows.is_empty() {
             return;
         }
-        let (id, last) = (tab.id, tab.rows.len() - 1);
+        let (id, last) = (tab.id, tab.edits.rows.len() - 1);
         let (row, col) = tab.cursor.unwrap_or((0, 0));
         let (anchor, to) = if row <= last / 2 {
             (last, 0)
@@ -987,7 +987,7 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let (id, rows, cols) = (tab.id, tab.rows.len(), tab.headers.len());
+        let (id, rows, cols) = (tab.id, tab.edits.rows.len(), tab.headers.len());
         if rows == 0 || cols == 0 {
             return;
         }
@@ -1485,7 +1485,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().pending.is_empty(), "running");
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty(), "running");
                 ws.tab_mut(id).unwrap().running = false;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
@@ -1495,8 +1495,8 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.pending.len(), 2);
-                assert_eq!(tab.deleted_rows, HashSet::from([1, 2]));
+                assert_eq!(tab.edits.pending().len(), 2);
+                assert_eq!(*tab.edits.deleted(), HashSet::from([1, 2]));
                 // Again on the same rows: taken back, like −.
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
@@ -1505,7 +1505,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().deleted_rows.is_empty());
+                assert!(ws.tab(id).unwrap().edits.deleted().is_empty());
                 // Not an editable result: nothing to delete from.
                 ws.tab_mut(id).unwrap().edit_target = None;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
@@ -1515,7 +1515,7 @@ mod tests {
         window
             .update(cx, |ws, _, _| {
                 let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -1540,7 +1540,7 @@ mod tests {
         window
             .update(cx, |ws, _, _| {
                 assert_eq!(ws.tabs.len(), 2);
-                assert_eq!(ws.tabs[0].new_row_idx, Some(2));
+                assert_eq!(ws.tabs[0].edits.new_row(), Some(2));
             })
             .unwrap();
     }
@@ -1638,7 +1638,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1, "dialog up");
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1, "dialog up");
                 ws.close_modal(cx);
                 window.dispatch_action(Box::new(UndoEdit), cx);
             })
@@ -1647,7 +1647,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
                 window.dispatch_action(Box::new(RedoEdit), cx);
             })
             .unwrap();
@@ -1655,7 +1655,7 @@ mod tests {
         window
             .update(cx, |ws, _, _| {
                 let id = ws.active_id().unwrap();
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
             })
             .unwrap();
     }
@@ -1828,7 +1828,7 @@ mod tests {
                 let id = seed_grid(ws, window, cx);
                 let long = "x".repeat(grid::CELL_MAX_CHARS + 1);
                 for (col, text) in [(0, "two\nlines".to_string()), (1, long)] {
-                    ws.tab_mut(id).unwrap().rows[0][col] = CellValue::Text(text.clone());
+                    set_loaded(ws, id, 0, col, CellValue::Text(text.clone()));
                     ws.begin_edit(id, 0, col, window, cx);
                     assert!(ws.tab(id).unwrap().editing_multi, "{text}");
                     assert_eq!(ws.cell_multi.read(cx).value().as_ref(), text);
@@ -1864,14 +1864,17 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = ws.active_id().unwrap();
                 assert_eq!(ws.tab(id).unwrap().editing, Some((0, 1)));
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
                 ws.cell_multi
                     .update(cx, |i, cx| i.set_value("typed\nmore", window, cx));
                 ws.commit_cell_edit(cx);
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.editing, None);
-                assert_eq!(tab.pending.len(), 1);
-                assert_eq!(tab.rows[0][1], CellValue::Text("typed\nmore".into()));
+                assert_eq!(tab.edits.pending().len(), 1);
+                assert_eq!(
+                    *tab.edits.rows.cell(0, 1).unwrap(),
+                    CellValue::Text("typed\nmore".into())
+                );
 
                 // From the grid, with no edit going: the cursor's cell.
                 ws.set_cursor(id, 1, 0, cx);
@@ -1898,7 +1901,7 @@ mod tests {
                 ws.commit_and_advance(cx);
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.editing, None);
-                assert_eq!(tab.pending.len(), 1);
+                assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(tab.cursor, Some((1, 1)));
                 assert!(ws.pending_grid_focus);
             })
@@ -1917,7 +1920,7 @@ mod tests {
                 // Last column: Tab wraps onto the next row.
                 ws.grid_tab(true, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!((tab.editing, tab.pending.len()), (None, 1));
+                assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
                 assert_eq!(tab.cursor, Some((1, 0)));
 
                 // Arrows that fall out of the inline input must not move the cell.
@@ -1940,7 +1943,7 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.escape_cell_edit(cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!((tab.editing, tab.pending.len()), (None, 0));
+                assert_eq!((tab.editing, tab.edits.pending().len()), (None, 0));
                 // The cursor stays on the cell that was being edited.
                 assert_eq!(tab.cursor, Some((0, 1)));
 
@@ -1950,7 +1953,7 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.escape_cell_edit(cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!((tab.editing, tab.pending.len()), (None, 1));
+                assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
                 assert_eq!(tab.cursor, Some((0, 1)));
             })
             .unwrap();
@@ -2020,7 +2023,7 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.open_query_tab(window, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!((tab.editing, tab.pending.len()), (None, 1));
+                assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
             })
             .unwrap();
     }
