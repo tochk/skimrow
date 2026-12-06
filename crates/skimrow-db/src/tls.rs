@@ -18,6 +18,10 @@ use rustls::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub fn make_connector(cfg: &ConnectionConfig) -> Result<MakeRustlsConnect, DbError> {
+    // rustls 0.23.48 deprecates its ring provider (no post-quantum key exchange);
+    // ring stays on purpose, like russh's and ureq's: aws-lc needs cmake + nasm to
+    // build on Windows.
+    #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
 
     let builder = ClientConfig::builder_with_provider(provider.clone())
