@@ -30,8 +30,8 @@ crates/
                owning its state and reporting through events (see "Parts are
                entities" below). One file per concern, each with its tests:
                  mod.rs     struct def + new(), actions!, selftest, geometry
-                            saving, and `spawn_db` (the one async-result helper
-                            every tab's DB call goes through)
+                            saving, `spawn_db` (the one async-result helper
+                            every tab's DB call goes through) and `with_window`
                  connection.rs the connection (entity): connect, its loader,
                             typed passwords, the `sqls` server
                  conn.rs    the connection form (`ConnForm`), switch / save /
@@ -152,6 +152,11 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
   happened through its events (`ConnectionEvent`, `TreeEvent`, …; status lines too);
   the workspace observes each for redraws and does what touches the rest. Read one with
   `x.read(cx)`, change it through its methods with `x.update(cx, …)`. (`workspace.md`)
+- **`render` draws; it doesn't repair state.** A path with no `&mut Window` (an async
+  result, a part's event) that needs one — to open a tab, move the keyboard, fill an
+  input — uses `with_window`, never a flag for the next frame. A dialog opens through
+  `show_modal`; a question whose subject goes closes in `drop_stale_dialog`, called where
+  that changes. (`workspace.md`)
 - **A dialog carries its data**: a question's subject (the tab, the host key, the
   unsaved files, the staged changes) and its "Don't ask again" box live in its `Modal`
   variant, never in a side field — they go when the dialog does. (`workspace.md`)

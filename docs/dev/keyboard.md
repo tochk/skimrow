@@ -36,8 +36,13 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     it only sees unclaimed keys); it reads `keystroke.key_char`. Off under vim.
   - **Focus after an edit ends**: the inline input unmounts with the edit and focus
     would fall off the grid. The paths without a `&mut Window` (the input's own
-    events) set `pending_grid_focus`, consumed in `render`. A Blur commit must NOT
-    set it — clicking into the WHERE box would bounce focus back to the grid.
+    events) call `focus_grid_soon` (it focuses the grid through `with_window`, right
+    after the update). A Blur commit must NOT — clicking into the WHERE box would
+    bounce focus back to the grid.
+  - **Command palette keys**: Up / Down move its highlight (`PalettePrev` / `PaletteNext`,
+    bound on the `"Palette"` context around its input — the single-line input doesn't use
+    them), Enter runs the highlighted command (the input's `PressEnter`), typing puts the
+    highlight back on the first match. It opens empty each time.
   - **`root_focus` fallback**: gpui dispatches keys along the focus path. With
     nothing focused (no tab open, last tab closed) no binding reached our handlers
     and the keyboard was dead; `render` focuses `root_focus` when `window.focused`

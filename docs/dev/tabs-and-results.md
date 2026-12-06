@@ -70,8 +70,9 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   - `activate_tab` focuses the tab's input only when `window.root::<gpui_component::Root>()`
     exists — headless `#[gpui::test]` windows have no `Root`, and focusing a code-editor
     input there panics (`root.rs` "window first layer should be a Root").
-  - Opening a tab needs `&mut Window`; from windowless async contexts (the selftest) set
-    `pending_open` and let `render()` consume it next frame.
+  - Opening a tab needs `&mut Window`; a windowless path (an async result, a part's
+    event — the selftest) gets one with `with_window` (`mod.rs`), which runs the step right
+    after the current update.
 
 - The per-tab toolbar (`tab_view.rs::render_tab_body`): Run toggles to a red Stop while the tab is
   `running`; `+`/duplicate/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
@@ -105,7 +106,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   No rows yet → on an OPAQUE pane (`Loader::Blank`); rows/plan from before → over them,
   dimmed (`OverData`). A click on it asks "Cancel the running query?"
   (`Modal::ConfirmCancel(Confirm { tab, dont_ask })` → `confirm_cancel` → `cancel_tab`);
-  `render` drops that dialog once the run is over. Its "Don't ask again" box (`dont_ask`,
+  the dialog closes once the run is over (`drop_stale_dialog`, from the tab's observer). Its "Don't ask again" box (`dont_ask`,
   new each time it opens) counts ONLY with "Cancel query" — it clears `Settings.confirm_query_cancel` (also
   a Settings checkbox); after that a click cancels at once. The overlay is an absolute
   `occlude()`d child of a `relative` wrapper around grid|plan (the Table stays mounted
@@ -160,7 +161,8 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   last headers) and a `Finished` per statement; above a grid the messages keep to a few
   scrolling lines. Cleared by the next result / error (not at run start) or their ×. A grid
   that stops being drawn while focused — messages in its place, or EXPLAIN's plan (F7 from
-  the grid) — hands focus to the editor / a Table tab's WHERE (`flush_pending_focus`): gpui
+  the grid) — hands focus to the editor / a Table tab's WHERE (`keep_focus_off_hidden_grid`, in
+  `render`: what's drawn decides it): gpui
   dispatches keys for a focus that isn't in the rendered frame from the window ROOT, so no
   key would reach anything.
   - **Row cap** (the user's ask): a run from an editor (Query / Scratch / File tabs) loads at
