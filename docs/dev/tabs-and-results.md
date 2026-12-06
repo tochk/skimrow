@@ -4,9 +4,9 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
 
 - **Center is TABBED (Zed-style)** — `Workspace.tabs: Vec<Tab>` + `active: Option<usize>`
   (`None` = welcome pane). Each `Tab` (id, `TabKind::{Query,Scratch,Table}`, title) OWNS
-  its `editor`/`where_input`/`order_input`/`table` Entities + ALL result+edit state (headers/rows/
-  orig_rows/base_sql/last_sql/sort_state/edit_target/edit_cols/editing/current_row/
-  new_row_idx/pending/edited_cells/running) so switching tabs preserves each one's grid,
+  its `editor`/`where_input`/`order_input`/`table` Entities + ALL result+edit state (headers/
+  `edits` — rows + staged changes, `editing.md`/base_sql/last_sql/sort_state/edit_target/
+  edit_cols/editing/current_row/running) so switching tabs preserves each one's grid,
   selection, and staged edits. Key rules baked in:
   - **Empty ORDER BY box = primary-key order** (`Tab.table_pk`, `TableSql::new`'s
     `pk_order`): without any order Postgres returns rows as stored and an UPDATE moves a

@@ -40,8 +40,10 @@ crates/
                  query.rs   run/explain/sort/format, `QueryLog`, `drain_query`
                  session.rs per-connection saved tabs + the `store` disk shim
                             (in-memory under test)
-                 edit.rs    inline-edit staging/apply, row add/delete
-                 undo.rs    per-tab undo / redo of the staged changes
+                 staged.rs  a tab's rows + staged changes (`StagedEdits`, no gpui):
+                            the editing rules, unit-tested without a window
+                 edit.rs    inline editing: wraps staged.rs with cursor, status, apply
+                 undo.rs    per-tab undo / redo (snapshots of `StagedEdits`)
                  select.rs  grid row selection (`RowSel`), Explorer-style mouse
                  autoscroll.rs  middle-click autoscroll of the grid
                  keynav.rs  keyboard navigation + `bind_nav_keys` (ALL nav bindings)
@@ -140,9 +142,10 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
 - **Title bar**: the `Drag` area must not wrap the window controls, and nothing that
   contains the title bar may `track_focus` — either kills min / max / close on Windows.
   (`gpui.md`, `keyboard.md`)
-- **Staged edits** address a loaded row by its key AS LOADED; a row's UPDATEs merge
-  into one; Apply inside the tab's open transaction is a savepoint, never
-  `BEGIN … COMMIT`. A new entry point that changes staged state goes through
+- **Staged edits** live in `Tab.edits` (`staged.rs`): change them through its
+  operations, never field by field. They address a loaded row by its key AS LOADED; a
+  row's UPDATEs merge into one; Apply inside the tab's open transaction is a savepoint,
+  never `BEGIN … COMMIT`. A new entry point that changes staged state goes through
   `undoable`. (`editing.md`)
 - **Settings on disk** have one writer (the in-memory copy), are written atomically,
   and a file that can't be read is kept aside, never overwritten. (`workspace.md`)
