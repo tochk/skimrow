@@ -13,53 +13,52 @@ version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/tochk/skimrow"
-rust-version = "1.90"
+rust-version = "1.100"
 
 [workspace.dependencies]
 # UI stack
-# gpui-component 0.8 is on Zed's pre-release gpui, published as `gpui-pre`, and pins
+# gpui-component 0.12 is on Zed's pre-release gpui, published as `gpui-pre`, and pins
 # it exactly. Same `gpui` name in code.
-gpui = { package = "gpui-pre", version = "=0.3.10" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "wayland", "x11"] }
 # `tree-sitter-sql` is the one grammar we need; the `tree-sitter-languages` feature
 # would pull in all of them.
-gpui-component = { version = "0.8.1", features = ["tree-sitter-sql"] }
+gpui-component = { version = "0.12.0", features = ["tree-sitter-sql"] }
 # The embedded terminal's emulator (`terminal_view.rs`).
-alacritty_terminal = "0.25.1"
+alacritty_terminal = "0.26.0"
 flume = "0.12"
 portable-pty = "0.9"
 # The Files view's watcher (`workspace/files.rs`). Same version gpui-component
 # already pulls in.
-notify = "8.2.1"
+notify = "9.0.0"
 
 # Data layer
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tokio-postgres = "0.7.18"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2"
 rustls-native-certs = "0.8.5"
 futures-util = "0.3.34"
 # SSH tunnels (`skimrow-db/src/ssh.rs`). `ring`, like rustls, not the default aws-lc
 # (needs cmake + nasm to build on Windows).
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "rsa", "flate2"] }
 
 # Self-update (`skimrow-update`). ureq's `rustls` feature is rustls on `ring`
 # (like the rest of the tree, not aws-lc); the OS trust store is loaded with
 # rustls-native-certs (corporate CAs). zip: read deflate entries only.
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 semver = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Shared
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 thiserror = "2.0.21"
-sqlformat = "0.5"
+sqlformat = "0.5.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 directories = "6"
-toml = "1.1"
 
 [profile.release]
 strip = true

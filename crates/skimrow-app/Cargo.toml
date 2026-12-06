@@ -37,7 +37,7 @@ embed-resource = "3.0.12"
 gpui = { workspace = true, features = ["test-support"] }
 # Scrollbars read their mode from gpui-base's theme projection; a test checks it.
 # Same version gpui-component pins.
-gpui-base = "=0.8.1"
+gpui-base = "=0.12.0"
 # `DbHandle::idle` / `unserved`: handles the UI tests answer themselves.
 skimrow-db = { path = "../skimrow-db", features = ["test-support"] }
 # Enables `secret::probe` so the connect regression test can assert the keychain

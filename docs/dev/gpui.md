@@ -2,10 +2,11 @@
 
 UI-framework behaviour that fails silently or only at runtime, and the fixes in place. Part of the agent notes — see `AGENTS.md`.
 
-- **UI stack**: `gpui-pre` 0.3.10 (renamed to `gpui` in Cargo.toml; Zed's pre-release gpui,
+- **UI stack**: `gpui-pre` 0.3.15 (renamed to `gpui` in Cargo.toml; Zed's pre-release gpui,
   which gpui-component pins exactly) + `gpui-pre-platform` (`gpui_platform::application()`;
   platform backends are separate crates now, Linux renders through wgpu) + gpui-component
-  0.8.1. Things that changed under us and fail SILENTLY or only at runtime:
+  0.12.0 (needs Rust 1.100: gpui-pre's macros use `str::trim_prefix`). Things that changed
+  under us and fail SILENTLY or only at runtime:
   - **`set_value` no longer emits `InputEvent::Change`.** Use `replace_all` wherever a
     subscriber must hear it (session save, error marks, tree filter, shell setting, Format,
     header sort, the filter boxes' ×); it keeps undo history, so NOT for the cell inputs,
