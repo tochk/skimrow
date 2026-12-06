@@ -23,6 +23,10 @@ crates/
                `test-support`: the UI tests' DbHandle doubles.
   skimrow-config/  JSON settings (connections, theme, preferences), saved tabs +
                scratch per connection (tabs.rs), OS-keychain passwords (secret.rs).
+  skimrow-sql/     SQL text, no gpui and no database: statement splitting, the
+               statement under the cursor, command tags, ORDER BY wrapping /
+               reversing, error positions, formatting, quoting, the pool's
+               keyword checks. Used by the app and skimrow-db.
   skimrow-update/  self-update, no gpui: GitHub latest-release lookup, download +
                sha256 check, unpack, swap-in install (docs/dev/build-and-release.md).
   skimrow-app/     gpui app (bin `skimrow`): workspace/ (the UI). `Workspace` is the

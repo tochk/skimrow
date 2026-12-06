@@ -20,9 +20,9 @@ notify.workspace = true
 portable-pty.workspace = true
 skimrow-db = { path = "../skimrow-db" }
 skimrow-config = { path = "../skimrow-config" }
+skimrow-sql = { path = "../skimrow-sql" }
 skimrow-update = { path = "../skimrow-update" }
 anyhow.workspace = true
-sqlformat.workspace = true
 # lsp-types 0.97.0 (stable) matches gpui-component's, so our CompletionProvider
 # impl names the same types. The Rope type comes via gpui-component's re-export
 # (`gpui_component::Rope`) so we don't declare its beta `ropey` ourselves.

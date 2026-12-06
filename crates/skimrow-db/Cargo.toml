@@ -12,6 +12,7 @@ rust-version.workspace = true
 test-support = []
 
 [dependencies]
+skimrow-sql = { path = "../skimrow-sql" }
 tokio.workspace = true
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true

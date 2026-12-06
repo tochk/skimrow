@@ -18,6 +18,7 @@
 //! request froze gpui-component's menu on screen), and the next request
 //! starts a fresh server.
 
+use skimrow_sql::{list_item_start, word_start};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -374,18 +375,6 @@ fn write_config(cfg: &ConnectionConfig, n: u64) -> std::io::Result<PathBuf> {
 
 // ---- completion provider -------------------------------------------------
 
-/// Byte offset of the start of the identifier (`[A-Za-z0-9_]`) ending at
-/// `offset`. Returns `offset` when the char before the cursor isn't an
-/// identifier char (empty word).
-fn word_start(text: &str, offset: usize) -> usize {
-    let b = text.as_bytes();
-    let mut i = offset.min(b.len());
-    while i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
-        i -= 1;
-    }
-    i
-}
-
 /// Give every completion item an explicit `textEdit` replacing `start..end`
 /// (the typed word) with the completion text, so the editor replaces the prefix
 /// instead of inserting after it. Uses the item's `insert_text` if present, else
@@ -471,28 +460,6 @@ fn column_type(doc: &str) -> Option<String> {
     let ty = doc.split("\n\n").nth(1)?.replace('`', "");
     let ty = ty.trim().replace("PRIMARY KEY", "PK");
     (!ty.is_empty()).then_some(ty)
-}
-
-/// Byte offset where the comma-separated item under `offset` starts: just past
-/// the last top-level comma before it (none inside quotes or parentheses), else
-/// 0. sqls loses track of the columns after `col DESC,`, so a clause box only
-/// ever shows it the item being typed.
-fn list_item_start(text: &str, offset: usize) -> usize {
-    let mut start = 0;
-    let mut depth = 0i32;
-    let mut quote = None;
-    for (i, &b) in text.as_bytes()[..offset.min(text.len())].iter().enumerate() {
-        match (quote, b) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'\'' | b'"') => quote = Some(b),
-            (None, b'(') => depth += 1,
-            (None, b')') => depth -= 1,
-            (None, b',') if depth <= 0 => start = i + 1,
-            _ => {}
-        }
-    }
-    start
 }
 
 /// `SELECT * FROM s.t <keyword> ` — the statement a Table tab's WHERE / ORDER
@@ -735,16 +702,6 @@ mod tests {
         assert!(handle.completion("file:///t.sql", 0, 0).try_recv().is_err());
         // It died young: no restart until the backoff has passed.
         assert!(!handle.needs_restart());
-    }
-
-    #[test]
-    fn word_start_finds_identifier_start() {
-        assert_eq!(word_start("SELECT * FROM skimrow_sel", 21), 14); // "skimrow_sel"
-        assert_eq!(word_start("abc", 3), 0);
-        assert_eq!(word_start("a.b", 3), 2); // '.' breaks the word
-        assert_eq!(word_start("SELECT ", 7), 7); // trailing space -> empty word
-        assert_eq!(word_start("", 0), 0);
-        assert_eq!(word_start("id123", 5), 0);
     }
 
     fn pos(line: u32, character: u32) -> Position {

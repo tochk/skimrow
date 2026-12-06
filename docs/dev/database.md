@@ -19,7 +19,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   - **Transaction pinning.** A run that leaves a transaction open keeps its connection
     pinned to its session until a later run ends it, or the session closes (connection
     closed → server rolls back). Detected exactly: after a run that MIGHT begin one
-    (`may_begin`: mentions BEGIN/START) or ran pinned, `in_transaction` asks
+    (`skimrow_sql::may_begin`: mentions BEGIN/START) or ran pinned, `in_transaction` asks
     `SELECT now() <> statement_timestamp()` (inside a block `now()` is the block's start;
     error 25P02 = aborted block, still in it) — tokio-postgres drops the protocol's
     ReadyForQuery status byte, so there's no direct way. Reported to the UI as
@@ -29,7 +29,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
     A job on a pinned session knows it (`Ran.in_transaction` → `execute`): Apply then
     runs as a savepoint inside the user's transaction, never `BEGIN … COMMIT` (see
     `editing.md`).
-  - **No other session state survives.** `may_change_session` (SET, temp, PREPARE,
+  - **No other session state survives.** `skimrow_sql::may_change_session` (SET, temp, PREPARE,
     LISTEN, DECLARE, advisory locks — whole-word, any case; a hit in a string just costs a
     round trip) marks the connection dirty — kept across a pinned stretch, so a temp table
     made inside a transaction is caught when it ends — and it's `DISCARD ALL`ed before

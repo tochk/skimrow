@@ -39,6 +39,7 @@ use crate::{
     edit, query, ApplyOutcome, ConnId, ConnSetup, ConnectionConfig, DbError, DescribedResult,
     EditTarget, QueryEvent, RowEdit,
 };
+use skimrow_sql::{may_begin, may_change_session};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1130,37 +1131,6 @@ async fn execute(client: &Client, job: Job, in_transaction: bool) -> Option<Job>
             None
         }
     }
-}
-
-/// Whether `sql` has one of `words` as a whole word (any case). A cheap,
-/// conservative pre-check — a hit in a string or a comment only costs a
-/// round trip.
-fn mentions(sql: &str, words: &[&str]) -> bool {
-    sql.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|w| words.iter().any(|k| w.eq_ignore_ascii_case(k)))
-}
-
-/// SQL that might open a transaction block.
-fn may_begin(sql: &str) -> bool {
-    mentions(sql, &["begin", "start"])
-}
-
-/// SQL that might leave state on its connection beyond a transaction.
-fn may_change_session(sql: &str) -> bool {
-    mentions(
-        sql,
-        &[
-            "set",
-            "set_config",
-            "temp",
-            "temporary",
-            "prepare",
-            "listen",
-            "declare",
-            "pg_advisory_lock",
-            "pg_advisory_lock_shared",
-        ],
-    )
 }
 
 /// Whether the connection is inside a transaction block (one a run opened

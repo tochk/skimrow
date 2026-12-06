@@ -32,7 +32,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   skimrow_apply … RELEASE` inside it, undone with `ROLLBACK TO SAVEPOINT` on failure; a
   `BEGIN … COMMIT` there would commit the user's own uncommitted work. `ApplyOutcome`
   says which; the dialog and the status line say so too. Values are quoted by
-  `skimrow-db/src/quote.rs` (Postgres' `quote_literal` rule: `E'…'` when a backslash is in
+  `skimrow_sql::quote_str` (Postgres' `quote_literal` rule: `E'…'` when a backslash is in
   the value — `standard_conforming_strings` may be off). An UPDATE / DELETE matching no
   row is NOT an error (the user's call). "Don't ask again" (`Confirm.dont_ask` in the dialog's `Modal::ConfirmApply`, new per opening) counts
   only with Apply and clears `Settings.confirm_apply` (also a Settings checkbox) — then Apply
