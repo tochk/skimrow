@@ -1178,7 +1178,7 @@ impl Workspace {
 
     pub(super) fn tree_move(&mut self, m: TreeMove, cx: &mut Context<Self>) {
         if self.files_shown() {
-            return self.file_tree_move(m, cx);
+            return self.files.update(cx, |f, cx| f.step(m, cx));
         }
         self.tree.update(cx, |t, cx| t.step(m, cx));
     }
@@ -1187,7 +1187,7 @@ impl Workspace {
     /// expand it, or step into its first child.
     pub(super) fn tree_expand(&mut self, expand: bool, cx: &mut Context<Self>) {
         if self.files_shown() {
-            return self.file_tree_expand(expand, cx);
+            return self.files.update(cx, |f, cx| f.expand(expand, cx));
         }
         self.tree.update(cx, |t, cx| t.expand(expand, cx));
     }
@@ -1247,23 +1247,17 @@ impl Workspace {
 
     /// Shift+F10 / Menu key on the file tree: the selected row's menu.
     fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(meta) = self
-            .files
-            .state
-            .read(cx)
-            .selected_entry()
-            .and_then(|e| self.files.meta.get(&e.item().id).cloned())
-            .filter(view::has_file_menu)
-        else {
+        let files = self.files.read(cx);
+        let Some(meta) = files.selected_row(cx).filter(view::has_file_menu) else {
             return;
         };
-        let Some(bounds) = self.files.sel_bounds.get() else {
+        let Some(bounds) = files.sel_bounds.get() else {
             return;
         };
         let at: Point<Pixels> = gpui::point(bounds.left() + px(24.), bounds.bottom());
         let weak = cx.weak_entity();
-        let focus = self.files.focus.clone();
-        let root = self.files.root.clone();
+        let focus = files.focus.clone();
+        let root = files.root.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
         });

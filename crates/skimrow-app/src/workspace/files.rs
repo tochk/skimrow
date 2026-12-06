@@ -64,8 +64,10 @@ pub(super) enum FileMeta {
     },
 }
 
-/// The Files view's state: the folder, what has been listed of it, the
-/// widget's retained items and the keyboard focus.
+/// The Files view's tree, an entity of its own: the folder, what has been
+/// listed of it, the widget's retained items, the keyboard moves. It says
+/// when the directories it shows change (`FilesEvent`), for the workspace's
+/// watcher; the workspace picks the folder and opens the files.
 pub(super) struct FileTree {
     /// The folder shown — the current connection's (`Workspace::conn_folder`).
     pub(super) root: Option<PathBuf>,
@@ -91,14 +93,18 @@ pub(super) struct FileTree {
     pub(super) sel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bumped whenever the root changes: listings for an older one are dropped.
     pub(super) gen: u64,
-    /// The folder dialog is up.
-    pub(super) picking: bool,
     /// Select the first row once there are rows (the keyboard came to the
     /// tree before its listing did).
     pub(super) select_first: bool,
-    /// The file-system watcher (none under test, or where the OS refused one).
-    pub(super) watch: Option<FsWatch>,
 }
+
+/// What the file tree tells the workspace.
+pub(super) enum FilesEvent {
+    /// The directories it shows changed (the watcher follows them).
+    Shown,
+}
+
+impl gpui::EventEmitter<FilesEvent> for FileTree {}
 
 /// The watcher and what it watches: each directory the tree shows and each
 /// open file's directory, non-recursively (a folder can be huge; inotify
@@ -163,27 +169,27 @@ impl FsWatch {
 }
 
 impl FileTree {
-    pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| TreeState::new(cx));
         // The widget's own toggles (a click, its arrows): track them, and
         // list a directory each time it opens so it is never stale for long.
         cx.subscribe(&state, |this, _, event: &TreeEvent, cx| match event {
             TreeEvent::Expanded(id) => {
-                if let Some(FileMeta::Dir(dir)) = this.files.meta.get(id).cloned() {
-                    this.files.expanded.insert(dir.clone());
+                if let Some(FileMeta::Dir(dir)) = this.meta.get(id).cloned() {
+                    this.expanded.insert(dir.clone());
                     this.load_dir(dir, cx);
                 }
             }
             TreeEvent::Collapsed(id) => {
-                if let Some(FileMeta::Dir(dir)) = this.files.meta.get(id).cloned() {
-                    this.files.expanded.remove(&dir);
-                    this.sync_watches(cx);
+                if let Some(FileMeta::Dir(dir)) = this.meta.get(id).cloned() {
+                    this.expanded.remove(&dir);
+                    cx.emit(FilesEvent::Shown);
                 }
             }
         })
         .detach();
         cx.observe(&state, |this, state, cx| {
-            this.files.sel = state.read(cx).selected_entry().map(|e| e.item().id.clone());
+            this.sel = state.read(cx).selected_entry().map(|e| e.item().id.clone());
         })
         .detach();
         Self {
@@ -200,9 +206,7 @@ impl FileTree {
             focus: cx.focus_handle().tab_stop(true),
             sel_bounds: Rc::default(),
             gen: 0,
-            picking: false,
             select_first: false,
-            watch: None,
         }
     }
 
@@ -224,6 +228,233 @@ impl FileTree {
     /// The root's listing is being read.
     pub(super) fn loading(&self) -> bool {
         self.root.as_ref().is_some_and(|r| self.loads.contains(r))
+    }
+}
+
+impl FileTree {
+    /// Point the tree at `want` (the connection's folder). False = it already
+    /// was.
+    pub(super) fn set_root(&mut self, want: Option<PathBuf>, cx: &mut Context<Self>) -> bool {
+        if self.root == want {
+            return false;
+        }
+        self.reset();
+        self.root = want.clone();
+        if let Some(root) = want {
+            self.expanded.insert(root.clone());
+            self.load_dir(root, cx);
+        }
+        self.sync(cx);
+        true
+    }
+
+    /// List every open directory again.
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        for dir in open_dirs(&root, &self.dirs, &self.expanded) {
+            self.load_dir(dir, cx);
+        }
+    }
+
+    /// The header's Collapse all.
+    pub(super) fn collapse(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.expanded.retain(|d| Some(d) == root.as_ref());
+        self.sync(cx);
+    }
+
+    /// The directories it shows (the root and the open ones under it).
+    pub(super) fn shown_dirs(&self) -> Vec<PathBuf> {
+        match &self.root {
+            Some(root) => open_dirs(root, &self.dirs, &self.expanded),
+            None => Vec::new(),
+        }
+    }
+
+    /// `paths` changed on disk: list the directories it shows among them (or
+    /// holding them) again.
+    pub(super) fn relist(&mut self, paths: &HashSet<PathBuf>, cx: &mut Context<Self>) {
+        let shown: HashSet<PathBuf> = self.shown_dirs().into_iter().collect();
+        let mut relist: HashSet<PathBuf> = HashSet::new();
+        for path in paths {
+            if shown.contains(path) {
+                relist.insert(path.clone());
+            }
+            if let Some(parent) = path.parent().filter(|p| shown.contains(*p)) {
+                relist.insert(parent.to_path_buf());
+            }
+        }
+        for dir in relist {
+            self.load_dir(dir, cx);
+        }
+    }
+
+    /// The keyboard came to the tree: something selected (the first row,
+    /// once listed).
+    pub(super) fn select_something(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_index().is_some() {
+            return;
+        }
+        if self.items.is_empty() {
+            self.select_first = true;
+        } else {
+            self.step(TreeMove::First, cx);
+        }
+    }
+
+    /// Read `dir`'s listing off the UI thread (one at a time per directory).
+    pub(super) fn load_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.loads.insert(dir.clone()) {
+            return;
+        }
+        let gen = self.gen;
+        let listing = cx.background_spawn({
+            let dir = dir.clone();
+            async move { list_dir(&dir) }
+        });
+        cx.spawn(async move |this, cx| {
+            let listed = listing.await;
+            this.update(cx, |this, cx| {
+                if this.gen != gen {
+                    return;
+                }
+                this.loads.remove(&dir);
+                match listed {
+                    Ok(entries) => {
+                        this.failed.remove(&dir);
+                        this.dirs.insert(dir, entries);
+                    }
+                    Err(e) => {
+                        this.failed.insert(dir, e);
+                    }
+                }
+                this.sync(cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Rebuild the widget's items from what is listed, keeping the selection
+    /// (or landing a pending reveal).
+    pub(super) fn sync(&mut self, cx: &mut Context<Self>) {
+        let (items, meta) = match &self.root {
+            Some(root) => build_file_tree(root, &self.dirs, &self.expanded, &self.failed),
+            None => (Vec::new(), HashMap::new()),
+        };
+        self.meta = meta;
+        self.items = items.clone();
+        let mut reveal = false;
+        let sel_id = match &self.pending_reveal {
+            Some(id) if tree::flat_index_of(&self.items, id).is_some() => {
+                reveal = true;
+                self.pending_reveal.take()
+            }
+            _ => self.sel.clone(),
+        };
+        cx.emit(FilesEvent::Shown);
+        let mut sel_ix = sel_id.and_then(|id| tree::flat_index_of(&self.items, &id));
+        if self.select_first && !self.items.is_empty() {
+            self.select_first = false;
+            sel_ix = sel_ix.or(Some(0));
+        }
+        self.state.update(cx, |ts, cx| {
+            ts.set_items(items, cx);
+            ts.set_selected_index(sel_ix, cx);
+            if reveal {
+                if let Some(ix) = sel_ix {
+                    ts.scroll_to_item(ix, ScrollStrategy::Center);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Select `path`'s row, opening the directories down to it.
+    pub(super) fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if !path.starts_with(&root) {
+            return;
+        }
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| d.starts_with(&root)) {
+            if self.expanded.insert(d.to_path_buf()) || !self.dirs.contains_key(d) {
+                self.load_dir(d.to_path_buf(), cx);
+            }
+            dir = d.parent();
+        }
+        self.pending_reveal = Some(path_id(path));
+        self.sync(cx);
+    }
+
+    /// The row the file tree has selected, and what it is.
+    pub(super) fn selected_row(&self, cx: &App) -> Option<FileMeta> {
+        let state = self.state.read(cx);
+        let id = state.selected_entry()?.item().id.clone();
+        self.meta.get(&id).cloned()
+    }
+
+    pub(super) fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.state.update(cx, |ts, cx| {
+            let strategy = if ts.selected_index().is_some_and(|old| ix < old) {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Bottom
+            };
+            ts.set_selected_index(Some(ix), cx);
+            ts.scroll_to_item(ix, strategy);
+        });
+    }
+
+    pub(super) fn step(&mut self, m: TreeMove, cx: &mut Context<Self>) {
+        let len = flatten(&self.items).len();
+        let cur = self.state.read(cx).selected_index();
+        if let Some(ix) = tree_step(cur, len, m) {
+            self.select(ix, cx);
+        }
+    }
+
+    /// Left: collapse the selected directory, or step out to its parent.
+    /// Right: expand it, or step into its first entry.
+    pub(super) fn expand(&mut self, expand: bool, cx: &mut Context<Self>) {
+        let nodes = flatten(&self.items);
+        let Some(ix) = self.state.read(cx).selected_index() else {
+            return;
+        };
+        let Some(node) = nodes.get(ix) else {
+            return;
+        };
+        if node.folder && node.expanded != expand {
+            let Some(FileMeta::Dir(dir)) = self.meta.get(&node.id).cloned() else {
+                return;
+            };
+            if expand {
+                self.expanded.insert(dir.clone());
+                self.load_dir(dir, cx);
+            } else {
+                self.expanded.remove(&dir);
+            }
+            self.sel = Some(node.id.clone());
+            self.sync(cx);
+        } else if expand {
+            if node.folder && ix + 1 < nodes.len() {
+                self.select(ix + 1, cx);
+            }
+        } else if let Some(parent) = parent_index(&nodes, ix) {
+            self.select(parent, cx);
+        }
+    }
+
+    /// A failed listing's row: try again.
+    pub(super) fn retry_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.failed.remove(&dir);
+        self.load_dir(dir, cx);
+        self.sync(cx);
     }
 }
 
@@ -480,6 +711,17 @@ pub(super) struct Unsaved {
 }
 
 impl Workspace {
+    /// The Files view's tree, its entity made and wired up (from `new`).
+    pub(super) fn new_file_tree(cx: &mut Context<Self>) -> Entity<FileTree> {
+        let files = cx.new(FileTree::new);
+        cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&files, |this, _, event: &FilesEvent, cx| match event {
+            FilesEvent::Shown => this.sync_watches(cx),
+        })
+        .detach();
+        files
+    }
+
     // ---- the folder --------------------------------------------------------
 
     /// The folder of the current connection (`None` = not chosen, or no
@@ -518,10 +760,10 @@ impl Workspace {
 
     /// The OS folder dialog; the folder picked becomes the connection's.
     pub(super) fn choose_folder(&mut self, cx: &mut Context<Self>) {
-        if self.conn_key.is_none() || self.files.picking {
+        if self.conn_key.is_none() || self.picking_folder {
             return;
         }
-        self.files.picking = true;
+        self.picking_folder = true;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -532,7 +774,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let picked = picked.await;
             this.update(cx, |this, cx| {
-                this.files.picking = false;
+                this.picking_folder = false;
                 match picked {
                     // Meanwhile on another connection: not its folder.
                     Ok(Ok(Some(paths))) if this.conn_key == key => {
@@ -592,16 +834,9 @@ impl Workspace {
     /// it already is (cheap — `render` calls it while Files shows).
     pub(super) fn sync_file_root(&mut self, cx: &mut Context<Self>) {
         let want = self.conn_folder();
-        if self.files.root == want {
+        if !self.files.update(cx, |f, cx| f.set_root(want, cx)) {
             return;
         }
-        self.files.reset();
-        self.files.root = want.clone();
-        if let Some(root) = want {
-            self.files.expanded.insert(root.clone());
-            self.load_dir(root, cx);
-        }
-        self.sync_file_tree(cx);
         // The file being worked on, found in the new tree.
         if let Some(path) = self
             .active_tab(cx)
@@ -615,192 +850,33 @@ impl Workspace {
     /// List the folder and every open directory again.
     pub(super) fn refresh_files(&mut self, cx: &mut Context<Self>) {
         self.sync_file_root(cx);
-        let Some(root) = self.files.root.clone() else {
-            return;
-        };
-        for dir in open_dirs(&root, &self.files.dirs, &self.files.expanded) {
-            self.load_dir(dir, cx);
-        }
+        self.files.update(cx, |f, cx| f.refresh(cx));
     }
 
-    /// The Files header's Collapse all.
-    pub(super) fn collapse_files(&mut self, cx: &mut Context<Self>) {
-        self.files
-            .expanded
-            .retain(|d| Some(d) == self.files.root.as_ref());
-        self.sync_file_tree(cx);
-    }
-
-    /// Read `dir`'s listing off the UI thread (one at a time per directory).
-    pub(super) fn load_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        if !self.files.loads.insert(dir.clone()) {
-            return;
-        }
-        let gen = self.files.gen;
-        let listing = cx.background_spawn({
-            let dir = dir.clone();
-            async move { list_dir(&dir) }
-        });
-        self.spawn_db(cx, listing, move |this, listed, cx| {
-            if this.files.gen != gen {
-                return;
-            }
-            this.files.loads.remove(&dir);
-            match listed {
-                Ok(entries) => {
-                    this.files.failed.remove(&dir);
-                    this.files.dirs.insert(dir, entries);
-                }
-                Err(e) => {
-                    this.files.failed.insert(dir, e);
-                }
-            }
-            this.sync_file_tree(cx);
-        });
-        cx.notify();
-    }
-
-    /// Rebuild the widget's items from what is listed, keeping the selection
-    /// (or landing a pending reveal).
-    pub(super) fn sync_file_tree(&mut self, cx: &mut Context<Self>) {
-        let (items, meta) = match &self.files.root {
-            Some(root) => build_file_tree(
-                root,
-                &self.files.dirs,
-                &self.files.expanded,
-                &self.files.failed,
-            ),
-            None => (Vec::new(), HashMap::new()),
-        };
-        self.files.meta = meta;
-        self.files.items = items.clone();
-        let mut reveal = false;
-        let sel_id = match &self.files.pending_reveal {
-            Some(id) if tree::flat_index_of(&self.files.items, id).is_some() => {
-                reveal = true;
-                self.files.pending_reveal.take()
-            }
-            _ => self.files.sel.clone(),
-        };
-        self.sync_watches(cx);
-        let mut sel_ix = sel_id.and_then(|id| tree::flat_index_of(&self.files.items, &id));
-        if self.files.select_first && !self.files.items.is_empty() {
-            self.files.select_first = false;
-            sel_ix = sel_ix.or(Some(0));
-        }
-        self.files.state.update(cx, |ts, cx| {
-            ts.set_items(items, cx);
-            ts.set_selected_index(sel_ix, cx);
-            if reveal {
-                if let Some(ix) = sel_ix {
-                    ts.scroll_to_item(ix, ScrollStrategy::Center);
-                }
-            }
-        });
-        cx.notify();
-    }
-
-    /// Select `path`'s row, opening the directories down to it.
+    /// Select `path`'s row in the Files view (see `FileTree::reveal`).
     pub(super) fn reveal_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(root) = self.files.root.clone() else {
-            return;
-        };
-        if !path.starts_with(&root) {
-            return;
-        }
-        let mut dir = path.parent();
-        while let Some(d) = dir.filter(|d| d.starts_with(&root)) {
-            if self.files.expanded.insert(d.to_path_buf()) || !self.files.dirs.contains_key(d) {
-                self.load_dir(d.to_path_buf(), cx);
-            }
-            dir = d.parent();
-        }
-        self.files.pending_reveal = Some(path_id(path));
-        self.sync_file_tree(cx);
+        self.files.update(cx, |f, cx| f.reveal(path, cx));
     }
 
     // ---- the tree's keys and clicks ---------------------------------------
 
-    /// The row the file tree has selected, and what it is.
-    fn selected_file_row(&self, cx: &App) -> Option<FileMeta> {
-        let state = self.files.state.read(cx);
-        let id = state.selected_entry()?.item().id.clone();
-        self.files.meta.get(&id).cloned()
-    }
-
-    pub(super) fn file_tree_select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.files.state.update(cx, |ts, cx| {
-            let strategy = if ts.selected_index().is_some_and(|old| ix < old) {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
-            ts.set_selected_index(Some(ix), cx);
-            ts.scroll_to_item(ix, strategy);
-        });
-    }
-
-    pub(super) fn file_tree_move(&mut self, m: TreeMove, cx: &mut Context<Self>) {
-        let len = flatten(&self.files.items).len();
-        let cur = self.files.state.read(cx).selected_index();
-        if let Some(ix) = tree_step(cur, len, m) {
-            self.file_tree_select(ix, cx);
-        }
-    }
-
-    /// Left: collapse the selected directory, or step out to its parent.
-    /// Right: expand it, or step into its first entry.
-    pub(super) fn file_tree_expand(&mut self, expand: bool, cx: &mut Context<Self>) {
-        let nodes = flatten(&self.files.items);
-        let Some(ix) = self.files.state.read(cx).selected_index() else {
-            return;
-        };
-        let Some(node) = nodes.get(ix) else {
-            return;
-        };
-        if node.folder && node.expanded != expand {
-            let Some(FileMeta::Dir(dir)) = self.files.meta.get(&node.id).cloned() else {
-                return;
-            };
-            if expand {
-                self.files.expanded.insert(dir.clone());
-                self.load_dir(dir, cx);
-            } else {
-                self.files.expanded.remove(&dir);
-            }
-            self.files.sel = Some(node.id.clone());
-            self.sync_file_tree(cx);
-        } else if expand {
-            if node.folder && ix + 1 < nodes.len() {
-                self.file_tree_select(ix + 1, cx);
-            }
-        } else if let Some(parent) = parent_index(&nodes, ix) {
-            self.file_tree_select(parent, cx);
-        }
-    }
-
     /// Enter on the file tree: open the selected file and go to its editor;
     /// on a directory, open / close it.
     pub(super) fn open_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_file_row(cx) {
+        match self.files.read(cx).selected_row(cx) {
             Some(FileMeta::File(path)) => {
                 self.open_file_tab(path, window, cx);
                 self.focus_editor(window, cx);
             }
             Some(FileMeta::Dir(dir)) => {
-                let open = self.files.expanded.contains(&dir);
-                self.file_tree_expand(!open, cx);
+                let open = self.files.read(cx).expanded.contains(&dir);
+                self.files.update(cx, |f, cx| f.expand(!open, cx));
             }
-            Some(FileMeta::Failed { dir, .. }) => self.retry_dir(dir, cx),
+            Some(FileMeta::Failed { dir, .. }) => {
+                self.files.update(cx, |f, cx| f.retry_dir(dir, cx));
+            }
             _ => {}
         }
-    }
-
-    /// A failed listing's row: try again.
-    pub(super) fn retry_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        self.files.failed.remove(&dir);
-        self.load_dir(dir, cx);
-        self.sync_file_tree(cx);
     }
 
     /// A click on a file's name: open it and keep the keyboard in the tree
@@ -816,24 +892,18 @@ impl Workspace {
         if double {
             self.focus_editor(window, cx);
         } else {
-            self.files.focus.focus(window, cx);
+            self.files.read(cx).focus.clone().focus(window, cx);
         }
     }
 
     /// Ctrl+Shift+B / the palette: the Files view, with the keyboard in it.
     pub(super) fn focus_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar(SidebarView::Files, cx);
-        if self.files.root.is_none() {
+        if self.files.read(cx).root.is_none() {
             return;
         }
-        self.files.focus.focus(window, cx);
-        if self.files.state.read(cx).selected_index().is_none() {
-            if self.files.items.is_empty() {
-                self.files.select_first = true;
-            } else {
-                self.file_tree_move(TreeMove::First, cx);
-            }
-        }
+        self.files.read(cx).focus.clone().focus(window, cx);
+        self.files.update(cx, |f, cx| f.select_something(cx));
         cx.notify();
     }
 
@@ -1137,7 +1207,7 @@ impl Workspace {
         });
         match watcher {
             Ok(watcher) => {
-                self.files.watch = Some(FsWatch {
+                self.watch = Some(FsWatch {
                     watcher,
                     dirs: HashMap::new(),
                 });
@@ -1155,7 +1225,7 @@ impl Workspace {
                     paths.extend(more);
                 }
                 let alive = this.update_in(cx, |this, window, cx| {
-                    let Some(watch) = &this.files.watch else {
+                    let Some(watch) = &this.watch else {
                         return;
                     };
                     let ours: HashSet<PathBuf> =
@@ -1176,21 +1246,16 @@ impl Workspace {
     /// Watch what needs watching now: the directories the tree shows and
     /// those of the open files.
     pub(super) fn sync_watches(&mut self, cx: &App) {
-        if self.files.watch.is_none() {
+        if self.watch.is_none() {
             return;
         }
-        let mut want: HashSet<PathBuf> = match &self.files.root {
-            Some(root) => open_dirs(root, &self.files.dirs, &self.files.expanded)
-                .into_iter()
-                .collect(),
-            None => HashSet::new(),
-        };
+        let mut want: HashSet<PathBuf> = self.files.read(cx).shown_dirs().into_iter().collect();
         want.extend(
             self.all_tabs(cx)
                 .filter_map(|t| t.file_path()?.parent())
                 .map(Path::to_path_buf),
         );
-        if let Some(watch) = &mut self.files.watch {
+        if let Some(watch) = &mut self.watch {
             watch.set(&want);
         }
     }
@@ -1204,23 +1269,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(root) = self.files.root.clone() {
-            let shown: HashSet<PathBuf> = open_dirs(&root, &self.files.dirs, &self.files.expanded)
-                .into_iter()
-                .collect();
-            let mut relist: HashSet<PathBuf> = HashSet::new();
-            for path in paths {
-                if shown.contains(path) {
-                    relist.insert(path.clone());
-                }
-                if let Some(parent) = path.parent().filter(|p| shown.contains(*p)) {
-                    relist.insert(parent.to_path_buf());
-                }
-            }
-            for dir in relist {
-                self.load_dir(dir, cx);
-            }
-        }
+        self.files.update(cx, |f, cx| f.relist(paths, cx));
         let ids: Vec<u64> = self
             .all_tabs(cx)
             .filter(|t| t.file_path().is_some_and(|p| paths.contains(p)))
@@ -1661,10 +1710,10 @@ mod tests {
         });
         cx.run_until_parked();
         window
-            .update(cx, |ws, _, _| {
-                assert_eq!(ws.files.root.as_deref(), Some(root.as_path()));
-                assert_eq!(ws.files.items.len(), 1);
-                assert_eq!(ws.files.items[0].label.as_ref(), "q.sql");
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.files.read(cx).root.as_deref(), Some(root.as_path()));
+                assert_eq!(ws.files.read(cx).items.len(), 1);
+                assert_eq!(ws.files.read(cx).items[0].label.as_ref(), "q.sql");
             })
             .unwrap();
         // Chosen: showing the view again doesn't ask.
@@ -1704,7 +1753,7 @@ mod tests {
                 assert_eq!(ws.conn_folder(), None);
                 ws.set_conn_folder(PathBuf::from("/srv/b"), cx);
                 assert_eq!(ws.settings.connections[1].folder, "/srv/b");
-                assert_eq!(ws.files.root.as_deref(), Some(Path::new("/srv/b")));
+                assert_eq!(ws.files.read(cx).root.as_deref(), Some(Path::new("/srv/b")));
                 // No connection picked: no folder, and nothing to set it on.
                 ws.conn_key = None;
                 assert_eq!(ws.conn_folder(), None);
@@ -1980,7 +2029,7 @@ mod tests {
                 let tab = ws.active_tab(cx).unwrap();
                 assert_eq!(tab.editor().unwrap().read(cx).value().as_ref(), "select 1;");
                 // Its row is the selected one.
-                assert_eq!(ws.files.sel, Some(path_id(&root.join("only.sql"))));
+                assert_eq!(ws.files.read(cx).sel, Some(path_id(&root.join("only.sql"))));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -2098,10 +2147,10 @@ mod tests {
         cx.run_until_parked();
         let labels = |cx: &mut TestAppContext| {
             window
-                .update(cx, |ws, _, _| {
-                    flatten(&ws.files.items)
+                .update(cx, |ws, _, cx| {
+                    flatten(&ws.files.read(cx).items)
                         .iter()
-                        .map(|n| ws.files.meta.get(&n.id).cloned())
+                        .map(|n| ws.files.read(cx).meta.get(&n.id).cloned())
                         .filter_map(|m| match m {
                             Some(FileMeta::Dir(p) | FileMeta::File(p)) => {
                                 Some(relative_to(&p, &root).unwrap().display().to_string())
@@ -2122,8 +2171,8 @@ mod tests {
         // opened).
         window
             .update(cx, |ws, _, cx| {
-                ws.file_tree_move(TreeMove::First, cx);
-                ws.file_tree_expand(true, cx);
+                ws.files.update(cx, |f, cx| f.step(TreeMove::First, cx));
+                ws.files.update(cx, |f, cx| f.expand(true, cx));
             })
             .unwrap();
         cx.run_until_parked();
@@ -2213,21 +2262,21 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _, cx| {
-                assert_eq!(ws.files.items.len(), 1);
-                ws.file_tree_move(TreeMove::First, cx);
-                ws.file_tree_expand(true, cx);
+                assert_eq!(ws.files.read(cx).items.len(), 1);
+                ws.files.update(cx, |f, cx| f.step(TreeMove::First, cx));
+                ws.files.update(cx, |f, cx| f.expand(true, cx));
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, _, cx| {
-                let sub = &ws.files.items[0];
+                let sub = &ws.files.read(cx).items[0];
                 assert!(sub.is_expanded());
                 assert_eq!(sub.children[0].label.as_ref(), "inner.sql");
                 // Left: closed again.
-                ws.file_tree_expand(false, cx);
-                assert!(!ws.files.items[0].is_expanded());
-                assert!(!ws.files.expanded.contains(&root.join("sub")));
+                ws.files.update(cx, |f, cx| f.expand(false, cx));
+                assert!(!ws.files.read(cx).items[0].is_expanded());
+                assert!(!ws.files.read(cx).expanded.contains(&root.join("sub")));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);

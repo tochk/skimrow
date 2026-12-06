@@ -116,7 +116,13 @@ pub struct Workspace {
     /// Sidebar schema tree (see `tree.rs`).
     tree: Entity<SchemaTree>,
     /// The sidebar's other view: the connection's folder (see `files.rs`).
-    files: FileTree,
+    files: Entity<FileTree>,
+    /// The folder dialog is up.
+    picking_folder: bool,
+    /// The file-system watcher (none under test, or where the OS refused
+    /// one): the directories the Files view shows and those of the open
+    /// files (`files.rs`).
+    watch: Option<files::FsWatch>,
     /// Which of the two the sidebar shows.
     sidebar: SidebarView,
     /// A tree row's keyboard-opened context menu and where it shows (either
@@ -302,7 +308,7 @@ impl Workspace {
 
         let form = ConnForm::new(window, cx);
         let tree = Self::new_schema_tree(db.clone(), window, cx);
-        let files = FileTree::new(cx);
+        let files = Self::new_file_tree(cx);
         // Back from another app: the files may have changed meanwhile (the
         // watcher may have missed it, e.g. on a network drive).
         cx.observe_window_activation(window, |this, window, cx| {
@@ -366,6 +372,8 @@ impl Workspace {
             status: "Not connected".into(),
             tree,
             files,
+            picking_folder: false,
+            watch: None,
             sidebar: SidebarView::default(),
             sidebar_menu: None,
             // Handy for the env connection, which has nowhere to save one.

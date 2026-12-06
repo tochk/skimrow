@@ -280,7 +280,8 @@ impl Workspace {
                 )
                 .into_any_element()];
         }
-        let Some(root) = self.files.root.clone() else {
+        let files = self.files.read(cx);
+        let Some(root) = files.root.clone() else {
             return vec![v_flex()
                 .p_3()
                 .gap_2()
@@ -292,7 +293,7 @@ impl Workspace {
                             .tab_stop(false)
                             .icon(Icon::empty().path("icons/folder-open.svg"))
                             .label("Open folder…")
-                            .loading(self.files.picking)
+                            .loading(self.picking_folder)
                             .loading_icon(loader_icon())
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)),
@@ -342,7 +343,7 @@ impl Workspace {
                     "icons/folder-open.svg",
                     "Open another folder",
                 )
-                .loading(self.files.picking)
+                .loading(self.picking_folder)
                 .loading_icon(loader_icon())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
             )
@@ -352,11 +353,13 @@ impl Workspace {
                     "icons/chevrons-down-up.svg",
                     "Collapse all",
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_files(cx))),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.files.update(cx, |f, cx| f.collapse(cx))
+                })),
             )
             .child(
                 button("files-refresh", "icons/refresh-cw.svg", "Refresh files")
-                    .loading(self.files.loading())
+                    .loading(files.loading())
                     .loading_icon(loader_icon())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_files(cx))),
             );
@@ -365,14 +368,14 @@ impl Workspace {
             .flex_grow(1.)
             .min_h(px(0.))
             // As the schema tree: our focus + key context around the widget.
-            .track_focus(&self.files.focus)
+            .track_focus(&files.focus)
             .key_context(if self.settings.vim_navigation {
                 "FileTree vim"
             } else {
                 "FileTree"
             })
             .child(tree(
-                &self.files.state,
+                &files.state,
                 move |ix, entry, selected, window, cx| {
                     file_tree_row(ix, entry, selected, &weak, window, cx)
                 },
@@ -4104,7 +4107,8 @@ fn file_tree_row(
     let (meta, tree_state, sel_bounds, root, open) = match weak.upgrade() {
         Some(ws) => {
             let ws = ws.read(cx);
-            let meta = ws.files.meta.get(&item.id).cloned();
+            let files = ws.files.read(cx);
+            let meta = files.meta.get(&item.id).cloned();
             // The active tab's file, as Zed marks it.
             let open = match (&meta, ws.active_tab(cx).and_then(|t| t.file_path())) {
                 (Some(files::FileMeta::File(p)), Some(active)) => p.as_path() == active,
@@ -4112,9 +4116,9 @@ fn file_tree_row(
             };
             (
                 meta,
-                Some(ws.files.state.clone()),
-                Some(ws.files.sel_bounds.clone()),
-                ws.files.root.clone(),
+                Some(files.state.clone()),
+                Some(files.sel_bounds.clone()),
+                files.root.clone(),
                 open,
             )
         }
@@ -4218,7 +4222,10 @@ fn file_tree_row(
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         let dir = dir.clone();
-                        weak.update(cx, |this, cx| this.retry_dir(dir, cx)).ok();
+                        weak.update(cx, |this, cx| {
+                            this.files.update(cx, |f, cx| f.retry_dir(dir, cx))
+                        })
+                        .ok();
                     }),
             )
         }
@@ -4303,7 +4310,10 @@ pub(super) fn file_menu(
         files::FileMeta::Dir(dir) => {
             let (d, w) = (dir.clone(), weak.clone());
             let menu = menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
-                w.update(cx, |this, cx| this.load_dir(d.clone(), cx)).ok();
+                w.update(cx, |this, cx| {
+                    this.files.update(cx, |f, cx| f.load_dir(d.clone(), cx))
+                })
+                .ok();
             }));
             paths(menu.separator(), dir)
         }
