@@ -40,6 +40,7 @@ impl AfterDiscard {
                     "Discard and close"
                 }
                 files::AfterUnsaved::Quit => "Discard and quit",
+                files::AfterUnsaved::Restart => "Discard and restart",
                 files::AfterUnsaved::Connect { .. } => "Discard and switch",
                 files::AfterUnsaved::Disconnect => "Discard and disconnect",
             },
@@ -57,6 +58,7 @@ impl AfterDiscard {
                 },
                 files::AfterUnsaved::CloseWindow => "Closing the window".to_string(),
                 files::AfterUnsaved::Quit => "Quitting".to_string(),
+                files::AfterUnsaved::Restart => "Restarting".to_string(),
                 files::AfterUnsaved::Connect { .. } => "Switching the connection".to_string(),
                 files::AfterUnsaved::Disconnect => "Disconnecting".to_string(),
             },

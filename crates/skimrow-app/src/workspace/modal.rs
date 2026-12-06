@@ -34,8 +34,9 @@ pub(super) enum Modal {
     ConfirmApply(Confirm),
     /// "Trust this SSH server?" — its host key is new.
     TrustHostKey(Box<TrustHostKey>),
-    /// "Restart to update?" — restarting would lose staged edits, an open
-    /// transaction or a running query (`Workspace::unsaved_work`).
+    /// "Restart to update?" — after the staged-changes and unsaved-files
+    /// questions, when restarting would end an open transaction or a running
+    /// query (`Workspace::restart_interrupts`).
     ConfirmRestart,
     /// "Save changes to …?" — before a step drops File tabs with unsaved
     /// changes: the tabs and the step.

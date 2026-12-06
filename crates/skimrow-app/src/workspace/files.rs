@@ -723,6 +723,8 @@ pub(super) enum AfterUnsaved {
     Disconnect,
     /// Close the window and end the app.
     Quit,
+    /// Install the downloaded update and relaunch.
+    Restart,
 }
 
 /// The question the unsaved-changes dialog asks: about these File tabs,
@@ -1520,6 +1522,7 @@ impl Workspace {
             AfterUnsaved::CloseWindow => self.close_window_now(window, cx),
             AfterUnsaved::Disconnect => self.disconnect_now(cx),
             AfterUnsaved::Quit => self.quit_now(window, cx),
+            AfterUnsaved::Restart => self.restart_now(window, cx),
         }
     }
 

@@ -1403,7 +1403,7 @@ impl Workspace {
             .release()
             .map(|r| r.version.to_string())
             .unwrap_or_default();
-        let lost = self.unsaved_work(cx);
+        let lost = self.restart_interrupts(cx);
         let body =
             v_flex()
                 .p_4()
@@ -1422,15 +1422,15 @@ impl Workspace {
                     ),
                 )
                 .child(div().text_xs().text_color(c.fg_dim).child(
-                    "Restarting discards staged changes and unsaved file edits, and rolls \
-                 back open transactions. Otherwise the update installs when you quit.",
+                    "Restarting rolls back open transactions and stops running queries. \
+                     Otherwise the update installs when you quit.",
                 ))
                 .child(
                     h_flex()
                         .pt_1()
                         .gap_2()
                         .justify_end()
-                        .child(Button::new("restart-later").label("Not now").on_click(
+                        .child(Button::new("restart-cancel").label("Cancel").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
                         ))
                         .child(
