@@ -516,30 +516,9 @@ impl Workspace {
         self.updater.update(cx, |u, cx| u.check(manual, cx));
     }
 
-    /// What a restart would cut short that the closing questions don't ask
-    /// about (staged changes and unsaved files come first): an open
-    /// transaction, a running query, changes being applied. One line per tab.
-    pub(super) fn restart_interrupts(&self, cx: &App) -> Vec<String> {
-        self.all_tabs(cx)
-            .filter_map(|t| {
-                let mut what = Vec::new();
-                if t.in_transaction {
-                    what.push("an open transaction");
-                }
-                if t.applying.is_some() {
-                    what.push("changes being applied");
-                } else if t.running {
-                    what.push("a running query");
-                }
-                (!what.is_empty()).then(|| format!("“{}”: {}", t.title, what.join(", ")))
-            })
-            .collect()
-    }
-
     /// The title-bar button (and skimrow → Restart to Update): install and
-    /// relaunch. A closing step like Quit: staged changes and unsaved files
-    /// are asked about first (`ask_before_closing`), then what is still
-    /// running (`restart_now`).
+    /// relaunch. A closing step like Quit: staged changes, unsaved files and
+    /// what is still running are asked about first (`ask_before_closing`).
     pub(super) fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.update_state(cx), UpdateState::Ready { .. }) {
             self.status = "No update is downloaded yet".into();
@@ -548,18 +527,8 @@ impl Workspace {
         }
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         if !self.ask_before_closing(&all, files::AfterUnsaved::Restart, cx) {
-            self.restart_now(window, cx);
+            self.install_and_restart(window, cx);
         }
-    }
-
-    /// Past the staged-changes and unsaved-files questions: ask about an open
-    /// transaction or a running query (a restart ends them), else restart.
-    pub(super) fn restart_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.restart_interrupts(cx).is_empty() {
-            self.show_modal(Modal::ConfirmRestart, cx);
-            return;
-        }
-        self.install_and_restart(window, cx);
     }
 
     /// Save what the close paths save (geometry, tabs, scratch), then have
@@ -760,11 +729,14 @@ mod tests {
                     staged: staged("1.2.3"),
                 };
                 set_state(ws, ready, cx);
-                let lost = ws.restart_interrupts(cx);
+                let lost = ws.closing_interrupts(cx);
                 assert_eq!(lost.len(), 1);
                 assert!(lost[0].contains("open transaction"), "{lost:?}");
                 ws.request_update_restart(window, cx);
-                assert!(ws.is_modal(Modal::ConfirmRestart));
+                assert!(matches!(
+                    ws.modal,
+                    Some(Modal::ConfirmInterrupt(files::AfterUnsaved::Restart))
+                ));
                 // Nothing was installed or restarted: still ready.
                 assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
             })
@@ -789,7 +761,7 @@ mod tests {
                     staged: staged("1.2.3"),
                 };
                 set_state(ws, ready, cx);
-                assert!(ws.restart_interrupts(cx).is_empty(), "staged ≠ interrupted");
+                assert!(ws.closing_interrupts(cx).is_empty(), "staged ≠ interrupted");
 
                 ws.request_update_restart(window, cx);
                 match &ws.modal {
@@ -801,7 +773,7 @@ mod tests {
                 assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
 
                 ws.confirm_discard(window, cx);
-                assert!(!ws.is_modal(Modal::ConfirmRestart));
+                assert!(!matches!(ws.modal, Some(Modal::ConfirmInterrupt(_))));
                 // On to the install (which can't find one under test).
                 assert!(matches!(ws.update_state(cx), UpdateState::Failed { .. }));
             })
@@ -834,7 +806,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.request_update_restart(window, cx);
-                assert!(!ws.is_modal(Modal::ConfirmRestart));
+                assert!(!matches!(ws.modal, Some(Modal::ConfirmInterrupt(_))));
                 assert!(ws.status.contains("No update"));
             })
             .unwrap();

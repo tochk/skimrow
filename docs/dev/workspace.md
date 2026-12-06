@@ -210,6 +210,10 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     once answered), `on_window_should_close` (returns false while asking) and the Linux
     title-bar × (`request_close_window` → `close_window_now`, which does what the close
     hooks did, then `remove_window`). Restart to update is one too (`AfterUnsaved::Restart`).
+    Quit, closing the window and Restart end the app, so after those two questions
+    they ask a last one when an open transaction (rolled back) or a running query
+    would end: `ask_interrupts` → `Modal::ConfirmInterrupt(step)` ("Quit skimrow?",
+    Cancel / Quit). Closing tabs, switching or closing the connection don't.
     Not covered: macOS Cmd+Q (`on_app_quit` can't veto).
   - **Watcher** (`FsWatch`, `notify` 8 — the version gpui-component already pulls in): the
     directories the tree SHOWS (`open_dirs`) + each open file's directory, NON-recursively

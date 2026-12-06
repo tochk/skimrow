@@ -1395,15 +1395,37 @@ impl Workspace {
         self.modal_layer(v_flex().mt(px(26.)).w(px(520.)).child(body), cx)
     }
 
-    /// "Restart to update?" — restarting now would throw work away.
-    fn render_confirm_restart(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// "Quit skimrow?" / "Close the window?" / "Restart to update?" — doing
+    /// it now would end an open transaction or a running query.
+    fn render_confirm_interrupt(
+        &self,
+        then: &files::AfterUnsaved,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = palette(cx);
-        let version = self
-            .update_state(cx)
-            .release()
-            .map(|r| r.version.to_string())
-            .unwrap_or_default();
-        let lost = self.restart_interrupts(cx);
+        let (question, doing, confirm) = match then {
+            files::AfterUnsaved::Restart => {
+                let version = self
+                    .update_state(cx)
+                    .release()
+                    .map(|r| r.version.to_string())
+                    .unwrap_or_default();
+                (
+                    format!("Restart to update to skimrow {version}?"),
+                    "Restarting",
+                    "Restart",
+                )
+            }
+            files::AfterUnsaved::CloseWindow => {
+                ("Close the window?".to_string(), "Closing it", "Close")
+            }
+            _ => ("Quit skimrow?".to_string(), "Quitting", "Quit"),
+        };
+        let mut detail = format!("{doing} rolls back open transactions and stops running queries.");
+        if matches!(then, files::AfterUnsaved::Restart) {
+            detail.push_str(" Otherwise the update installs when you quit.");
+        }
+        let lost = self.closing_interrupts(cx);
         let body =
             v_flex()
                 .p_4()
@@ -1413,7 +1435,7 @@ impl Workspace {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.fg)
-                        .child(format!("Restart to update to skimrow {version}?")),
+                        .child(question),
                 )
                 .child(
                     v_flex().gap_1().children(
@@ -1421,24 +1443,21 @@ impl Workspace {
                             .map(|line| div().text_xs().text_color(c.fg).child(line)),
                     ),
                 )
-                .child(div().text_xs().text_color(c.fg_dim).child(
-                    "Restarting rolls back open transactions and stops running queries. \
-                     Otherwise the update installs when you quit.",
-                ))
+                .child(div().text_xs().text_color(c.fg_dim).child(detail))
                 .child(
                     h_flex()
                         .pt_1()
                         .gap_2()
                         .justify_end()
-                        .child(Button::new("restart-cancel").label("Cancel").on_click(
+                        .child(Button::new("interrupt-cancel").label("Cancel").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
                         ))
                         .child(
-                            Button::new("restart-now")
-                                .label("Restart")
+                            Button::new("interrupt-confirm")
+                                .label(confirm)
                                 .danger()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.install_and_restart(window, cx)
+                                    this.confirm_interrupt(window, cx)
                                 })),
                         ),
                 );
@@ -2173,7 +2192,9 @@ impl Render for Workspace {
                 self.render_confirm_apply(ask, window, cx)
                     .into_any_element(),
             ),
-            Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
+            Some(Modal::ConfirmInterrupt(then)) => {
+                Some(self.render_confirm_interrupt(then, cx).into_any_element())
+            }
             Some(Modal::ConfirmUnsaved(ask)) => {
                 Some(self.render_confirm_unsaved(ask, cx).into_any_element())
             }
