@@ -222,10 +222,10 @@ impl Workspace {
         };
         drag.edge = 0.0;
         let (col, add) = (drag.col, drag.add);
-        let Some(tab) = self.tab(tab_id).filter(|t| !t.rows.is_empty()) else {
+        let Some(tab) = self.tab(tab_id).filter(|t| !t.edits.rows.is_empty()) else {
             return;
         };
-        let row = row.min(tab.rows.len() - 1);
+        let row = row.min(tab.edits.rows.len() - 1);
         if tab.cursor.is_some_and(|(r, _)| r == row) {
             return;
         }
@@ -308,10 +308,10 @@ impl Workspace {
         let Some((cur, _)) = tab.cursor else {
             return true;
         };
-        if edge == 0.0 || tab.rows.is_empty() {
+        if edge == 0.0 || tab.edits.rows.is_empty() {
             return true;
         }
-        let last = tab.rows.len() - 1;
+        let last = tab.edits.rows.len() - 1;
         let shown = tab.table.read(cx).visible_range().rows().clone();
         let step = edge_rows(edge);
         let to = if edge < 0.0 {
@@ -470,7 +470,10 @@ mod tests {
                 // The empty space under the last row = the last row.
                 ws.row_drag_over(id, 99, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(selected_rows(tab), (1..tab.rows.len()).collect::<Vec<_>>());
+                assert_eq!(
+                    selected_rows(tab),
+                    (1..tab.edits.rows.len()).collect::<Vec<_>>()
+                );
                 ws.end_row_drag(cx);
                 assert!(!ws.row_dragging());
                 // No drag: moving over rows changes nothing.
@@ -563,13 +566,13 @@ mod tests {
 
                 ws.delete_current_row(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.deleted_rows, HashSet::from([0, 2, 4]));
-                assert_eq!(tab.pending.len(), 3);
+                assert_eq!(*tab.edits.deleted(), HashSet::from([0, 2, 4]));
+                assert_eq!(tab.edits.pending().len(), 3);
 
                 ws.set_cursor(id, 5, 0, cx);
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.deleted_rows.is_empty());
+                assert!(tab.edits.deleted().is_empty());
                 assert_eq!(
                     selected_rows(tab),
                     vec![0, 2, 4],
@@ -580,7 +583,7 @@ mod tests {
                 // Ctrl took the cursor's row out: undo puts it back out, unlit.
                 ws.grid_press(id, 4, Some(1), ctrl, cx);
                 ws.delete_current_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().deleted_rows, HashSet::from([0, 2]));
+                assert_eq!(*ws.tab(id).unwrap().edits.deleted(), HashSet::from([0, 2]));
                 ws.set_cursor(id, 5, 0, cx);
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();

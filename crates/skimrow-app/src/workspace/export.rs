@@ -90,15 +90,19 @@ fn sql_export_columns(tab: &Tab) -> Vec<usize> {
     (0..tab.headers.len()).filter(|&i| !generated(i)).collect()
 }
 
-/// `headers` / `rows` cut down to the columns `keep`.
+/// `headers` / the rows as shown, cut down to the columns `keep`.
 fn pick_columns(tab: &Tab, keep: &[usize]) -> (Vec<String>, Vec<Vec<CellValue>>) {
     let headers = keep.iter().map(|&i| tab.headers[i].clone()).collect();
-    let rows = tab
-        .rows
-        .iter()
+    let rows = (0..tab.edits.rows.len())
         .map(|r| {
             keep.iter()
-                .map(|&i| r.get(i).cloned().unwrap_or(CellValue::Null))
+                .map(|&i| {
+                    tab.edits
+                        .rows
+                        .cell(r, i)
+                        .cloned()
+                        .unwrap_or(CellValue::Null)
+                })
                 .collect()
         })
         .collect();
@@ -124,8 +128,10 @@ impl Workspace {
             .filter(|t| !t.headers.is_empty())
             .map(|tab| {
                 let data = match fmt {
-                    ExportFormat::Csv => skimrow_db::to_csv(&tab.headers, &tab.rows),
-                    ExportFormat::Json => skimrow_db::to_json(&tab.headers, &tab.rows),
+                    ExportFormat::Csv => skimrow_db::to_csv(&tab.headers, &tab.edits.rows.to_vec()),
+                    ExportFormat::Json => {
+                        skimrow_db::to_json(&tab.headers, &tab.edits.rows.to_vec())
+                    }
                     ExportFormat::Inserts | ExportFormat::Copy => {
                         let (headers, rows) = pick_columns(tab, &sql_export_columns(tab));
                         let table = export_table_name(tab);
@@ -176,7 +182,10 @@ impl Workspace {
         let payload = self
             .active_tab()
             .filter(|t| !t.headers.is_empty())
-            .map(|t| (skimrow_db::to_tsv(&t.headers, &t.rows), t.rows.len()));
+            .map(|t| {
+                let rows = t.edits.rows.to_vec();
+                (skimrow_db::to_tsv(&t.headers, &rows), rows.len())
+            });
         match payload {
             Some((tsv, rows)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(tsv));

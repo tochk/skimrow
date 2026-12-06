@@ -508,7 +508,7 @@ impl Workspace {
             // Zed's "modified" dot, in the ×'s place until the chip is hovered.
             let dot = if tab.in_transaction {
                 Some(TX_AMBER)
-            } else if !tab.pending.is_empty() || tab.file_dirty() {
+            } else if tab.edits.has_changes() || tab.file_dirty() {
                 Some(PENDING_BLUE)
             } else {
                 None
@@ -784,7 +784,7 @@ impl Workspace {
         // Red only when actionable. Disabled, it takes the button's own (dimmed)
         // text color — a fixed one would make it look live.
         let del_enabled = editable && tab.current_row.is_some() && !tab.running;
-        let can_apply = !tab.pending.is_empty() && !tab.running;
+        let can_apply = tab.edits.has_changes() && !tab.running;
         let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(c.border);
         let del_icon = Icon::empty()
             .path("icons/minus.svg")
@@ -941,7 +941,7 @@ impl Workspace {
             );
         }
         if let (Some(total), true) = (tab.capped_total, tab.shows_grid()) {
-            let shown = tab.orig_rows.len();
+            let shown = tab.edits.rows.loaded_len();
             toolbar = toolbar.child(divider()).child(
                 div()
                     .id("capped-badge")
@@ -969,8 +969,8 @@ impl Workspace {
                     })),
             );
         }
-        if !tab.pending.is_empty() {
-            let n = tab.pending.len();
+        if tab.edits.has_changes() {
+            let n = tab.edits.pending().len();
             toolbar = toolbar.child(divider()).child(
                 div()
                     .id("pending-badge")
@@ -1013,7 +1013,7 @@ impl Workspace {
         if let Some(badge) = Self::disk_badge(tab, cx) {
             toolbar = toolbar.child(divider()).child(badge);
         }
-        if tab.new_row_idx.is_some() {
+        if tab.edits.new_row().is_some() {
             toolbar = toolbar.child(
                 Button::new("save-row")
                     .tab_stop(false)
@@ -1900,7 +1900,7 @@ impl Workspace {
     /// a big table).
     fn render_pager(tab: &Tab, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = tab.id;
-        let loaded = tab.orig_rows.len();
+        let loaded = tab.edits.rows.loaded_len();
         let (back, more) = tabs::page_moves(tab, cx);
         let mut label = if loaded == 0 {
             "No rows".to_string()
@@ -3516,7 +3516,7 @@ impl Render for Workspace {
         }
         // Its changes are gone (tab closed, reloaded): nothing to apply.
         if let Some(Modal::ConfirmApply(id)) = self.modal {
-            if self.tab(id).is_none_or(|t| t.pending.is_empty()) {
+            if self.tab(id).is_none_or(|t| !t.edits.has_changes()) {
                 self.modal = None;
             }
         }
@@ -4499,7 +4499,7 @@ mod layout_tests {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["a", "b"], 50, cx);
                 editable_tab(ws, id, vec!["a", "b"]);
-                ws.tab_mut(id).unwrap().rows[0][0] = CellValue::Text("one\ntwo".into());
+                set_loaded(ws, id, 0, 0, CellValue::Text("one\ntwo".into()));
                 ws.begin_edit(id, 0, 0, window, cx);
             })
             .unwrap();

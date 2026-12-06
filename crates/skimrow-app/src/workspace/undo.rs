@@ -3,35 +3,23 @@
 //! and taken back, added rows removed. Each tab keeps its own history, and one
 //! action is one step however many rows it touched.
 //!
-//! A step is a snapshot of the tab's staged-change state — not an inverse
-//! operation: the actions keep several structures in step (`pending`, the
-//! added rows that map to its INSERTs by position, the cell / row marks), and
-//! putting all of them back at once can't get them out of step. It's compact:
-//! of the loaded rows only the cells an edit changed are kept, the rest equal
-//! `orig_rows`.
+//! A step is a snapshot of the tab's staged-change state (`StagedEdits`) —
+//! not an inverse operation: the actions keep several structures in step
+//! (`pending`, the added rows that map to its INSERTs by position, the cell /
+//! row marks), and putting all of them back at once can't get them out of
+//! step. It's cheap: a snapshot shares the loaded rows, and copies only the
+//! overlay of changed cells and added rows (`staged.rs`).
 //!
 //! The history lives as long as the rows it describes: a new result (Refresh,
 //! Run, a sort, a page, Apply's reload) forgets it — applied changes are in
 //! the database and can't be taken back from here.
 
 use super::select::RowSel;
+use super::staged::StagedEdits;
 use super::*;
 
 /// Steps kept per tab; the oldest go first.
 const MAX_STEPS: usize = 100;
-
-/// A tab's staged-change state: what an undo / redo step puts back.
-#[derive(Clone, Debug, PartialEq)]
-struct EditState {
-    /// Cells of the loaded rows an edit changed, with their values.
-    cells: HashMap<(usize, usize), CellValue>,
-    edited_cells: HashSet<(usize, usize)>,
-    /// The rows after the loaded ones: staged INSERTs, then the unsaved new row.
-    added: Vec<Vec<CellValue>>,
-    pending: Vec<RowEdit>,
-    deleted_rows: HashSet<usize>,
-    new_row_idx: Option<usize>,
-}
 
 /// Where the cursor stood, and the selection.
 type Spot = (Option<(usize, usize)>, RowSel);
@@ -43,7 +31,7 @@ struct Step {
     label: String,
     /// On the undo stack the state BEFORE the action, on the redo stack the
     /// state AFTER it.
-    state: EditState,
+    state: StagedEdits,
     /// The cursor before and after the action: undo puts the first back,
     /// redo the second — either way it lands on what changed.
     before: Spot,
@@ -78,51 +66,9 @@ impl History {
 }
 
 impl Tab {
-    /// How many of the rows are the loaded ones (the rest were added).
-    fn loaded_rows(&self) -> usize {
-        self.orig_rows.len().min(self.rows.len())
-    }
-
-    fn edit_state(&self) -> EditState {
-        let loaded = self.loaded_rows();
-        EditState {
-            cells: self
-                .edited_cells
-                .iter()
-                .filter(|(r, _)| *r < loaded)
-                .filter_map(|&(r, c)| Some(((r, c), self.rows.get(r)?.get(c)?.clone())))
-                .collect(),
-            edited_cells: self.edited_cells.clone(),
-            added: self.rows[loaded..].to_vec(),
-            pending: self.pending.clone(),
-            deleted_rows: self.deleted_rows.clone(),
-            new_row_idx: self.new_row_idx,
-        }
-    }
-
     /// Make `state` the tab's staged-change state.
-    fn put_back(&mut self, state: EditState) {
-        let loaded = self.loaded_rows();
-        // The loaded rows as they were loaded, then the state's edits on them.
-        for &(r, c) in &self.edited_cells {
-            if r >= loaded {
-                continue;
-            }
-            if let (Some(cell), Some(orig)) = (self.rows[r].get_mut(c), self.orig_rows[r].get(c)) {
-                *cell = orig.clone();
-            }
-        }
-        self.rows.truncate(loaded);
-        for ((r, c), value) in state.cells {
-            if let Some(cell) = self.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
-                *cell = value;
-            }
-        }
-        self.rows.extend(state.added);
-        self.edited_cells = state.edited_cells;
-        self.pending = state.pending;
-        self.deleted_rows = state.deleted_rows;
-        self.new_row_idx = state.new_row_idx;
+    fn put_back(&mut self, state: StagedEdits) {
+        self.edits = state;
         self.editing = None;
         self.editing_multi = false;
     }
@@ -159,12 +105,12 @@ impl Workspace {
         self.commit_cell_edit(cx);
         let before = self.tab_mut(tab_id).map(|tab| {
             tab.history.recording = true;
-            (tab.edit_state(), tab.spot())
+            (tab.edits.clone(), tab.spot())
         });
         let out = action(self, cx);
         if let (Some((state, spot)), Some(tab)) = (before, self.tab_mut(tab_id)) {
             tab.history.recording = false;
-            if tab.edit_state() != state {
+            if tab.edits != state {
                 let after = tab.spot();
                 tab.history.record(Step {
                     label: label.into(),
@@ -222,7 +168,7 @@ impl Workspace {
         let spot = if redo { after.clone() } else { before.clone() };
         let back = Step {
             label: label.clone(),
-            state: tab.edit_state(),
+            state: tab.edits.clone(),
             before,
             after,
         };
@@ -232,7 +178,7 @@ impl Workspace {
             tab.history.redo.push(back);
         }
         tab.put_back(state);
-        let n = tab.pending.len();
+        let n = tab.edits.pending().len();
         self.refresh_table(tab_id, cx);
         self.put_cursor(tab_id, spot, cx);
         let done = if redo { "Redone" } else { "Undone" };
@@ -264,7 +210,7 @@ impl Workspace {
         // Ctrl+click had taken the cursor's row out: no highlight on it.
         let lit = tab
             .cursor
-            .is_some_and(|(r, _)| tab.sel.contains(r, tab.rows.len(), r));
+            .is_some_and(|(r, _)| tab.sel.contains(r, tab.edits.rows.len(), r));
         let table = tab.table.clone();
         table.update(cx, |ts, cx| {
             if !lit {
@@ -289,7 +235,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::edit::{insert_slot, selected_rows};
+    use crate::workspace::edit::selected_rows;
     use crate::workspace::test_support::*;
     use gpui::TestAppContext;
 
@@ -328,8 +274,8 @@ mod tests {
     }
 
     /// Everything undo / redo restores, to compare whole states.
-    fn state(ws: &Workspace, id: u64) -> EditState {
-        ws.tab(id).unwrap().edit_state()
+    fn state(ws: &Workspace, id: u64) -> StagedEdits {
+        ws.tab(id).unwrap().edits.clone()
     }
 
     /// A cell edit comes back out and goes back in, with its UPDATE and mark;
@@ -345,16 +291,18 @@ mod tests {
 
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows[2][1], text("r2c1"));
-                assert!(tab.pending.is_empty() && tab.edited_cells.is_empty());
+                assert_eq!(*tab.edits.rows.cell(2, 1).unwrap(), text("r2c1"));
+                assert!(
+                    tab.edits.pending().is_empty() && tab.edits.rows.changed_cells().is_empty()
+                );
                 assert_eq!(tab.cursor, Some((2, 1)), "back on the edited cell");
                 assert_eq!(ws.status, r#"Undone: edit of "name" — nothing staged"#);
                 assert!(!tab.can_undo() && tab.can_redo());
 
                 ws.redo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows[2][1], text("x"));
-                assert!(tab.edited_cells.contains(&(2, 1)));
+                assert_eq!(*tab.edits.rows.cell(2, 1).unwrap(), text("x"));
+                assert!(tab.edits.rows.is_changed(2, 1));
                 assert_eq!(
                     ws.pending_statements(id),
                     [r#"UPDATE "public"."widget" SET "name" = 'x' WHERE "id" = 'r2c0'"#]
@@ -379,14 +327,14 @@ mod tests {
                 type_into(ws, id, (0, 1), "a", window, cx);
                 type_into(ws, id, (0, 1), "b", window, cx);
                 ws.undo_edit(id, cx);
-                assert_eq!(ws.tab(id).unwrap().rows[0][1], text("a"));
+                assert_eq!(cell(ws, id, 0, 1), text("a"));
                 assert_eq!(
                     ws.pending_statements(id),
                     [r#"UPDATE "public"."widget" SET "name" = 'a' WHERE "id" = 'r0c0'"#]
                 );
                 ws.undo_edit(id, cx);
-                assert_eq!(ws.tab(id).unwrap().rows[0][1], text("r0c1"));
-                assert!(ws.tab(id).unwrap().pending.is_empty());
+                assert_eq!(cell(ws, id, 0, 1), text("r0c1"));
+                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
                 ws.undo_edit(id, cx);
                 assert_eq!(ws.status, "Nothing to undo");
             })
@@ -402,25 +350,25 @@ mod tests {
                 let id = tab_4(ws, window, cx);
                 ws.extend_cursor(id, 3, 1, cx);
                 ws.delete_current_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().deleted_rows.len(), 3);
+                assert_eq!(ws.tab(id).unwrap().edits.deleted().len(), 3);
                 ws.set_cursor(id, 0, 0, cx);
 
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.deleted_rows.is_empty() && tab.pending.is_empty());
+                assert!(tab.edits.deleted().is_empty() && tab.edits.pending().is_empty());
                 assert_eq!(selected_rows(tab), vec![1, 2, 3], "the selection is back");
                 assert_eq!(ws.status, "Undone: remove 3 rows — nothing staged");
 
                 ws.redo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.deleted_rows, HashSet::from([1, 2, 3]));
-                assert_eq!(tab.pending.len(), 3);
+                assert_eq!(*tab.edits.deleted(), HashSet::from([1, 2, 3]));
+                assert_eq!(tab.edits.pending().len(), 3);
 
                 // Taking the deletion back (− again) is a step too.
                 ws.delete_current_row(id, cx);
-                assert!(ws.tab(id).unwrap().deleted_rows.is_empty());
+                assert!(ws.tab(id).unwrap().edits.deleted().is_empty());
                 ws.undo_edit(id, cx);
-                assert_eq!(ws.tab(id).unwrap().deleted_rows.len(), 3);
+                assert_eq!(ws.tab(id).unwrap().edits.deleted().len(), 3);
                 assert!(
                     ws.status.starts_with("Undone: restore 3 rows"),
                     "{}",
@@ -444,30 +392,34 @@ mod tests {
                 ws.extend_cursor(id, 1, 1, cx);
                 ws.duplicate_row(id, cx); // rows 4, 5; the new row → 6
                 let dup = state(ws, id);
-                assert_eq!(dup.new_row_idx, Some(6));
+                assert_eq!(dup.new_row(), Some(6));
 
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 5);
-                assert_eq!(tab.new_row_idx, Some(4));
-                assert_eq!(tab.rows[4][1], text("n"), "the new row keeps its value");
-                assert!(tab.pending.is_empty());
+                assert_eq!(tab.edits.rows.len(), 5);
+                assert_eq!(tab.edits.new_row(), Some(4));
+                assert_eq!(
+                    *tab.edits.rows.cell(4, 1).unwrap(),
+                    text("n"),
+                    "the new row keeps its value"
+                );
+                assert!(tab.edits.pending().is_empty());
                 assert_eq!(selected_rows(tab), vec![0, 1]);
 
                 ws.redo_edit(id, cx);
                 assert_eq!(state(ws, id), dup);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(insert_slot(tab, 5), Some(1));
+                assert_eq!(tab.edits.insert_slot(5), Some(1));
                 assert_eq!(selected_rows(tab), vec![4, 5], "the copies selected");
 
                 // Back past the duplicate, the value typed and the new row.
                 ws.undo_edit(id, cx);
                 ws.undo_edit(id, cx);
-                assert_eq!(ws.tab(id).unwrap().rows[4][1], CellValue::Null);
+                assert_eq!(cell(ws, id, 4, 1), CellValue::Null);
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 4);
-                assert_eq!(tab.new_row_idx, None);
+                assert_eq!(tab.edits.rows.len(), 4);
+                assert_eq!(tab.edits.new_row(), None);
                 assert_eq!(ws.status, "Undone: new row — nothing staged");
             })
             .unwrap();
@@ -484,28 +436,28 @@ mod tests {
                 ws.add_row(id, cx);
                 type_into(ws, id, (4, 1), "n", window, cx);
                 ws.save_new_row(id, cx);
-                assert_eq!(ws.tab(id).unwrap().pending.len(), 1);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
                 ws.set_cursor(id, 4, 1, cx);
                 ws.delete_current_row(id, cx); // the added row, with its INSERT
-                assert_eq!(ws.tab(id).unwrap().rows.len(), 4);
+                assert_eq!(ws.tab(id).unwrap().edits.rows.len(), 4);
 
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.rows.len(), 5);
-                assert_eq!(insert_slot(tab, 4), Some(0));
+                assert_eq!(tab.edits.rows.len(), 5);
+                assert_eq!(tab.edits.insert_slot(4), Some(0));
                 assert!(ws.status.starts_with("Undone: remove added row"));
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty());
-                assert_eq!(tab.new_row_idx, Some(4), "unsaved again");
+                assert!(tab.edits.pending().is_empty());
+                assert_eq!(tab.edits.new_row(), Some(4), "unsaved again");
 
                 cx.write_to_clipboard(ClipboardItem::new_string("p".into()));
                 ws.paste_cell(id, 0, 1, cx);
                 let tab = ws.tab(id).unwrap();
                 assert!(!tab.can_redo(), "a new change drops the redo steps");
-                assert_eq!(tab.rows[0][1], text("p"));
+                assert_eq!(*tab.edits.rows.cell(0, 1).unwrap(), text("p"));
                 ws.undo_edit(id, cx);
-                assert_eq!(ws.tab(id).unwrap().rows[0][1], text("r0c1"));
+                assert_eq!(cell(ws, id, 0, 1), text("r0c1"));
                 assert_eq!(ws.status, r#"Undone: paste into "name" — nothing staged"#);
             })
             .unwrap();
@@ -545,8 +497,8 @@ mod tests {
                 ws.undo_edit(id, cx);
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.editing, None);
-                assert_eq!(tab.rows[0][1], text("r0c1"));
-                assert!(tab.deleted_rows.contains(&3), "only the edit went");
+                assert_eq!(*tab.edits.rows.cell(0, 1).unwrap(), text("r0c1"));
+                assert!(tab.edits.is_deleted(3), "only the edit went");
                 assert!(tab.can_redo());
             })
             .unwrap();
@@ -564,9 +516,9 @@ mod tests {
                 assert!(!ws.tab(b).unwrap().can_undo());
                 ws.undo_active(false, cx); // b is active
                 assert_eq!(ws.status, "Nothing to undo");
-                assert!(ws.tab(a).unwrap().deleted_rows.contains(&1));
+                assert!(ws.tab(a).unwrap().edits.is_deleted(1));
                 ws.undo_edit(a, cx);
-                assert!(ws.tab(a).unwrap().deleted_rows.is_empty());
+                assert!(ws.tab(a).unwrap().edits.deleted().is_empty());
             })
             .unwrap();
     }
@@ -581,7 +533,7 @@ mod tests {
                 ws.delete_current_row(id, cx);
                 ws.tab_mut(id).unwrap().running = true;
                 ws.undo_edit(id, cx);
-                assert!(ws.tab(id).unwrap().deleted_rows.contains(&1));
+                assert!(ws.tab(id).unwrap().edits.is_deleted(1));
                 assert!(ws.status.contains("Stop"), "{}", ws.status);
             })
             .unwrap();
@@ -625,7 +577,7 @@ mod tests {
                 ws.tab_mut(id).unwrap().base_sql = Some("SELECT * FROM widget".into());
                 ws.reload_data(id, cx);
                 let tab = ws.tab(id).unwrap();
-                assert!(tab.pending.is_empty());
+                assert!(tab.edits.pending().is_empty());
                 assert!(!tab.can_undo() && !tab.can_redo());
             })
             .unwrap();

@@ -26,7 +26,7 @@ use gpui_component::{
 };
 use skimrow_config::{ConnectionEntry, Settings};
 use skimrow_db::{
-    CellValue, ConnId, ConnSetup, ConnectionConfig, DbHandle, EditTarget, ExportFormat, QueryEvent,
+    CellValue, ConnId, ConnSetup, ConnectionConfig, DbHandle, ExportFormat, QueryEvent,
     RelationDetail, RelationKind, RowEdit, SchemaObjects,
 };
 use std::collections::{HashMap, HashSet};
@@ -47,6 +47,7 @@ mod query;
 mod select;
 mod session;
 mod settings;
+mod staged;
 mod tabs;
 mod tree;
 mod undo;

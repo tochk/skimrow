@@ -1,7 +1,9 @@
 //! Shared `#[cfg(test)]` helpers used by the per-module workspace tests.
 
+use super::staged::StagedEdits;
 use super::*;
 use gpui::TestAppContext;
+use skimrow_db::EditTarget;
 
 /// A workspace whose database requests the test answers itself (on its own
 /// thread — see `DbHandle::unserved`).
@@ -44,12 +46,46 @@ pub(super) fn editable_tab(ws: &mut Workspace, tab_id: u64, headers: Vec<&str>) 
     tab.edit_cols = headers.iter().map(|s| Some(s.to_string())).collect();
 }
 
-/// Give `tab_id` `rows` as a loaded result (`rows` and `orig_rows`, as a run
-/// leaves them).
+/// Give `tab_id` `rows` as a loaded result, nothing staged on it (as a run
+/// leaves it).
 pub(super) fn load_rows(ws: &mut Workspace, tab_id: u64, rows: Vec<Vec<CellValue>>) {
-    let tab = ws.tab_mut(tab_id).expect("tab");
-    tab.orig_rows = rows.clone();
-    tab.rows = rows;
+    ws.tab_mut(tab_id).expect("tab").edits = StagedEdits::new(rows);
+}
+
+/// Change loaded cell `(row, col)` of `tab_id` (a test's setup; drops what
+/// was staged).
+pub(super) fn set_loaded(
+    ws: &mut Workspace,
+    tab_id: u64,
+    row: usize,
+    col: usize,
+    value: CellValue,
+) {
+    let mut rows = ws.tab(tab_id).expect("tab").edits.rows.to_vec();
+    rows[row][col] = value;
+    load_rows(ws, tab_id, rows);
+}
+
+/// Cell `(row, col)` of `tab_id` as the grid shows it.
+pub(super) fn cell(ws: &Workspace, tab_id: u64, row: usize, col: usize) -> CellValue {
+    ws.tab(tab_id)
+        .and_then(|t| t.edits.rows.cell(row, col).cloned())
+        .expect("cell")
+}
+
+/// Hand `tab_id`'s whole result — columns and rows — to its grid, as a run's
+/// result does.
+pub(super) fn show_result(ws: &mut Workspace, tab_id: u64, cx: &mut Context<Workspace>) {
+    let tab = ws.tab(tab_id).expect("tab");
+    let (headers, rows, table) = (
+        tab.headers.clone(),
+        tab.edits.rows.clone(),
+        tab.table.clone(),
+    );
+    table.update(cx, |ts, cx| {
+        ts.delegate_mut().set(&headers, rows);
+        ts.refresh(cx);
+    });
 }
 
 /// Give `tab_id` an `n`-row result over `headers` (cells `r{row}c{col}`), so
@@ -68,9 +104,7 @@ pub(super) fn seed_rows(
                 .collect()
         })
         .collect();
-    let tab = ws.tab_mut(tab_id).expect("tab");
-    tab.headers = headers.iter().map(|s| s.to_string()).collect();
-    tab.rows = rows.clone();
-    tab.orig_rows = rows;
-    ws.refresh_table(tab_id, cx);
+    ws.tab_mut(tab_id).expect("tab").headers = headers.iter().map(|s| s.to_string()).collect();
+    load_rows(ws, tab_id, rows);
+    show_result(ws, tab_id, cx);
 }

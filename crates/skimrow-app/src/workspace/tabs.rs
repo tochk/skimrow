@@ -460,8 +460,8 @@ pub(super) fn page_size(limit: &str) -> Option<usize> {
 /// drop them), and without a LIMIT (no pages).
 pub(super) fn page_moves(tab: &Tab, cx: &App) -> (bool, bool) {
     let size = page_size(&tab.limit_input.read(cx).value());
-    let loaded = tab.orig_rows.len();
-    let idle = size.is_some() && !tab.running && tab.pending.is_empty();
+    let loaded = tab.edits.rows.loaded_len();
+    let idle = size.is_some() && !tab.running && !tab.edits.has_changes();
     let back = idle && tab.page > 0;
     let more = idle
         && match tab.total_rows {
@@ -765,12 +765,15 @@ mod tests {
                 assert_eq!(page(ws), 0);
 
                 // Over staged edits it holds still.
-                ws.tab_mut(id).unwrap().pending.push(RowEdit::Delete {
-                    pk: vec![("id".into(), CellValue::Text("1".into()))],
-                });
+                ws.tab_mut(id)
+                    .unwrap()
+                    .edits
+                    .restore_pending(vec![RowEdit::Delete {
+                        pk: vec![("id".into(), CellValue::Text("1".into()))],
+                    }]);
                 ws.page_key(PageMove::Next, cx);
                 assert_eq!(page(ws), 0);
-                ws.tab_mut(id).unwrap().pending.clear();
+                ws.tab_mut(id).unwrap().edits.take_pending();
 
                 // Counted, and these are the last rows: no further.
                 let tab = ws.tab_mut(id).unwrap();
