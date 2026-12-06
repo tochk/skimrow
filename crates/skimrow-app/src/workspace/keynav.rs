@@ -837,35 +837,40 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Give the grid focus on the next render — for the paths that end a cell
-    /// edit without a `&mut Window` at hand (the input's own events). The input
-    /// unmounts with the edit, and focus would otherwise fall off the grid.
-    ///
-    /// Also: a grid isn't drawn while EXPLAIN's plan is up, nor (Query /
-    /// Scratch tabs) once a run returned no rows — focus left on it would
-    /// reach nothing (no key would work), so it goes to the editor (a Table
-    /// tab's WHERE box).
-    pub(super) fn flush_pending_focus(&mut self, window: &mut Window, cx: &mut App) {
-        let pending = std::mem::take(&mut self.pending_grid_focus);
+    /// Put the keyboard on the active tab's grid right after this update —
+    /// for the paths that end a cell edit without a `&mut Window` at hand
+    /// (the input's own events): the input unmounts with the edit, and focus
+    /// would otherwise fall off the grid.
+    pub(super) fn focus_grid_soon(&self, cx: &mut Context<Self>) {
+        self.with_window(cx, |this, window, cx| {
+            let Some(tab) = this.active_tab(cx) else {
+                return;
+            };
+            if tab.plan.is_none() && tab.shows_grid() {
+                tab.grid_focus.clone().focus(window, cx);
+            }
+        });
+    }
+
+    /// Called from `render`: a grid isn't drawn while EXPLAIN's plan is up,
+    /// nor (Query / Scratch tabs) once a run returned no rows — focus left on
+    /// it would reach nothing (no key would work), so it goes to the editor
+    /// (a Table tab's WHERE box). What's drawn decides this, so it's checked
+    /// where things are drawn.
+    pub(super) fn keep_focus_off_hidden_grid(&mut self, window: &mut Window, cx: &mut App) {
         let Some(tab) = self.active_tab(cx) else {
             return;
         };
-        let grid = tab.grid_focus.clone();
-        // Messages or a query plan (F7 from the grid) in its place: a focus
-        // left on the undrawn grid reaches no key handler at all.
-        if tab.plan.is_some() || !tab.shows_grid() {
-            let lost = grid.is_focused(window)
-                // Focusing an input needs the window's `Root` (absent in
-                // headless tests).
-                && window.root::<gpui_component::Root>().flatten().is_some();
-            if lost {
-                let input = tab.main_input().read(cx).focus_handle(cx);
-                input.focus(window, cx);
-            }
+        if tab.plan.is_none() && tab.shows_grid() {
             return;
         }
-        if pending {
-            grid.focus(window, cx);
+        let lost = tab.grid_focus.is_focused(window)
+            // Focusing an input needs the window's `Root` (absent in
+            // headless tests).
+            && window.root::<gpui_component::Root>().flatten().is_some();
+        if lost {
+            let input = tab.main_input().read(cx).focus_handle(cx);
+            input.focus(window, cx);
         }
     }
 
@@ -973,7 +978,9 @@ impl Workspace {
         let was_editing = self.active_tab(cx).is_some_and(|t| t.editing.is_some());
         // `set_cursor` stages the edit in progress.
         self.move_cursor(if forward { Motion::Next } else { Motion::Prev }, cx);
-        self.pending_grid_focus |= was_editing;
+        if was_editing {
+            self.focus_grid_soon(cx);
+        }
     }
 
     /// Tab with a completion menu open (SQL editor, WHERE, ORDER BY) takes the
@@ -1151,7 +1158,7 @@ impl Workspace {
         }
         self.commit_cell_edit(cx);
         self.move_cursor(Motion::Down, cx);
-        self.pending_grid_focus = true;
+        self.focus_grid_soon(cx);
     }
 
     /// Esc on a cell edit: discard it — or stage it, when the user asked for
@@ -1165,7 +1172,7 @@ impl Workspace {
         } else {
             self.cancel_cell_edit(cx);
         }
-        self.pending_grid_focus = true;
+        self.focus_grid_soon(cx);
     }
 
     // ---- schema tree -------------------------------------------------------
@@ -1816,6 +1823,8 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
+                // The startup dialog would keep the keyboard.
+                ws.close_modal(cx);
                 let id = seed_grid(ws, window, cx);
                 ws.set_cursor(id, 0, 1, cx);
                 ws.grid_edit(window, cx);
@@ -1828,7 +1837,14 @@ mod tests {
                 assert_eq!(tab.editing, None);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(tab.cursor, Some((1, 1)));
-                assert!(ws.pending_grid_focus);
+            })
+            .unwrap();
+        // The keyboard lands back on the grid once the update is over.
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let tab = ws.active_tab(cx).unwrap();
+                assert!(tab.grid_focus.is_focused(window));
             })
             .unwrap();
     }

@@ -36,13 +36,8 @@ pub(super) struct ConnForm {
     pub(super) ssh_key: Entity<InputState>,
     /// The SSH password, or the key's passphrase.
     pub(super) ssh_secret: Entity<InputState>,
-    /// A key file picked with Browse, for `render` to put in `ssh_key` (that
-    /// needs the window).
-    pub(super) pending_key: Option<String>,
     /// The folder the sidebar's Files view shows; empty = none yet.
     pub(super) folder: Entity<InputState>,
-    /// A folder picked with Browse, for `render` to put in `folder`.
-    pub(super) pending_folder: Option<String>,
     /// The id of the saved connection being edited; `None` = adding one.
     pub(super) editing: Option<String>,
     /// Why the last save was refused: a missing field, a bad parameter line,
@@ -110,9 +105,7 @@ impl ConnForm {
             ssh_auth: SshAuthKind::default(),
             ssh_key: input(window, cx, "empty: ~/.ssh/id_ed25519, id_ecdsa, id_rsa", ""),
             ssh_secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
-            pending_key: None,
             folder: input(window, cx, "the Files view's folder (optional)", ""),
-            pending_folder: None,
             editing: None,
             error: None,
             applying: false,
@@ -193,8 +186,6 @@ impl ConnForm {
             .update(cx, |i, cx| i.set_placeholder(ph, window, cx));
         self.ssh = e.ssh.is_some();
         self.ssh_auth = ssh.auth;
-        self.pending_key = None;
-        self.pending_folder = None;
         self.editing = entry.map(|e| e.id.clone());
         self.error = None;
         self.applying = false;
@@ -256,7 +247,7 @@ impl Workspace {
         } else if let Some(cfg) = self.conn_cfg(cx).cloned() {
             self.start_connect(cfg, cx);
         } else {
-            self.modal = Some(Modal::Connections);
+            self.show_modal(Modal::Connections, cx);
             cx.notify();
         }
     }
@@ -300,12 +291,11 @@ impl Workspace {
         // the new one's own set has been restored.
         self.flush_session(cx);
         self.session_ready = false;
-        self.pending_restore = false;
         self.last_saved = None;
         self.conn_key = key;
+        self.follow_conn_folder(cx);
         self.connection.update(cx, |c, _| c.close());
-        self.tree.update(cx, |t, cx| t.reset(cx));
-        self.sidebar_menu = None;
+        self.reset_tree(cx);
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         if self.is_modal(Modal::Connections) {
@@ -333,13 +323,11 @@ impl Workspace {
         // Its tabs are saved as they are, for the next connect to reopen.
         self.flush_session(cx);
         self.session_ready = false;
-        self.pending_restore = false;
         self.last_saved = None;
         // A connect still under way is abandoned (a late result is closed),
         // and sqls stops (it has a connection of its own).
         self.connection.update(cx, |c, cx| c.disconnect(cx));
-        self.tree.update(cx, |t, cx| t.reset(cx));
-        self.sidebar_menu = None;
+        self.reset_tree(cx);
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         self.status = match self.conn_cfg(cx) {
@@ -747,6 +735,8 @@ impl Workspace {
             }
         }
         self.save_settings();
+        // Its folder may be the one the Files view shows.
+        self.follow_conn_folder(cx);
 
         let name = entry.name.clone();
         let old = old_name.filter(|old| *old != name).map(str::to_string);
@@ -846,8 +836,8 @@ impl Workspace {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.form.pending_key = Some(path.to_string_lossy().into_owned());
-                cx.notify();
+                let field = this.form.ssh_key.clone();
+                this.fill_picked(field, path, cx);
             })
             .ok();
         })
@@ -870,26 +860,20 @@ impl Workspace {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.form.pending_folder = Some(path.to_string_lossy().into_owned());
-                cx.notify();
+                let field = this.form.folder.clone();
+                this.fill_picked(field, path, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    /// A key file / folder picked with Browse goes into the form's field.
-    pub(super) fn flush_pending_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.form.pending_key.take() {
-            self.form
-                .ssh_key
-                .update(cx, |i, cx| i.set_value(path, window, cx));
-        }
-        if let Some(path) = self.form.pending_folder.take() {
-            self.form
-                .folder
-                .update(cx, |i, cx| i.set_value(path, window, cx));
-        }
+    /// A key file / folder picked with Browse goes into the form's `field`.
+    fn fill_picked(&self, field: Entity<InputState>, path: PathBuf, cx: &mut Context<Self>) {
+        let path = path.to_string_lossy().into_owned();
+        self.with_window(cx, move |_, window, cx| {
+            field.update(cx, |i, cx| i.set_value(path, window, cx));
+        });
     }
 }
 

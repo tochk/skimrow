@@ -1212,7 +1212,7 @@ fn value_pane(
                 .xsmall()
                 .on_click(ws.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_cell_edit(cx);
-                    this.pending_grid_focus = true;
+                    this.focus_grid_soon(cx);
                 })),
         )
         .child(
@@ -1223,7 +1223,7 @@ fn value_pane(
                 .xsmall()
                 .on_click(ws.listener(|this, _: &ClickEvent, _, cx| {
                     this.commit_cell_edit(cx);
-                    this.pending_grid_focus = true;
+                    this.focus_grid_soon(cx);
                 })),
         );
     let input = Textarea::new(cell_multi)

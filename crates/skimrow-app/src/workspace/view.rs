@@ -1904,52 +1904,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        // The taskbar / alt-tab can't see our client-area title bar, so mirror
-        // the connection label into the real window title. `render` is hot and
-        // connections change from windowless contexts, so diff it here rather
-        // than threading a `&mut Window` into `conn.rs`.
-        let title = window_title(
-            self.conn_cfg(cx)
-                .as_ref()
-                .filter(|_| self.conn(cx).is_some())
-                .map(|cfg| cfg.name.as_str()),
-        );
-        if title != self.window_title {
-            window.set_window_title(&title);
-            self.window_title = title;
-        }
-        // Remember size/position for the next launch (debounced; see the fn).
-        self.track_window_geometry(window, cx);
-        // A table requested from a windowless context (e.g. the selftest) opens
-        // here, where the window is available.
-        if let Some((schema, table)) = self.pending_open.take() {
-            self.open_table_tab(schema, table, window, cx);
-        }
-        // Just connected: reopen this connection's saved tabs.
-        if std::mem::take(&mut self.pending_restore) {
-            self.restore_session(window, cx);
-        }
-        self.load_restored_tab(cx);
-        // The Files view follows the connection's folder.
-        if self.sidebar == SidebarView::Files {
-            self.sync_file_root(cx);
-        }
-        self.flush_pending_shell(window, cx);
-        self.tick_wait_labels(cx);
-        self.flush_pending_key(window, cx);
-        // Filter cleared from a window-less context (connection switch).
-        let clear = self
-            .tree
-            .update(cx, |t, _| std::mem::take(&mut t.pending_clear_filter));
-        if clear {
-            let input = self.tree.read(cx).filter_input.clone();
-            input.update(cx, |i, cx| i.replace_all("", window, cx));
-        }
-        self.flush_pending_focus(window, cx);
-        // A dialog came up over an open menu (a key, or the menu's own item).
-        if self.modal_open() && self.app_menu.open_menu().is_some() {
-            self.close_app_menu(window, cx);
-        }
+        self.keep_focus_off_hidden_grid(window, cx);
         self.sync_modal_focus(window, cx);
         self.sync_native_menus(cx);
         if window.focused(cx).is_none() {
@@ -2173,28 +2128,6 @@ impl Render for Workspace {
                 )
                 .with_priority(1),
             );
-        }
-        // A question whose subject went meanwhile is closed: the query it
-        // asks about finished, the changes or unsaved files it asks about are
-        // gone (applied, undone, saved, the tab closed), nothing is left to
-        // restart into.
-        let stale = match &self.modal {
-            Some(Modal::ConfirmCancel(ask)) => !self.tab(ask.tab, cx).is_some_and(|t| t.running),
-            Some(Modal::ConfirmApply(ask)) => {
-                self.tab(ask.tab, cx).is_none_or(|t| !t.edits.has_changes())
-            }
-            Some(Modal::ConfirmUnsaved(ask)) => self.dirty_files(&ask.tabs, cx).is_empty(),
-            Some(Modal::ConfirmDiscard(ask)) => ask
-                .tabs
-                .iter()
-                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
-            Some(Modal::ConfirmRestart) => {
-                !matches!(self.update_state(cx), UpdateState::Ready { .. })
-            }
-            _ => false,
-        };
-        if stale {
-            self.modal = None;
         }
         let dialog = match &self.modal {
             Some(Modal::Connections) => {

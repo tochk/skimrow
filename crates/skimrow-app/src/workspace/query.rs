@@ -233,7 +233,7 @@ impl Workspace {
         // strip is open it saves the value instead of re-running the query (which
         // would reload the rows and drop the edit in progress).
         if self.active_tab(cx).is_some_and(|t| t.editing_multi) {
-            self.pending_grid_focus = true;
+            self.focus_grid_soon(cx);
             self.commit_cell_edit(cx);
             return;
         }
@@ -804,7 +804,7 @@ impl Workspace {
         if !self.settings.confirm_query_cancel {
             return self.cancel_tab(tab_id, cx);
         }
-        self.modal = Some(Modal::ConfirmCancel(Confirm::new(tab_id)));
+        self.show_modal(Modal::ConfirmCancel(Confirm::new(tab_id)), cx);
         cx.notify();
     }
 

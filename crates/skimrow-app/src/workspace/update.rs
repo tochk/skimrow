@@ -480,7 +480,12 @@ impl Workspace {
     /// The updater, its entity made and wired up (from `new`).
     pub(super) fn new_updater(auto: bool, cx: &mut Context<Self>) -> Entity<Updater> {
         let updater = cx.new(|_| Updater::new(auto));
-        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+        cx.observe(&updater, |this, _, cx| {
+            // Nothing left to restart into (installing, or it failed).
+            this.drop_stale_dialog(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&updater, |this, _, event: &UpdaterEvent, cx| match event {
             UpdaterEvent::Status(message) => {
                 this.status = message.clone();
@@ -549,7 +554,7 @@ impl Workspace {
             return;
         }
         if !self.unsaved_work(cx).is_empty() {
-            self.modal = Some(Modal::ConfirmRestart);
+            self.show_modal(Modal::ConfirmRestart, cx);
             cx.notify();
             return;
         }

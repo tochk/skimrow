@@ -118,11 +118,14 @@ impl Workspace {
         if tabs.is_empty() {
             return false;
         }
-        self.modal = Some(Modal::ConfirmDiscard(DiscardAsk {
-            tabs,
-            then,
-            dont_ask: false,
-        }));
+        self.show_modal(
+            Modal::ConfirmDiscard(DiscardAsk {
+                tabs,
+                then,
+                dont_ask: false,
+            }),
+            cx,
+        );
         cx.notify();
         true
     }

@@ -107,14 +107,53 @@ impl Workspace {
         self.shows(&m)
     }
 
+    /// Show `m` in place of whatever dialog is up. An open application menu
+    /// closes (a key or the menu's own item brought the dialog up).
+    pub(super) fn show_modal(&mut self, m: Modal, cx: &mut Context<Self>) {
+        self.modal = Some(m);
+        if self.app_menu.open_menu().is_some() {
+            self.with_window(cx, |this, window, cx| this.close_app_menu(window, cx));
+        }
+        cx.notify();
+    }
+
     /// Show `m` in place of whatever dialog is up, or close it if it already is.
     pub(super) fn toggle_modal(&mut self, m: Modal, cx: &mut Context<Self>) {
-        self.modal = (!self.shows(&m)).then_some(m);
-        cx.notify();
+        if self.shows(&m) {
+            self.close_modal(cx);
+        } else {
+            self.show_modal(m, cx);
+        }
     }
 
     fn shows(&self, m: &Modal) -> bool {
         self.modal.as_ref().is_some_and(|open| open.same(m))
+    }
+
+    /// Close a question whose subject went meanwhile: the query it asks about
+    /// finished, the changes or unsaved files it asks about are gone (applied,
+    /// undone, saved, the tab closed), nothing is left to restart into.
+    /// Called where those change: a tab's observer, the updater's, closing
+    /// tabs.
+    pub(super) fn drop_stale_dialog(&mut self, cx: &mut Context<Self>) {
+        let stale = match &self.modal {
+            Some(Modal::ConfirmCancel(ask)) => !self.tab(ask.tab, cx).is_some_and(|t| t.running),
+            Some(Modal::ConfirmApply(ask)) => {
+                self.tab(ask.tab, cx).is_none_or(|t| !t.edits.has_changes())
+            }
+            Some(Modal::ConfirmUnsaved(ask)) => self.dirty_files(&ask.tabs, cx).is_empty(),
+            Some(Modal::ConfirmDiscard(ask)) => ask
+                .tabs
+                .iter()
+                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
+            Some(Modal::ConfirmRestart) => {
+                !matches!(self.update_state(cx), UpdateState::Ready { .. })
+            }
+            _ => false,
+        };
+        if stale {
+            self.close_modal(cx);
+        }
     }
 
     /// Tick / untick the open dialog's "Don't ask again" box.
@@ -288,6 +327,38 @@ mod tests {
                 ws.toggle_palette(cx);
                 ws.close_modal(cx);
                 assert!(!ws.modal_open());
+            })
+            .unwrap();
+    }
+
+    /// A question closes as soon as its subject goes — when the change lands,
+    /// not on a later frame: the run it would cancel ended, the update it
+    /// would restart into went.
+    #[gpui::test]
+    fn a_question_closes_when_its_subject_goes(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        let id = window
+            .update(cx, |ws, window, cx| {
+                ws.close_modal(cx);
+                let id = seed_query_tab(ws, window, cx);
+                ws.begin_run(id, Busy::Running, cx).unwrap();
+                ws.ask_cancel(id, cx);
+                assert!(matches!(ws.modal, Some(Modal::ConfirmCancel(_))));
+                ws.with_tab(id, cx, |t| t.running = false);
+                id
+            })
+            .unwrap();
+        window
+            .update(cx, |ws, _, cx| {
+                assert!(ws.modal.is_none(), "closed with the run");
+                // Still up while the run goes on.
+                ws.begin_run(id, Busy::Running, cx).unwrap();
+                ws.ask_cancel(id, cx);
+            })
+            .unwrap();
+        window
+            .update(cx, |ws, _, _| {
+                assert!(matches!(ws.modal, Some(Modal::ConfirmCancel(_))))
             })
             .unwrap();
     }

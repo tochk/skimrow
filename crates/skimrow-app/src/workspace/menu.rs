@@ -827,7 +827,7 @@ impl Workspace {
 
     /// Connection → New Connection…: the connections dialog's add form.
     fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = Some(Modal::Connections);
+        self.show_modal(Modal::Connections, cx);
         self.show_add_form(window, cx);
     }
 
@@ -836,7 +836,7 @@ impl Workspace {
         let Some(idx) = self.current_entry() else {
             return;
         };
-        self.modal = Some(Modal::Connections);
+        self.show_modal(Modal::Connections, cx);
         self.show_edit_form(idx, window, cx);
     }
 

@@ -151,9 +151,6 @@ pub struct Workspace {
     tab_strip: ScrollHandle,
     strip_seen: Option<u64>,
     strip_revealed: Option<u64>,
-    /// A table to open on the next render (set from windowless async contexts,
-    /// e.g. the selftest, where no `&mut Window` is available).
-    pending_open: Option<(String, String)>,
 
     /// What the current connection's session files are keyed by: the saved
     /// connection's id, or `session::ENV_CONN_KEY`. `None` = nothing persisted.
@@ -161,15 +158,15 @@ pub struct Workspace {
     /// The connection's saved tabs have been restored, so the open tabs are now
     /// its set and may be written back (see `session.rs`).
     session_ready: bool,
-    /// Connected: restore the saved tabs on the next render (needs the window).
-    pending_restore: bool,
     /// Whether a debounced session write is already scheduled.
     session_flush: bool,
     /// The tab set last read from / written to disk, to skip identical writes.
     last_saved: Option<skimrow_config::SavedTabs>,
-    /// Last title pushed to the OS window (taskbar / alt-tab), so `render` only
-    /// calls into the platform when it actually changes.
+    /// Last title pushed to the OS window (taskbar / alt-tab), so it's only
+    /// sent to the platform when it actually changes.
     window_title: String,
+    /// The window this is the root of (`with_window`).
+    window: gpui::AnyWindowHandle,
 
     /// Shared inline-cell editor (only the active tab edits a cell at a time).
     cell_input: Entity<InputState>,
@@ -192,13 +189,9 @@ pub struct Workspace {
 
     /// The embedded terminal (see `bottom.rs`).
     terminal: Entity<bottom::TerminalPanel>,
-    /// Settings' shell field. A pick / Browse lands in `pending_shell`
-    /// (setting the field needs the window, which `render` has).
+    /// Settings' shell field (its placeholder names the default shell, once
+    /// the terminal has found it).
     shell_input: Entity<InputState>,
-    pending_shell: Option<String>,
-    /// The terminal found the default shell: `render` names it in the shell
-    /// field.
-    shell_placeholder_due: bool,
 
     // Connections.
     settings: Settings,
@@ -207,7 +200,8 @@ pub struct Workspace {
     form: ConnForm,
     /// A once-a-second repaint is scheduled while something waits on the
     /// database, so the loaders' elapsed counters move even when the spinners
-    /// don't animate (the OS asks for reduced motion).
+    /// don't animate (the OS asks for reduced motion). Started from the tabs'
+    /// and the connection's observers.
     wait_ticker: bool,
 
     /// Latest window geometry seen in `render`, and whether a debounced write of
@@ -223,8 +217,6 @@ pub struct Workspace {
     /// The updater (see `update.rs`).
     updater: Entity<Updater>,
 
-    /// Focus the active grid on the next render (see `flush_pending_focus`).
-    pending_grid_focus: bool,
     /// Fallback focus for the workspace root, taken whenever nothing else holds
     /// focus (no tab open, the focused input just unmounted). gpui dispatches
     /// keys along the focus path, so with nothing focused no binding would
@@ -292,7 +284,9 @@ impl Workspace {
                 secondary: true, ..
             } = event
             {
-                this.pending_grid_focus |= this.active_tab(cx).is_some_and(|t| t.editing.is_some());
+                if this.active_tab(cx).is_some_and(|t| t.editing.is_some()) {
+                    this.focus_grid_soon(cx);
+                }
                 this.commit_cell_edit(cx);
             }
         })
@@ -375,13 +369,12 @@ impl Workspace {
             tab_strip: ScrollHandle::new(),
             strip_seen: None,
             strip_revealed: None,
-            pending_open: None,
             conn_key: auto.as_ref().map(|_| session::ENV_CONN_KEY.to_string()),
             session_ready: false,
-            pending_restore: false,
             session_flush: false,
             last_saved: None,
             window_title: "skimrow".into(),
+            window: window.window_handle(),
             cell_input,
             cell_multi,
             log: QueryLog::default(),
@@ -394,8 +387,6 @@ impl Workspace {
             palette_input,
             terminal,
             shell_input,
-            pending_shell: None,
-            shell_placeholder_due: false,
             settings,
             conn_adding: false,
             form,
@@ -405,7 +396,6 @@ impl Workspace {
             autoscroll: None,
             row_drag: None,
             updater: Self::new_updater(settings_auto_update, cx),
-            pending_grid_focus: false,
             root_focus,
         };
         if let Some(cfg) = auto {
@@ -419,6 +409,17 @@ impl Workspace {
             this.modal = Some(Modal::Connections);
             this.conn_adding = this.settings.connections.is_empty();
         }
+        // The taskbar / alt-tab can't see our client-area title bar: the real
+        // window title names the connection, kept in step as it changes.
+        cx.observe_in(&this.connection, window, |this, _, window, cx| {
+            this.sync_window_title(window, cx)
+        })
+        .detach();
+        // Remember size/position for the next launch (debounced; see the fn).
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.track_window_geometry(window, cx)
+        })
+        .detach();
         // Never under test: no network, no timers left running.
         #[cfg(not(test))]
         this.updater.update(cx, |u, cx| u.start_checks(cx));
@@ -427,6 +428,38 @@ impl Workspace {
         #[cfg(not(test))]
         this.start_watcher(window, cx);
         this
+    }
+
+    /// Run `f` with the window right after the current update — for the paths
+    /// that have none at hand: an event from one of the parts, an async
+    /// result. This is how they open a tab, move the keyboard or fill an
+    /// input; `render` doesn't do it for them.
+    pub(super) fn with_window(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| f(this, window, cx)).ok();
+                })
+                .ok();
+        });
+    }
+
+    /// Name the connection in the OS window's title (when it changed).
+    fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = window_title(
+            self.conn_cfg(cx)
+                .filter(|_| self.conn(cx).is_some())
+                .map(|cfg| cfg.name.as_str()),
+        );
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
     }
 
     /// A message for the status line (e.g. that the settings couldn't be read
@@ -458,8 +491,8 @@ impl Workspace {
         }
     }
 
-    /// Note the window's geometry (called from `render`, which runs on every
-    /// resize) and schedule one write half a second after it stops changing —
+    /// Note the window's geometry (on every resize / move) and schedule one
+    /// write half a second after it stops changing —
     /// so a drag doesn't hammer the settings file, and a geometry change is
     /// persisted even if the app never reaches its close path.
     pub(super) fn track_window_geometry(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -554,10 +587,10 @@ impl Workspace {
                 while rx.recv().await.is_some() {}
             }
         };
-        self.spawn_db(cx, fut, |this, (), _cx| {
-            // Opening a tab needs the window; defer to the next render (which
-            // has it) via `pending_open`.
-            this.pending_open = Some(("public".into(), "skimrow_selftest".into()));
+        self.spawn_db(cx, fut, |this, (), cx| {
+            this.with_window(cx, |this, window, cx| {
+                this.open_table_tab("public".into(), "skimrow_selftest".into(), window, cx);
+            });
             log("selftest: table tab requested");
         });
     }
@@ -567,14 +600,14 @@ impl Workspace {
     }
 
     /// Settings' Browse…: pick the shell's executable.
-    pub(super) fn browse_terminal_shell(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn browse_terminal_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("Use as shell".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
             };
@@ -582,9 +615,8 @@ impl Workspace {
                 return;
             };
             let shell = crate::terminal::quote(&path.to_string_lossy());
-            this.update(cx, |this, cx| {
-                this.pending_shell = Some(shell);
-                cx.notify();
+            this.update_in(cx, |this, window, cx| {
+                this.set_shell_field(shell, window, cx)
             })
             .ok();
         })
@@ -593,17 +625,9 @@ impl Workspace {
 
     /// A shell picked from Settings' list (or Browse) goes into the field —
     /// which saves it, like typing would.
-    pub(super) fn flush_pending_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.shell_placeholder_due) {
-            if let Some(default) = self.terminal.read(cx).default_shell().map(str::to_string) {
-                self.shell_input
-                    .update(cx, |i, cx| i.set_placeholder(default, window, cx));
-            }
-        }
-        if let Some(shell) = self.pending_shell.take() {
-            self.shell_input
-                .update(cx, |i, cx| i.replace_all(shell, window, cx));
-        }
+    pub(super) fn set_shell_field(&mut self, shell: String, window: &mut Window, cx: &mut App) {
+        self.shell_input
+            .update(cx, |i, cx| i.replace_all(shell, window, cx));
     }
 }
 

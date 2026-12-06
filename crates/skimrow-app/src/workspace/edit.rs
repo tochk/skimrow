@@ -780,7 +780,7 @@ impl Workspace {
         if !self.settings.confirm_apply {
             return self.apply_pending(tab_id, cx);
         }
-        self.modal = Some(Modal::ConfirmApply(Confirm::new(tab_id)));
+        self.show_modal(Modal::ConfirmApply(Confirm::new(tab_id)), cx);
         cx.notify();
     }
 

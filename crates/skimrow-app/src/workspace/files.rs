@@ -830,8 +830,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The connection or its folder may have changed: the Files view, when it
+    /// shows, follows (it catches up when it's shown next otherwise).
+    pub(super) fn follow_conn_folder(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar == SidebarView::Files {
+            self.sync_file_root(cx);
+        }
+    }
+
     /// Point the tree at the current connection's folder; nothing to do when
-    /// it already is (cheap — `render` calls it while Files shows).
+    /// it already is.
     pub(super) fn sync_file_root(&mut self, cx: &mut Context<Self>) {
         let want = self.conn_folder();
         if !self.files.update(cx, |f, cx| f.set_root(want, cx)) {
@@ -1452,7 +1460,7 @@ impl Workspace {
         if tabs.is_empty() {
             return false;
         }
-        self.modal = Some(Modal::ConfirmUnsaved(Unsaved { tabs, then }));
+        self.show_modal(Modal::ConfirmUnsaved(Unsaved { tabs, then }), cx);
         cx.notify();
         true
     }

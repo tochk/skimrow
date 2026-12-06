@@ -41,9 +41,6 @@ pub(super) struct SchemaTree {
     pub(super) failed: HashMap<SharedString, String>,
     /// The schema list is being (re)loaded.
     pub(super) schemas_loading: bool,
-    /// Clear the filter input on the next render (needs `&mut Window`; set
-    /// from window-less contexts like `switch_connection`).
-    pub(super) pending_clear_filter: bool,
     /// Keyboard focus for the tree. The widget's own handle is private, so
     /// `ctrl-1` focuses this wrapper handle and our key handlers drive the
     /// selection (see `keynav.rs`). A tab stop: Tab walks filter → tree → tab.
@@ -98,7 +95,6 @@ impl SchemaTree {
             loads: HashSet::new(),
             failed: HashMap::new(),
             schemas_loading: false,
-            pending_clear_filter: false,
             focus: cx.focus_handle().tab_stop(true),
             sel_bounds: Rc::default(),
         }
@@ -125,7 +121,6 @@ impl SchemaTree {
         self.failed.clear();
         self.schemas_loading = false;
         self.filter.clear();
-        self.pending_clear_filter = true;
         self.state
             .update(cx, |ts, cx| ts.set_items(Vec::<TreeItem>::new(), cx));
     }
@@ -982,6 +977,17 @@ impl Workspace {
         self.tree.update(cx, |t, cx| t.reveal(schema, table, cx));
     }
 
+    /// The connection went (switched, closed): the tree, its filter box and
+    /// a row's menu start over.
+    pub(super) fn reset_tree(&mut self, cx: &mut Context<Self>) {
+        self.tree.update(cx, |t, cx| t.reset(cx));
+        self.sidebar_menu = None;
+        let input = self.tree.read(cx).filter_input.clone();
+        self.with_window(cx, move |_, window, cx| {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        });
+    }
+
     /// A schema's Refresh: its relations again.
     pub(super) fn load_relations(&mut self, schema: String, cx: &mut Context<Self>) {
         self.tree.update(cx, |t, cx| t.load_relations(schema, cx));
@@ -1033,7 +1039,7 @@ impl Workspace {
             let id = self.active_id(cx).unwrap_or_default();
             self.set_cursor(id, 0, 0, cx);
         }
-        self.pending_grid_focus = true;
+        self.focus_grid_soon(cx);
     }
 }
 
