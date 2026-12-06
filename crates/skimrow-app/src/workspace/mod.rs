@@ -113,12 +113,18 @@ pub struct Workspace {
     conn: Option<ConnId>,
     status: String,
 
-    /// Sidebar schema tree (model + widget state; see `tree.rs`).
-    tree: SchemaTree,
+    /// Sidebar schema tree (see `tree.rs`).
+    tree: Entity<SchemaTree>,
     /// The sidebar's other view: the connection's folder (see `files.rs`).
     files: FileTree,
     /// Which of the two the sidebar shows.
     sidebar: SidebarView,
+    /// A tree row's keyboard-opened context menu and where it shows (either
+    /// tree's).
+    sidebar_menu: Option<(
+        Entity<gpui_component::menu::PopupMenu>,
+        gpui::Point<gpui::Pixels>,
+    )>,
     /// The env connection's folder (it has no saved entry to keep one in).
     env_folder: Option<PathBuf>,
 
@@ -295,7 +301,7 @@ impl Workspace {
         .detach();
 
         let form = ConnForm::new(window, cx);
-        let tree = SchemaTree::new(window, cx);
+        let tree = Self::new_schema_tree(db.clone(), window, cx);
         let files = FileTree::new(cx);
         // Back from another app: the files may have changed meanwhile (the
         // watcher may have missed it, e.g. on a network drive).
@@ -361,6 +367,7 @@ impl Workspace {
             tree,
             files,
             sidebar: SidebarView::default(),
+            sidebar_menu: None,
             // Handy for the env connection, which has nowhere to save one.
             env_folder: std::env::var_os("SKIMROW_FOLDER").map(PathBuf::from),
             tabs: Vec::new(),

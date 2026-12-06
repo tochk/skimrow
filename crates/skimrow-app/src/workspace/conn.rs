@@ -373,7 +373,8 @@ impl Workspace {
         if let Some(old) = self.conn.take() {
             self.db.disconnect(old);
         }
-        self.tree.reset(cx);
+        self.tree.update(cx, |t, cx| t.reset(cx));
+        self.sidebar_menu = None;
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         self.cfg = Some(cfg.clone());
@@ -414,7 +415,8 @@ impl Workspace {
         // sqls has a connection of its own.
         *self.lsp_slot.borrow_mut() = None;
         self.lsp_gen += 1;
-        self.tree.reset(cx);
+        self.tree.update(cx, |t, cx| t.reset(cx));
+        self.sidebar_menu = None;
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         self.status = match &self.cfg {
@@ -991,6 +993,8 @@ impl Workspace {
                     c.phase = ConnPhase::Schemas;
                 }
                 self.start_lsp(&lsp_config(&cfg, connected.local), cx);
+                let dbname = cfg.dbname.clone();
+                self.tree.update(cx, |t, _| t.connected(conn, dbname));
                 self.load_schemas(cx);
             }
             Err(e) => {
@@ -1750,18 +1754,20 @@ mod tests {
         window
             .update(cx, |ws, _w, cx| {
                 assert!(ws.connecting.is_none());
-                assert!(!ws.tree.schemas_loading);
-                assert!(ws.tree.failed.contains_key("db"));
+                let tree = ws.tree.read(cx);
+                assert!(!tree.schemas_loading);
+                assert!(tree.failed.contains_key("db"));
                 let fail = SharedString::from("fail\u{1}db");
                 assert!(matches!(
-                    ws.tree.meta.get(&fail),
+                    tree.meta.get(&fail),
                     Some(NodeMeta::Failed {
                         retry: tree::TreeLoad::Schemas,
                         ..
                     })
                 ));
                 ws.retry_tree_load(tree::TreeLoad::Schemas, cx);
-                assert!(ws.tree.schemas_loading && ws.tree.failed.is_empty());
+                let tree = ws.tree.read(cx);
+                assert!(tree.schemas_loading && tree.failed.is_empty());
             })
             .unwrap();
         cx.run_until_parked();

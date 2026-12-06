@@ -810,8 +810,12 @@ impl Workspace {
         if self.conn.is_none() {
             return;
         }
-        self.tree.focus.focus(window, cx);
-        if self.tree.state.read(cx).selected_index().is_none() {
+        let (focus, state) = {
+            let tree = self.tree.read(cx);
+            (tree.focus.clone(), tree.state.clone())
+        };
+        focus.focus(window, cx);
+        if state.read(cx).selected_index().is_none() {
             self.tree_move(TreeMove::First, cx);
         }
         cx.notify();
@@ -1166,20 +1170,6 @@ impl Workspace {
 
     // ---- schema tree -------------------------------------------------------
 
-    fn tree_select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.tree.state.update(cx, |ts, cx| {
-            // Same strategies as the widget's own arrows: reveal at the edge the
-            // selection is travelling toward.
-            let strategy = if ts.selected_index().is_some_and(|old| ix < old) {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
-            ts.set_selected_index(Some(ix), cx);
-            ts.scroll_to_item(ix, strategy);
-        });
-    }
-
     /// The tree keys act on the tree the sidebar shows (the widget's own
     /// `"Tree"` context is the same for both).
     fn files_shown(&self) -> bool {
@@ -1190,11 +1180,7 @@ impl Workspace {
         if self.files_shown() {
             return self.file_tree_move(m, cx);
         }
-        let len = flatten(&self.tree.items).len();
-        let cur = self.tree.state.read(cx).selected_index();
-        if let Some(ix) = tree_step(cur, len, m) {
-            self.tree_select(ix, cx);
-        }
+        self.tree.update(cx, |t, cx| t.step(m, cx));
     }
 
     /// Left: collapse the selected node, or step out to its parent. Right:
@@ -1203,36 +1189,7 @@ impl Workspace {
         if self.files_shown() {
             return self.file_tree_expand(expand, cx);
         }
-        let nodes = flatten(&self.tree.items);
-        let Some(ix) = self.tree.state.read(cx).selected_index() else {
-            return;
-        };
-        let Some(node) = nodes.get(ix) else {
-            return;
-        };
-        if node.folder && node.expanded != expand {
-            // While filtering, db/schema expansion is forced by the filter and
-            // isn't ours to record (see `sync_expansion`).
-            let filtering = !self.tree.filter.trim().is_empty();
-            let id = node.id.clone();
-            if filtering && (id.as_ref() == "db" || id.as_ref().starts_with(tree::SCH_PREFIX)) {
-                return;
-            }
-            if expand {
-                self.tree.expanded.insert(id.clone());
-            } else {
-                self.tree.expanded.remove(&id);
-            }
-            // `sync_tree` restores the selection from this across its rebuild.
-            self.tree.sel = Some(id);
-            self.sync_tree(cx);
-        } else if expand {
-            if node.folder && ix + 1 < nodes.len() {
-                self.tree_select(ix + 1, cx);
-            }
-        } else if let Some(parent) = parent_index(&nodes, ix) {
-            self.tree_select(parent, cx);
-        }
+        self.tree.update(cx, |t, cx| t.expand(expand, cx));
     }
 
     /// Esc in the tree: drop the filter if there is one, else step back to the
@@ -1242,15 +1199,9 @@ impl Workspace {
         if self.files_shown() {
             return;
         }
-        if self.tree.filter.is_empty() {
+        if !self.tree.update(cx, |t, cx| t.clear_filter(window, cx)) {
             self.focus_tree_filter(window, cx);
-            return;
         }
-        self.tree.filter.clear();
-        self.tree
-            .filter_input
-            .update(cx, |i, cx| i.replace_all("", window, cx));
-        self.sync_tree(cx);
     }
 
     pub(super) fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1260,9 +1211,8 @@ impl Workspace {
         {
             return;
         }
-        self.tree
-            .filter_input
-            .update(cx, |i, cx| i.focus(window, cx));
+        let input = self.tree.read(cx).filter_input.clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
     }
 
     /// Shift+F10 / Menu key: the selected node's context menu, anchored under
@@ -1271,33 +1221,27 @@ impl Workspace {
         if self.files_shown() {
             return self.open_file_menu(window, cx);
         }
-        let Some(meta) = self
-            .tree
-            .state
-            .read(cx)
-            .selected_entry()
-            .and_then(|e| self.tree.meta.get(&e.item().id).cloned())
-            .filter(view::has_node_menu)
-        else {
+        let tree = self.tree.read(cx);
+        let Some(meta) = tree.selected_meta(cx).filter(view::has_node_menu) else {
             return;
         };
-        let Some(bounds) = self.tree.sel_bounds.get() else {
+        let Some(bounds) = tree.sel_bounds.get() else {
             return;
         };
         let at: Point<Pixels> = gpui::point(bounds.left() + px(24.), bounds.bottom());
         let weak = cx.weak_entity();
-        let focus = self.tree.focus.clone();
+        let focus = tree.focus.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             // Dismissing hands focus back to the tree.
             view::node_menu(menu.action_context(focus), &meta, &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.tree.menu = None;
+            this.sidebar_menu = None;
             cx.notify();
         })
         .detach();
         menu.focus_handle(cx).focus(window, cx);
-        self.tree.menu = Some((menu, at));
+        self.sidebar_menu = Some((menu, at));
         cx.notify();
     }
 
@@ -1324,12 +1268,12 @@ impl Workspace {
             view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.tree.menu = None;
+            this.sidebar_menu = None;
             cx.notify();
         })
         .detach();
         menu.focus_handle(cx).focus(window, cx);
-        self.tree.menu = Some((menu, at));
+        self.sidebar_menu = Some((menu, at));
         cx.notify();
     }
 }

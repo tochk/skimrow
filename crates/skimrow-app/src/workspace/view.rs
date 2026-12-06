@@ -81,7 +81,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .loading(self.tree.schemas_loading)
+                    .loading(self.tree.read(cx).schemas_loading)
                     .loading_icon(loader_icon())
                     .tooltip_with_action("Refresh schemas", &RefreshSchemas, None)
                     .on_click(
@@ -174,13 +174,15 @@ impl Workspace {
                     // `down` steps from the filter box into the tree (the single-
                     // line input declines the key, so it reaches this context).
                     div().flex_1().key_context("TreeFilter").child(
-                        Input::new(&self.tree.filter_input)
+                        Input::new(&self.tree.read(cx).filter_input)
                             .appearance(false)
                             .small(),
                     ),
                 )
         });
 
+        let tree_state = self.tree.read(cx).state.clone();
+        let tree_focus = self.tree.read(cx).focus.clone();
         let body: AnyElement = if let Some(connecting) = &self.connecting {
             self.connecting_body(connecting, c, cx).into_any_element()
         } else if connected {
@@ -191,18 +193,15 @@ impl Workspace {
                 // Our own focus target + key context around the widget: its focus
                 // handle is private, so the keyboard reaches the tree through
                 // this one (the handlers are on the workspace root).
-                .track_focus(&self.tree.focus)
+                .track_focus(&tree_focus)
                 .key_context(if self.settings.vim_navigation {
                     "SchemaTree vim"
                 } else {
                     "SchemaTree"
                 })
-                .child(tree(
-                    &self.tree.state,
-                    move |ix, entry, selected, window, cx| {
-                        schema_tree_row(ix, entry, selected, &weak, window, cx)
-                    },
-                ))
+                .child(tree(&tree_state, move |ix, entry, selected, window, cx| {
+                    schema_tree_row(ix, entry, selected, &weak, window, cx)
+                }))
                 .into_any_element()
         } else {
             let mut body = v_flex()
@@ -3204,11 +3203,12 @@ impl Render for Workspace {
         self.tick_wait_labels(cx);
         self.flush_pending_key(window, cx);
         // Filter cleared from a window-less context (connection switch).
-        if self.tree.pending_clear_filter {
-            self.tree.pending_clear_filter = false;
-            self.tree
-                .filter_input
-                .update(cx, |i, cx| i.replace_all("", window, cx));
+        let clear = self
+            .tree
+            .update(cx, |t, _| std::mem::take(&mut t.pending_clear_filter));
+        if clear {
+            let input = self.tree.read(cx).filter_input.clone();
+            input.update(cx, |i, cx| i.replace_all("", window, cx));
         }
         self.flush_pending_focus(window, cx);
         // A dialog came up over an open menu (a key, or the menu's own item).
@@ -3428,7 +3428,7 @@ impl Render for Workspace {
         }
 
         // The tree's keyboard-opened context menu, anchored under its row.
-        if let Some((menu, at)) = &self.tree.menu {
+        if let Some((menu, at)) = &self.sidebar_menu {
             root = root.child(
                 deferred(
                     anchored()
@@ -3864,17 +3864,17 @@ fn schema_tree_row(
     let item = entry.item();
     let (meta, tree_state, sel_bounds, refreshing) = match weak.upgrade() {
         Some(ws) => {
-            let ws = ws.read(cx);
-            let meta = ws.tree.meta.get(&item.id).cloned();
+            let tree = ws.read(cx).tree.read(cx);
+            let meta = tree.meta.get(&item.id).cloned();
             // A loaded schema being loaded again (its Refresh): there is no
             // "loading…" row then, so the spinner takes the chevron's place.
-            let refreshing = ws.tree.loads.contains(&item.id)
+            let refreshing = tree.loads.contains(&item.id)
                 && matches!(&meta, Some(NodeMeta::Schema { name })
-                    if ws.tree.schemas.iter().any(|s| &s.name == name && s.relations.is_some()));
+                    if tree.schemas.iter().any(|s| &s.name == name && s.relations.is_some()));
             (
                 meta,
-                Some(ws.tree.state.clone()),
-                Some(ws.tree.sel_bounds.clone()),
+                Some(tree.state.clone()),
+                Some(tree.sel_bounds.clone()),
                 refreshing,
             )
         }
