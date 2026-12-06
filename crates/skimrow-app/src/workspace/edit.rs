@@ -833,7 +833,9 @@ impl Workspace {
                         tab.history.clear();
                         // Rows came or went: the pager's count is stale.
                         if edits.iter().any(|e| !matches!(e, RowEdit::Update { .. })) {
-                            tab.total_rows = None;
+                            if let Some(browse) = tab.browse_mut() {
+                                browse.total_rows = None;
+                            }
                         }
                     }
                     if let Some(s) = reload {

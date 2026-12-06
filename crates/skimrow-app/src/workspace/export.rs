@@ -15,7 +15,7 @@ fn export_dir() -> PathBuf {
 /// relation, else the described edit target, else the literal `result`.
 fn export_table_name(tab: &Tab) -> String {
     let q = |s: &str| s.replace('"', "\"\"");
-    if let TabKind::Table { schema, table } = &tab.kind {
+    if let TabKind::Table { schema, table, .. } = &tab.kind {
         format!("\"{}\".\"{}\"", q(schema), q(table))
     } else if let Some(t) = &tab.edit_target {
         format!("\"{}\".\"{}\"", q(&t.schema), q(&t.table))
@@ -27,7 +27,7 @@ fn export_table_name(tab: &Tab) -> String {
 /// A filesystem-safe default file name for an exported result.
 fn export_basename(tab: &Tab) -> String {
     let raw = match &tab.kind {
-        TabKind::Table { schema, table } => format!("{schema}.{table}"),
+        TabKind::Table { schema, table, .. } => format!("{schema}.{table}"),
         _ => tab.title.clone(),
     };
     let name: String = raw

@@ -20,16 +20,84 @@ use super::Workspace;
 use crate::lsp::{self, LspSlot, SqlCompletion};
 
 /// What a center tab shows.
+/// What a center tab is, with the state only that kind of tab has.
 pub(crate) enum TabKind {
     /// Ad-hoc SQL editor + results.
-    Query,
+    Query(EditorPane),
     /// The single auto-saved scratch editor + results.
-    Scratch,
-    /// A table browsed from the schema tree: grid + WHERE filter.
-    Table { schema: String, table: String },
+    Scratch(EditorPane),
+    /// A table browsed from the schema tree: its rows under the WHERE /
+    /// ORDER BY / LIMIT boxes, a page at a time.
+    Table {
+        schema: String,
+        table: String,
+        browse: TableBrowse,
+    },
     /// A file of the connection's folder (sidebar Files view), edited and
     /// saved back; `sql` (a `.sql` file) also runs like a Query tab.
-    File { path: PathBuf, sql: bool },
+    File {
+        path: PathBuf,
+        sql: bool,
+        pane: EditorPane,
+        doc: FileDoc,
+    },
+}
+
+/// The editor of a Query, Scratch or File tab.
+pub(crate) struct EditorPane {
+    pub(crate) editor: Entity<EditorState>,
+    /// The share of the pane under the toolbar the editor gets; the results
+    /// take the rest (dragged by the handle between).
+    pub(crate) split: f32,
+    /// The statement last run from the editor, and its byte offset in the
+    /// editor text: where a failure's error position goes back as a mark.
+    pub(crate) last_run: Option<(String, usize)>,
+}
+
+impl EditorPane {
+    fn new(editor: Entity<EditorState>) -> Self {
+        Self {
+            editor,
+            split: EDITOR_SPLIT,
+            last_run: None,
+        }
+    }
+}
+
+/// A Table tab's own state: its WHERE / ORDER BY / LIMIT boxes and paging.
+pub(crate) struct TableBrowse {
+    /// The WHERE filter box.
+    pub(crate) where_input: Entity<EditorState>,
+    /// The ORDER BY box. Header clicks write into it, so the text is the
+    /// single source of truth for the generated `ORDER BY`.
+    pub(crate) order_input: Entity<EditorState>,
+    /// The LIMIT box (empty = no limit). Also the page size.
+    pub(crate) limit_input: Entity<EditorState>,
+    /// Which page of `limit` rows is shown (`OFFSET page * limit`).
+    pub(crate) page: usize,
+    /// Rows under the current WHERE, once "last page" has counted them
+    /// (forgotten when the boxes are applied again).
+    pub(crate) total_rows: Option<usize>,
+    /// The relation's primary-key columns — the order rows come in while the
+    /// ORDER BY box is empty (none for a view). `None` until looked up,
+    /// before the tab's first query.
+    pub(crate) pk: Option<Vec<String>>,
+    /// Restored from a saved session and not run yet (it is the first time
+    /// it is shown).
+    pub(crate) needs_load: bool,
+    /// The box the last failed run's error points into.
+    pub(crate) clause_error: Option<Clause>,
+}
+
+impl TableBrowse {
+    /// The WHERE / ORDER BY / LIMIT box.
+    pub(crate) fn input(&self, clause: Clause) -> &Entity<EditorState> {
+        match clause {
+            Clause::Where => &self.where_input,
+            Clause::OrderBy => &self.order_input,
+            Clause::Limit => &self.limit_input,
+        }
+    }
 }
 
 /// A File tab's document: what its editor was loaded from and whether it has
@@ -99,37 +167,21 @@ pub(crate) fn is_sql_path(path: &std::path::Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
 }
 
-/// One center tab. Owns its editor, results grid, and all editing state, so
-/// switching tabs preserves each tab's rows, selection, and staged edits.
+/// One center tab. Owns its kind's state (`TabKind`: the editor, or a Table
+/// tab's filter boxes), its results grid and all its result / editing / run
+/// state, so switching tabs preserves each tab's rows, selection and staged
+/// edits.
 pub(crate) struct Tab {
     pub(crate) id: u64,
     pub(crate) kind: TabKind,
     pub(crate) title: String,
-    /// SQL editor (Query / Scratch tabs); allocated-but-hidden for Table tabs.
-    pub(crate) editor: Entity<EditorState>,
-    /// WHERE filter input (Table tabs).
-    pub(crate) where_input: Entity<EditorState>,
-    /// ORDER BY input (Table tabs). Header clicks write into it, so the text is
-    /// the single source of truth for the generated `ORDER BY`.
-    pub(crate) order_input: Entity<EditorState>,
-    /// LIMIT input (Table tabs; empty = no limit). Also the page size.
-    pub(crate) limit_input: Entity<EditorState>,
-    /// Table tabs: which page of `limit` rows is shown (`OFFSET page * limit`).
-    pub(crate) page: usize,
     /// Number (0-based) of the result's first row in the whole table — the
     /// page's OFFSET when the rows were fetched. The row gutter counts from it.
     pub(crate) first_row: usize,
-    /// Table tabs: rows under the current WHERE, once "last page" has counted
-    /// them (forgotten when the boxes are applied again).
-    pub(crate) total_rows: Option<usize>,
     /// The rows the shown result really had, when that's more than were
     /// loaded: a run from an editor keeps only the first
     /// `Settings.max_result_rows` (the toolbar then says "First N of M rows").
     pub(crate) capped_total: Option<usize>,
-    /// Table tabs: the relation's primary-key columns — the order rows come in
-    /// while the ORDER BY box is empty (none for a view). `None` until looked
-    /// up, before the tab's first query.
-    pub(crate) table_pk: Option<Vec<String>>,
     pub(crate) table: Entity<TableState<ResultDelegate>>,
     /// The grid's focus handle (a clone of the `TableState`'s). Kept here because
     /// `render_td` runs while that entity is being rendered and can't read it.
@@ -194,29 +246,15 @@ pub(crate) struct Tab {
     /// connection of its own until a COMMIT / ROLLBACK (closing the tab rolls
     /// it back).
     pub(crate) in_transaction: bool,
-    /// A Table tab restored from a saved session that hasn't run its query yet
-    /// (it does the first time it is shown).
-    pub(crate) needs_load: bool,
 
     /// When set, an EXPLAIN plan to show in its own text view instead of the grid.
     pub(crate) plan: Option<String>,
     /// Whether `plan` came from EXPLAIN ANALYZE (its toolbar button is lit, and
     /// a second click on it closes the plan).
     pub(crate) plan_analyze: bool,
-    /// Query / Scratch tabs: the share of the pane under the toolbar that the
-    /// editor gets; the results take the rest (dragged by the handle between).
-    pub(crate) editor_split: f32,
     /// What's above the value pane, as a share of the height the two have
     /// (`VALUE_SPLIT` to begin with).
     pub(crate) value_split: f32,
-    /// File tabs: the document behind the editor.
-    pub(crate) doc: Option<FileDoc>,
-
-    /// The statement last run from the editor, and its byte offset in the
-    /// editor text: where a failure's error position goes back as a mark.
-    pub(crate) editor_run: Option<(String, usize)>,
-    /// Table tabs: the box the last failed run's error points into.
-    pub(crate) clause_error: Option<Clause>,
     /// The last run's failure, shown over the results until the next run
     /// (or its close button).
     pub(crate) run_error: Option<RunError>,
@@ -435,21 +473,104 @@ pub(crate) fn make_sql_editor(
 }
 
 impl Tab {
-    /// A Table tab's WHERE / ORDER BY / LIMIT input.
-    pub(crate) fn clause_input(&self, clause: Clause) -> &Entity<EditorState> {
-        match clause {
-            Clause::Where => &self.where_input,
-            Clause::OrderBy => &self.order_input,
-            Clause::Limit => &self.limit_input,
+    /// The editor of a Query, Scratch or File tab.
+    pub(crate) fn pane(&self) -> Option<&EditorPane> {
+        match &self.kind {
+            TabKind::Query(pane) | TabKind::Scratch(pane) | TabKind::File { pane, .. } => {
+                Some(pane)
+            }
+            TabKind::Table { .. } => None,
         }
+    }
+
+    pub(crate) fn pane_mut(&mut self) -> Option<&mut EditorPane> {
+        match &mut self.kind {
+            TabKind::Query(pane) | TabKind::Scratch(pane) | TabKind::File { pane, .. } => {
+                Some(pane)
+            }
+            TabKind::Table { .. } => None,
+        }
+    }
+
+    /// The SQL (or text) editor, but on a Table tab.
+    pub(crate) fn editor(&self) -> Option<&Entity<EditorState>> {
+        self.pane().map(|pane| &pane.editor)
+    }
+
+    /// The text box the keyboard goes to in this tab: its editor, or a Table
+    /// tab's WHERE box.
+    pub(crate) fn main_input(&self) -> &Entity<EditorState> {
+        match &self.kind {
+            TabKind::Table { browse, .. } => &browse.where_input,
+            TabKind::Query(pane) | TabKind::Scratch(pane) | TabKind::File { pane, .. } => {
+                &pane.editor
+            }
+        }
+    }
+
+    /// Every text box the tab has: its editor, or a Table tab's three boxes.
+    pub(crate) fn inputs(&self) -> Vec<&Entity<EditorState>> {
+        match &self.kind {
+            TabKind::Table { browse, .. } => vec![
+                &browse.where_input,
+                &browse.order_input,
+                &browse.limit_input,
+            ],
+            _ => self.editor().into_iter().collect(),
+        }
+    }
+
+    /// A Table tab's filter boxes and paging.
+    pub(crate) fn browse(&self) -> Option<&TableBrowse> {
+        match &self.kind {
+            TabKind::Table { browse, .. } => Some(browse),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn browse_mut(&mut self) -> Option<&mut TableBrowse> {
+        match &mut self.kind {
+            TabKind::Table { browse, .. } => Some(browse),
+            _ => None,
+        }
+    }
+
+    /// Whether it browses a table (the schema tree's tabs).
+    pub(crate) fn is_table(&self) -> bool {
+        matches!(self.kind, TabKind::Table { .. })
+    }
+
+    /// A File tab's document.
+    pub(crate) fn doc(&self) -> Option<&FileDoc> {
+        match &self.kind {
+            TabKind::File { doc, .. } => Some(doc),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn doc_mut(&mut self) -> Option<&mut FileDoc> {
+        match &mut self.kind {
+            TabKind::File { doc, .. } => Some(doc),
+            _ => None,
+        }
+    }
+
+    /// The page a Table tab shows (0 for the others).
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> usize {
+        self.browse().map_or(0, |b| b.page)
+    }
+
+    /// A Table tab's WHERE / ORDER BY / LIMIT box.
+    pub(crate) fn clause_input(&self, clause: Clause) -> Option<&Entity<EditorState>> {
+        self.browse().map(|b| b.input(clause))
     }
 
     /// Whether the grid is drawn: always on a Table tab (unless a plan is up);
     /// on a Query / Scratch tab only for a result with columns — a statement
     /// that returns no rows gets its message instead of an empty table.
     pub(crate) fn shows_grid(&self) -> bool {
-        self.plan.is_none()
-            && (matches!(self.kind, TabKind::Table { .. }) || !self.headers.is_empty())
+        self.plan.is_none() && (self.is_table() || !self.headers.is_empty())
     }
 
     /// Whether a Query / Scratch tab has anything for the pane under its editor
@@ -475,16 +596,10 @@ impl Tab {
         })
     }
 
-    // Every kind of tab is built from all of these for now.
-    #[allow(clippy::too_many_arguments)]
     fn base(
         id: u64,
         kind: TabKind,
         title: String,
-        editor: Entity<EditorState>,
-        where_input: Entity<EditorState>,
-        order_input: Entity<EditorState>,
-        limit_input: Entity<EditorState>,
         table: Entity<TableState<ResultDelegate>>,
         cx: &App,
     ) -> Self {
@@ -496,15 +611,8 @@ impl Tab {
             id,
             kind,
             title,
-            editor,
-            where_input,
-            order_input,
-            limit_input,
-            page: 0,
             first_row: 0,
-            total_rows: None,
             capped_total: None,
-            table_pk: None,
             table,
             grid_focus,
             headers: Vec::new(),
@@ -530,14 +638,9 @@ impl Tab {
             run_gen: 0,
             db_session: None,
             in_transaction: false,
-            needs_load: false,
             plan: None,
             plan_analyze: false,
-            editor_split: EDITOR_SPLIT,
             value_split: VALUE_SPLIT,
-            doc: None,
-            editor_run: None,
-            clause_error: None,
             run_error: None,
             messages: Vec::new(),
         }
@@ -561,21 +664,9 @@ impl Tab {
             }
         })
         .detach();
-        let where_input = cx.new(|cx| one_line_editor(window, cx));
-        let order_input = cx.new(|cx| one_line_editor(window, cx));
-        let limit_input = cx.new(|cx| one_line_editor(window, cx));
         let table = make_grid(weak, id, window, cx);
-        Tab::base(
-            id,
-            TabKind::Query,
-            format!("Query {n}"),
-            editor,
-            where_input,
-            order_input,
-            limit_input,
-            table,
-            cx,
-        )
+        let kind = TabKind::Query(EditorPane::new(editor));
+        Tab::base(id, kind, format!("Query {n}"), table, cx)
     }
 
     /// The singleton scratch tab: editor seeded from disk and auto-saved on edit.
@@ -607,21 +698,9 @@ impl Tab {
             }
         })
         .detach();
-        let where_input = cx.new(|cx| one_line_editor(window, cx));
-        let order_input = cx.new(|cx| one_line_editor(window, cx));
-        let limit_input = cx.new(|cx| one_line_editor(window, cx));
         let table = make_grid(weak, id, window, cx);
-        Tab::base(
-            id,
-            TabKind::Scratch,
-            "Scratch".into(),
-            editor,
-            where_input,
-            order_input,
-            limit_input,
-            table,
-            cx,
-        )
+        let kind = TabKind::Scratch(EditorPane::new(editor));
+        Tab::base(id, kind, "Scratch".into(), table, cx)
     }
 
     /// A file of the connection's folder. Its text arrives later
@@ -650,27 +729,18 @@ impl Tab {
             }
         })
         .detach();
-        let where_input = cx.new(|cx| one_line_editor(window, cx));
-        let order_input = cx.new(|cx| one_line_editor(window, cx));
-        let limit_input = cx.new(|cx| one_line_editor(window, cx));
         let table = make_grid(weak, id, window, cx);
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let mut tab = Tab::base(
-            id,
-            TabKind::File { path, sql },
-            title,
-            editor,
-            where_input,
-            order_input,
-            limit_input,
-            table,
-            cx,
-        );
-        tab.doc = Some(FileDoc::new());
-        tab
+        let kind = TabKind::File {
+            path,
+            sql,
+            pane: EditorPane::new(editor),
+            doc: FileDoc::new(),
+        };
+        Tab::base(id, kind, title, table, cx)
     }
 
     /// The file a File tab shows.
@@ -683,13 +753,13 @@ impl Tab {
 
     /// A File tab with changes not saved yet.
     pub(crate) fn file_dirty(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| d.dirty)
+        self.doc().is_some_and(|d| d.dirty)
     }
 
     /// A File tab Save has something to do for: unsaved changes, or its file
     /// deleted on disk (Save writes it again).
     pub(crate) fn file_needs_save(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| d.dirty || d.missing)
+        self.doc().is_some_and(|d| d.dirty || d.missing)
     }
 
     /// Whether Run / Explain / Format apply: everything but a non-SQL file.
@@ -708,7 +778,6 @@ impl Tab {
         cx: &mut Context<Workspace>,
     ) -> Self {
         let weak = cx.weak_entity();
-        let editor = make_sql_editor("", slot.clone(), id, window, cx);
         // The bar labels each field with its keyword, so the placeholder only
         // shows what goes after it. Both complete the table's columns.
         let clause_input = |key: &str,
@@ -745,8 +814,8 @@ impl Tab {
             cx.subscribe(input, move |this, _i, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { .. } => this.apply_where(id, cx),
                 InputEvent::Change => {
-                    if let Some(tab) = this.tab_mut(id) {
-                        tab.clause_error = None;
+                    if let Some(browse) = this.tab_mut(id).and_then(|t| t.browse_mut()) {
+                        browse.clause_error = None;
                     }
                     this.forget_error_spot(id);
                     this.mark_session_dirty(cx);
@@ -757,19 +826,54 @@ impl Tab {
         }
         let table = make_grid(weak, id, window, cx);
         let title = format!("{schema}.{table_name}");
-        Tab::base(
-            id,
-            TabKind::Table {
-                schema,
-                table: table_name,
+        let kind = TabKind::Table {
+            schema,
+            table: table_name,
+            browse: TableBrowse {
+                where_input,
+                order_input,
+                limit_input,
+                page: 0,
+                total_rows: None,
+                pk: None,
+                needs_load: false,
+                clause_error: None,
             },
-            title,
-            editor,
-            where_input,
-            order_input,
-            limit_input,
-            table,
-            cx,
-        )
+        };
+        Tab::base(id, kind, title, table, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::test_support::*;
+    use gpui::TestAppContext;
+
+    /// Each kind builds only what it uses: a Table tab its three filter
+    /// boxes and no editor, the editor tabs an editor and no filter boxes.
+    #[gpui::test]
+    fn each_kind_owns_only_its_state(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.open_table_tab("public".into(), "users".into(), window, cx);
+                let table = ws.active_tab().unwrap();
+                assert!(table.is_table() && table.editor().is_none());
+                assert_eq!(table.inputs().len(), 3);
+                assert_eq!(
+                    table.main_input(),
+                    &table.browse().unwrap().where_input,
+                    "the keyboard goes to WHERE"
+                );
+
+                let id = seed_query_tab(ws, window, cx);
+                let query = ws.tab(id).unwrap();
+                assert!(query.browse().is_none() && query.clause_input(Clause::Where).is_none());
+                assert_eq!(query.inputs().len(), 1);
+                assert_eq!(query.main_input(), query.editor().unwrap());
+                assert_eq!(query.pane().unwrap().split, EDITOR_SPLIT);
+            })
+            .unwrap();
     }
 }

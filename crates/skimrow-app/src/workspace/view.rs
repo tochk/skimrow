@@ -740,14 +740,16 @@ impl Workspace {
                 .overflow_hidden()
                 .bg(c.center)
                 .child(toolbar)
-                .child(Self::editor_split(tab, None, c, cx));
+                .children(
+                    tab.pane()
+                        .map(|pane| Self::editor_split(tab, pane, None, c, cx)),
+                );
         }
         let is_editor = !matches!(tab.kind, TabKind::Table { .. });
         let has_result = !tab.headers.is_empty();
-        let has_sql = match &tab.kind {
-            TabKind::Table { .. } => true,
-            _ => !tab.editor.read(cx).value().trim().is_empty(),
-        };
+        let has_sql = tab
+            .editor()
+            .is_none_or(|e| !e.read(cx).value().trim().is_empty());
 
         // Run toggles to Stop while a query is in flight.
         let run_btn = if tab.running {
@@ -1034,8 +1036,8 @@ impl Workspace {
         // table believes it fits, its internal horizontal scroll never engages, and
         // the off-window columns are simply clipped by the root `overflow_hidden`.
         let mut results = fill(v_flex()).overflow_hidden();
-        if matches!(tab.kind, TabKind::Table { .. }) {
-            results = results.child(Self::render_filter_bar(tab, window, c, cx));
+        if let Some(browse) = tab.browse() {
+            results = results.child(Self::render_filter_bar(tab, browse, window, c, cx));
         }
         results = results.children(Self::render_run_error(tab, c, cx));
         // The results area shows the grid, or — after EXPLAIN — the plan text in
@@ -1089,10 +1091,10 @@ impl Workspace {
         // Table tabs hide the redundant generated `SELECT *` editor and let the
         // rows fill the pane; Query / Scratch keep the editor above the results
         // — once there are any: until then the editor has the whole tab.
-        let body = if matches!(tab.kind, TabKind::Table { .. }) {
-            results.into_any_element()
-        } else {
-            Self::editor_split(tab, tab.has_output().then_some(results), c, cx).into_any_element()
+        let body = match tab.pane() {
+            Some(pane) => Self::editor_split(tab, pane, tab.has_output().then_some(results), c, cx)
+                .into_any_element(),
+            None => results.into_any_element(),
         };
         let body = if tab.editing_multi {
             Self::value_split(tab, body, cell_multi, c, cx).into_any_element()
@@ -1113,7 +1115,7 @@ impl Workspace {
     /// A File tab's Save: lit while it has unsaved changes, spinning while
     /// they're written.
     fn save_button(tab: &Tab, cx: &mut Context<Self>) -> Option<Button> {
-        let doc = tab.doc.as_ref()?;
+        let doc = tab.doc()?;
         let tab_id = tab.id;
         Some(
             Button::new("save-file")
@@ -1133,7 +1135,7 @@ impl Workspace {
     /// A File tab whose file changed on disk under unsaved edits (with
     /// Reload), or was deleted there.
     fn disk_badge(tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let doc = tab.doc.as_ref()?;
+        let doc = tab.doc()?;
         let tab_id = tab.id;
         let pill = |id: &'static str, text: &'static str, tip: &'static str| {
             div()
@@ -1200,12 +1202,13 @@ impl Workspace {
     /// fills it all, no handle; the split comes back as it was with them.
     fn editor_split(
         tab: &Tab,
+        pane: &tab::EditorPane,
         results: Option<gpui::Div>,
         c: Colors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tab_id = tab.id;
-        let editor = Editor::new(&tab.editor)
+        let editor = Editor::new(&pane.editor)
             .flex_grow(1.)
             .flex_basis(px(0.))
             .min_h(px(0.));
@@ -1220,7 +1223,7 @@ impl Workspace {
                         .child(editor),
                 );
         };
-        let split = tab.editor_split;
+        let split = pane.split;
         let handle = split_handle("editor-split-handle", c)
             .on_drag(EditorSplitDrag(tab_id), |drag, _, _, cx| {
                 cx.stop_propagation();
@@ -1228,8 +1231,8 @@ impl Workspace {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
-                    if let Some(tab) = this.tab_mut(tab_id) {
-                        tab.editor_split = tab::EDITOR_SPLIT;
+                    if let Some(pane) = this.tab_mut(tab_id).and_then(|t| t.pane_mut()) {
+                        pane.split = tab::EDITOR_SPLIT;
                     }
                     cx.notify();
                 }
@@ -1830,6 +1833,7 @@ impl Workspace {
     /// itself is in the banner under the bar). Enter (or Run / refresh) applies them all.
     fn render_filter_bar(
         tab: &Tab,
+        browse: &tab::TableBrowse,
         window: &Window,
         c: Colors,
         cx: &mut Context<Self>,
@@ -1843,7 +1847,7 @@ impl Workspace {
                      clearable: bool,
                      cx: &mut Context<Self>| {
             let state = input.read(cx);
-            let failed = tab.clause_error == Some(clause);
+            let failed = browse.clause_error == Some(clause);
             let tint = if failed {
                 c.danger
             } else if state.focus_handle(cx).is_focused(window) {
@@ -1915,7 +1919,7 @@ impl Workspace {
             "icons/list-filter.svg",
             "WHERE",
             Clause::Where,
-            &tab.where_input,
+            &browse.where_input,
             true,
             cx,
         );
@@ -1924,7 +1928,7 @@ impl Workspace {
             "icons/arrow-up-down.svg",
             "ORDER BY",
             Clause::OrderBy,
-            &tab.order_input,
+            &browse.order_input,
             true,
             cx,
         );
@@ -1933,7 +1937,7 @@ impl Workspace {
             "icons/hash.svg",
             "LIMIT",
             Clause::Limit,
-            &tab.limit_input,
+            &browse.limit_input,
             false,
             cx,
         );
@@ -1974,7 +1978,7 @@ impl Workspace {
             let (from, to) = (tab.first_row + 1, tab.first_row + loaded);
             format!("{}–{}", util::grouped(from), util::grouped(to))
         };
-        if let Some(total) = tab.total_rows {
+        if let Some(total) = tab.browse().and_then(|b| b.total_rows) {
             label.push_str(&format!(" of {}", util::grouped(total)));
         }
         let step = |id: &'static str,
@@ -4494,7 +4498,12 @@ mod layout_tests {
     ) -> Bounds<Pixels> {
         handle
             .update(cx, |ws, _, cx| {
-                ws.active_tab().unwrap().editor.read(cx).input_bounds()
+                ws.active_tab()
+                    .unwrap()
+                    .editor()
+                    .unwrap()
+                    .read(cx)
+                    .input_bounds()
             })
             .unwrap()
     }

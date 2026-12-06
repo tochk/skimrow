@@ -159,16 +159,20 @@ impl Workspace {
             .map(|tab| SavedTab {
                 title: tab.title.clone(),
                 kind: match &tab.kind {
-                    TabKind::Query => SavedTabKind::Query {
-                        sql: tab.editor.read(cx).value().to_string(),
+                    TabKind::Query(pane) => SavedTabKind::Query {
+                        sql: pane.editor.read(cx).value().to_string(),
                     },
-                    TabKind::Scratch => SavedTabKind::Scratch,
-                    TabKind::Table { schema, table } => SavedTabKind::Table {
+                    TabKind::Scratch(_) => SavedTabKind::Scratch,
+                    TabKind::Table {
+                        schema,
+                        table,
+                        browse,
+                    } => SavedTabKind::Table {
                         schema: schema.clone(),
                         table: table.clone(),
-                        filter: tab.where_input.read(cx).value().to_string(),
-                        order_by: tab.order_input.read(cx).value().to_string(),
-                        limit: Some(tab.limit_input.read(cx).value().to_string()),
+                        filter: browse.where_input.read(cx).value().to_string(),
+                        order_by: browse.order_input.read(cx).value().to_string(),
+                        limit: Some(browse.limit_input.read(cx).value().to_string()),
                     },
                     TabKind::File { path, .. } => SavedTabKind::File {
                         path: path.to_string_lossy().into_owned(),
@@ -236,7 +240,7 @@ impl Workspace {
         let was_active = self.active_id();
         let (kept, dropped): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs)
             .into_iter()
-            .partition(|t| t.doc.is_some());
+            .partition(|t| t.doc().is_some());
         drop(dropped);
         self.active = None;
         let saved = store::load_tabs(&key);
@@ -248,12 +252,17 @@ impl Workspace {
                 SavedTabKind::Query { sql } => {
                     let mut t = Tab::query(id, 0, slot, window, cx);
                     t.title = tab.title.clone();
-                    t.editor
-                        .update(cx, |i, cx| i.set_value(sql.clone(), window, cx));
+                    if let Some(editor) = t.editor() {
+                        editor.update(cx, |i, cx| i.set_value(sql.clone(), window, cx));
+                    }
                     t
                 }
                 SavedTabKind::Scratch => {
-                    if self.tabs.iter().any(|t| matches!(t.kind, TabKind::Scratch)) {
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|t| matches!(t.kind, TabKind::Scratch(_)))
+                    {
                         continue;
                     }
                     Tab::scratch(id, Some(key.clone()), slot, window, cx)
@@ -266,22 +275,24 @@ impl Workspace {
                     limit,
                 } => {
                     if self.tabs.iter().any(|t| {
-                        matches!(&t.kind, TabKind::Table { schema: s, table: tt }
+                        matches!(&t.kind, TabKind::Table { schema: s, table: tt, .. }
                             if s == schema && tt == table)
                     }) {
                         continue;
                     }
                     let mut t = Tab::table(id, schema.clone(), table.clone(), slot, window, cx);
-                    t.where_input
-                        .update(cx, |i, cx| i.set_value(filter.clone(), window, cx));
-                    t.order_input
-                        .update(cx, |i, cx| i.set_value(order_by.clone(), window, cx));
-                    // Files from before the LIMIT box keep its default.
-                    if let Some(limit) = limit {
-                        t.limit_input
-                            .update(cx, |i, cx| i.set_value(limit.clone(), window, cx));
+                    if let Some(b) = t.browse_mut() {
+                        b.where_input
+                            .update(cx, |i, cx| i.set_value(filter.clone(), window, cx));
+                        b.order_input
+                            .update(cx, |i, cx| i.set_value(order_by.clone(), window, cx));
+                        // Files from before the LIMIT box keep its default.
+                        if let Some(limit) = limit {
+                            b.limit_input
+                                .update(cx, |i, cx| i.set_value(limit.clone(), window, cx));
+                        }
+                        b.needs_load = true;
                     }
-                    t.needs_load = true;
                     t
                 }
                 SavedTabKind::File { path } => {
@@ -324,10 +335,15 @@ impl Workspace {
         if self.conn.is_none() {
             return;
         }
-        let Some(tab) = self.active_tab_mut().filter(|t| t.needs_load) else {
+        let Some(tab) = self
+            .active_tab_mut()
+            .filter(|t| t.browse().is_some_and(|b| b.needs_load))
+        else {
             return;
         };
-        tab.needs_load = false;
+        if let Some(b) = tab.browse_mut() {
+            b.needs_load = false;
+        }
         let id = tab.id;
         self.apply_where(id, cx);
     }
@@ -363,13 +379,17 @@ mod tests {
         ws.close_tab(first, cx);
         ws.active_tab()
             .unwrap()
-            .editor
+            .editor()
+            .unwrap()
             .clone()
             .update(cx, |i, cx| i.set_value("select 42", window, cx));
         ws.open_table_tab("public".into(), "users".into(), window, cx);
         let tab = ws.active_tab().unwrap();
-        let (filter, order) = (tab.where_input.clone(), tab.order_input.clone());
-        let limit = tab.limit_input.clone();
+        let (filter, order) = (
+            tab.browse().unwrap().where_input.clone(),
+            tab.browse().unwrap().order_input.clone(),
+        );
+        let limit = tab.browse().unwrap().limit_input.clone();
         filter.update(cx, |i, cx| i.set_value("id > 5", window, cx));
         order.update(cx, |i, cx| i.set_value("\"name\" DESC", window, cx));
         limit.update(cx, |i, cx| i.set_value("100", window, cx));
@@ -402,7 +422,7 @@ mod tests {
                 assert_eq!(ws.tabs[0].title, "Query 2");
                 // Nothing was queried: the Table tab waits to be shown, the
                 // Query tab for Run.
-                assert!(ws.tabs[1].needs_load);
+                assert!(ws.tabs[1].browse().unwrap().needs_load);
                 assert!(ws.tabs.iter().all(|t| t.last_sql.is_none()));
                 assert_eq!(
                     ws.table_query(ws.tabs[1].id, cx),
@@ -473,7 +493,13 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let text = |ws: &Workspace, cx: &App| {
-                    ws.active_tab().unwrap().editor.read(cx).value().to_string()
+                    ws.active_tab()
+                        .unwrap()
+                        .editor()
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .to_string()
                 };
                 // Not connected: the global scratch.
                 ws.focus_scratch_tab(window, cx);

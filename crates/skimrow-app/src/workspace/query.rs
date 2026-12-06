@@ -246,11 +246,11 @@ impl Workspace {
     /// selection, else the statement under the cursor), remembered with its
     /// place in the text so an error can be marked there.
     fn editor_statement(&mut self, tab_id: u64, cx: &App) -> Option<String> {
-        let ed = self.tab(tab_id)?.editor.read(cx);
+        let ed = self.tab(tab_id)?.editor()?.read(cx);
         let full = ed.value().to_string();
         let range = util::run_range(&full, ed.selected_range(), ed.cursor());
         let stmt = full[range.clone()].to_string();
-        self.tab_mut(tab_id)?.editor_run = Some((stmt.clone(), range.start));
+        self.tab_mut(tab_id)?.pane_mut()?.last_run = Some((stmt.clone(), range.start));
         Some(stmt)
     }
 
@@ -260,10 +260,9 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return String::new();
         };
-        if matches!(tab.kind, TabKind::Table { .. }) {
-            self.table_query(tab.id, cx)
-        } else {
-            tab.editor.read(cx).value().to_string()
+        match tab.editor() {
+            Some(editor) => editor.read(cx).value().to_string(),
+            None => self.table_query(tab.id, cx),
         }
     }
 
@@ -341,9 +340,12 @@ impl Workspace {
             };
             tab.running = false;
             tab.plan_analyze = analyze;
-            tab.clause_error = None;
-            let editor = tab.editor.clone();
-            tab::clear_marks(&editor, cx);
+            if let Some(browse) = tab.browse_mut() {
+                browse.clause_error = None;
+            }
+            if let Some(editor) = tab.editor().cloned() {
+                tab::clear_marks(&editor, cx);
+            }
             match out.error {
                 Some(e) => {
                     // Back to the grid, under the error banner.
@@ -405,7 +407,10 @@ impl Workspace {
             // A Table tab's query IS its WHERE / ORDER BY boxes, so rebuild it
             // from them as Run does — `base_sql` predates any header sort. The
             // header arrow stays while the box still holds what its click wrote.
-            let order = tab.order_input.read(cx).value().trim().to_string();
+            let order = tab
+                .clause_input(Clause::OrderBy)
+                .map(|i| i.read(cx).value().trim().to_string())
+                .unwrap_or_default();
             let keep = sort.filter(|_| order == sort_clause(&tab.headers, sort));
             self.with_table_pk(tab_id, cx, move |this, cx| {
                 let sql = this.table_query(tab_id, cx);
@@ -431,18 +436,19 @@ impl Workspace {
         }
         let Some(size) = self
             .tab(tab_id)
-            .and_then(|t| tabs::page_size(&t.limit_input.read(cx).value()))
+            .and_then(|t| t.clause_input(Clause::Limit))
+            .and_then(|i| tabs::page_size(&i.read(cx).value()))
         else {
             return;
         };
-        let Some(tab) = self.tab_mut(tab_id) else {
+        let Some(browse) = self.tab_mut(tab_id).and_then(|t| t.browse_mut()) else {
             return;
         };
-        tab.page = match to {
+        browse.page = match to {
             PageMove::First => 0,
-            PageMove::Prev => tab.page.saturating_sub(1),
-            PageMove::Next => tab.page + 1,
-            PageMove::Last => match tab.total_rows {
+            PageMove::Prev => browse.page.saturating_sub(1),
+            PageMove::Next => browse.page + 1,
+            PageMove::Last => match browse.total_rows {
                 Some(total) => total.saturating_sub(1) / size,
                 None => return self.count_rows(tab_id, cx),
             },
@@ -478,7 +484,9 @@ impl Workspace {
             let since = tab.busy_since;
             match (out.error, total) {
                 (None, Some(total)) => {
-                    tab.total_rows = Some(total);
+                    if let Some(browse) = tab.browse_mut() {
+                        browse.total_rows = Some(total);
+                    }
                     this.log.push(&logged, true);
                     this.chain_run(tab_id, since, cx, |this, cx| {
                         this.go_page(tab_id, PageMove::Last, cx)
@@ -646,10 +654,13 @@ impl Workspace {
             tab.running = false;
             // Marks from an earlier failure go, whatever this run did; so do
             // the last run's messages.
-            tab.clause_error = None;
+            if let Some(browse) = tab.browse_mut() {
+                browse.clause_error = None;
+            }
             tab.messages.clear();
-            let editor = tab.editor.clone();
-            tab::clear_marks(&editor, cx);
+            if let Some(editor) = tab.editor().cloned() {
+                tab::clear_marks(&editor, cx);
+            }
             let QueryOutcome {
                 headers,
                 mut rows,
@@ -800,12 +811,11 @@ impl Workspace {
     /// text would leave it.
     pub(super) fn format_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else { return };
-        if matches!(tab.kind, TabKind::Table { .. }) || !tab.runs_sql() {
+        let Some(editor) = tab.editor().cloned().filter(|_| tab.runs_sql()) else {
             self.status = "Nothing to format".into();
             cx.notify();
             return;
-        }
-        let editor = tab.editor.clone();
+        };
         let sql = editor.read(cx).value().to_string();
         if sql.trim().is_empty() {
             return;
@@ -890,13 +900,14 @@ impl Workspace {
         let tab = self.tab(tab_id)?;
         if matches!(tab.kind, TabKind::Table { .. }) {
             let (clause, col) = self.clause_spot(tab_id, sql, pos, cx)?;
-            self.tab_mut(tab_id)?.clause_error = Some(clause);
+            self.tab_mut(tab_id)?.browse_mut()?.clause_error = Some(clause);
             return Some(tab::ErrorAt::Clause { clause, col });
         }
         // Only a statement run from the editor maps back onto its text (not a
         // re-sort's wrapper, say).
         let start = tab
-            .editor_run
+            .pane()?
+            .last_run
             .as_ref()
             .filter(|(run, _)| run == sql)
             .map(|(_, start)| *start)?;
@@ -910,7 +921,7 @@ impl Workspace {
                 text.push_str(&format!("\n{label}: {extra}"));
             }
         }
-        tab.editor.clone().update(cx, |state, cx| {
+        tab.editor()?.clone().update(cx, |state, cx| {
             let rope = state.text().clone();
             // Edited while it ran: the offsets no longer line up.
             if rope.to_string().get(start..start + sql.len()) != Some(sql) {
@@ -963,8 +974,11 @@ impl Workspace {
             return;
         };
         let (input, line, col) = match at {
-            tab::ErrorAt::Editor { line, col } => (tab.editor.clone(), line, col),
-            tab::ErrorAt::Clause { clause, col } => (tab.clause_input(clause).clone(), 0, col),
+            tab::ErrorAt::Editor { line, col } => (tab.editor().cloned(), line, col),
+            tab::ErrorAt::Clause { clause, col } => (tab.clause_input(clause).cloned(), 0, col),
+        };
+        let Some(input) = input else {
+            return;
         };
         input.update(cx, |state, cx| {
             state.set_cursor_position(gpui_component::input::Position::new(line, col), window, cx)
@@ -1014,11 +1028,15 @@ impl Workspace {
         // last time.
         if is_table {
             // A new order starts from the first page.
-            if let Some(tab) = self.tab_mut(tab_id) {
-                tab.page = 0;
+            if let Some(browse) = self.tab_mut(tab_id).and_then(|t| t.browse_mut()) {
+                browse.page = 0;
             }
             let clause = sort_clause(&headers, next);
-            if let Some(input) = self.tab(tab_id).map(|t| t.order_input.clone()) {
+            if let Some(input) = self
+                .tab(tab_id)
+                .and_then(|t| t.clause_input(Clause::OrderBy))
+                .cloned()
+            {
                 input.update(cx, |state, cx| state.replace_all(clause, window, cx));
             }
             let sql = self.table_query(tab_id, cx);
@@ -1173,7 +1191,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 let sql = "select 1;\nupdate t set a = 1;\nselect 2;";
                 editor.update(cx, |e, cx| {
                     e.set_value(sql, window, cx);
@@ -1183,7 +1201,7 @@ mod tests {
                 let tab = ws.tab(id).unwrap();
                 let picked = "update t set a = 1;\nselect 2";
                 assert_eq!(tab.base_sql.as_deref(), Some(picked));
-                assert_eq!(tab.editor_run, Some((picked.into(), 10)));
+                assert_eq!(tab.pane().unwrap().last_run, Some((picked.into(), 10)));
 
                 // Nothing selected: the cursor's statement.
                 editor.update(cx, |e, cx| e.set_selected_range(3..3, cx));
@@ -1194,7 +1212,10 @@ mod tests {
                 editor.update(cx, |e, cx| e.set_selected_range(10..29, cx));
                 ws.explain_active(false, cx);
                 let tab = ws.tab(id).unwrap();
-                assert_eq!(tab.editor_run, Some(("update t set a = 1".into(), 10)));
+                assert_eq!(
+                    tab.pane().unwrap().last_run,
+                    Some(("update t set a = 1".into(), 10))
+                );
             })
             .unwrap();
     }
@@ -1213,7 +1234,7 @@ mod tests {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
                     };
-                    let editor = ws.tab(id).unwrap().editor.clone();
+                    let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                     editor.update(cx, |e, cx| {
                         e.set_value(sql, window, cx);
                         e.set_selected_range(0..sql.len(), cx);
@@ -1246,7 +1267,7 @@ mod tests {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
                     };
-                    let editor = ws.tab(id).unwrap().editor.clone();
+                    let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                     editor.update(cx, |e, cx| e.set_value("select n from t", window, cx));
                     ws.run_active_tab(cx);
                     id
@@ -1370,7 +1391,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 let sql = "select a from t;\n\nupdate t set a = 2 where id = 3;";
                 let at = sql.find("where").unwrap() + 2;
                 editor.update(cx, |e, cx| {
@@ -1429,7 +1450,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
                 let id = ws.active_id().unwrap();
-                let input = ws.tab(id).unwrap().where_input.clone();
+                let input = ws.tab(id).unwrap().browse().unwrap().where_input.clone();
                 input.update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 ws.apply_where(id, cx);
                 let base = ws.tab(id).unwrap().base_sql.clone().unwrap();
@@ -1456,7 +1477,10 @@ mod tests {
                 let id = ws.active_id().unwrap();
                 let (filter, order) = {
                     let tab = ws.tab(id).unwrap();
-                    (tab.where_input.clone(), tab.order_input.clone())
+                    (
+                        tab.browse().unwrap().where_input.clone(),
+                        tab.browse().unwrap().order_input.clone(),
+                    )
                 };
                 filter.update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 ws.apply_where(id, cx);
@@ -1627,21 +1651,21 @@ mod tests {
         let editor = window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 editor.update(cx, |e, cx| {
                     e.set_value(format!("select 1;\n{stmt}"), window, cx)
                 });
-                ws.tab_mut(id).unwrap().editor_run = Some((stmt.into(), 10));
+                ws.tab_mut(id).unwrap().pane_mut().unwrap().last_run = Some((stmt.into(), 10));
                 ws.mark_failure(id, stmt, 0, &pg_error(8), cx);
                 assert_eq!(editor.read(cx).diagnostics().map(|d| d.len()), Some(1));
 
                 // The run's text no longer where it was: nothing is marked.
-                ws.tab_mut(id).unwrap().editor_run = Some((stmt.into(), 3));
+                ws.tab_mut(id).unwrap().pane_mut().unwrap().last_run = Some((stmt.into(), 3));
                 tab::clear_marks(&editor, cx);
                 ws.mark_failure(id, stmt, 0, &pg_error(8), cx);
                 assert_eq!(editor.read(cx).diagnostics().map(|d| d.len()), Some(0));
 
-                ws.tab_mut(id).unwrap().editor_run = Some((stmt.into(), 10));
+                ws.tab_mut(id).unwrap().pane_mut().unwrap().last_run = Some((stmt.into(), 10));
                 ws.mark_failure(id, stmt, 0, &pg_error(8), cx);
                 editor.update(cx, |e, cx| e.set_value("select 2", window, cx));
                 editor
@@ -1661,12 +1685,12 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 let stmt = "select nme from t";
                 editor.update(cx, |e, cx| {
                     e.set_value(format!("select 1;\n{stmt}"), window, cx)
                 });
-                ws.tab_mut(id).unwrap().editor_run = Some((stmt.into(), 10));
+                ws.tab_mut(id).unwrap().pane_mut().unwrap().last_run = Some((stmt.into(), 10));
                 ws.fail_run(id, stmt, 0, &pg_error(8), cx);
                 let err = ws.tab(id).unwrap().run_error.clone().unwrap();
                 assert_eq!(err.message, "column \"nme\" does not exist");
@@ -1718,7 +1742,10 @@ mod tests {
                 let id = ws.active_id().unwrap();
                 let (filter, order) = {
                     let tab = ws.tab(id).unwrap();
-                    (tab.where_input.clone(), tab.order_input.clone())
+                    (
+                        tab.browse().unwrap().where_input.clone(),
+                        tab.browse().unwrap().order_input.clone(),
+                    )
                 };
                 filter.update(cx, |i, cx| i.set_value("id >", window, cx));
                 order.update(cx, |i, cx| i.set_value("nme", window, cx));
@@ -1739,7 +1766,10 @@ mod tests {
                 assert_eq!(ws.clause_at(id, "SELECT 1", 1, cx), None);
 
                 ws.fail_run(id, &sql, 0, &pg_error(at("nme") + 1), cx);
-                assert_eq!(ws.tab(id).unwrap().clause_error, Some(Clause::OrderBy));
+                assert_eq!(
+                    ws.tab(id).unwrap().browse().unwrap().clause_error,
+                    Some(Clause::OrderBy)
+                );
                 assert_eq!(
                     ws.tab(id).unwrap().run_error.as_ref().unwrap().at,
                     Some(tab::ErrorAt::Clause {
@@ -1790,7 +1820,7 @@ mod tests {
                     tab.base_sql = Some("SELECT 1".into());
                     tab.headers = vec!["n".into()];
                 }
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 editor.update(cx, |e, cx| e.set_value("SELECT 2", window, cx));
                 let gen = ws.begin_run(id, Busy::Running).unwrap();
                 ws.run_active_tab(cx);

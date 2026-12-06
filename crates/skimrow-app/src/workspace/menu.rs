@@ -283,7 +283,7 @@ impl Workspace {
 
         // File
         let can_save = tab
-            .and_then(|t| t.doc.as_ref().map(|d| t.file_needs_save() && !d.saving))
+            .and_then(|t| t.doc().map(|d| t.file_needs_save() && !d.saving))
             .unwrap_or(false);
         let mut file = vec![
             item("New Query", NewQueryTab).into(),

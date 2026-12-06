@@ -750,10 +750,7 @@ impl Workspace {
                 // headless tests).
                 && window.root::<gpui_component::Root>().flatten().is_some();
             if lost {
-                let input = match tab.kind {
-                    TabKind::Table { .. } => tab.where_input.read(cx).focus_handle(cx),
-                    _ => tab.editor.read(cx).focus_handle(cx),
-                };
+                let input = tab.main_input().read(cx).focus_handle(cx);
                 input.focus(window, cx);
             }
             return;
@@ -1054,7 +1051,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let focused = self.active_tab().and_then(|t| {
-            [&t.editor, &t.where_input, &t.order_input]
+            t.inputs()
                 .into_iter()
                 .find(|i| i.read(cx).focus_handle(cx).is_focused(window))
                 .cloned()

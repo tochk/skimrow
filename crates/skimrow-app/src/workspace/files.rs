@@ -565,7 +565,7 @@ impl Workspace {
     /// File → Save File / the palette: save the active File tab.
     pub(super) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_tab() {
-            Some(tab) if tab.doc.is_some() => {
+            Some(tab) if tab.doc().is_some() => {
                 let id = tab.id;
                 self.save_file(id, window, cx)
             }
@@ -898,10 +898,12 @@ impl Workspace {
         };
         match read {
             Ok(file) => {
-                let editor = tab.editor.clone();
+                let Some(editor) = tab.editor().cloned() else {
+                    return;
+                };
                 editor.update(cx, |e, cx| e.set_value(file.text.clone(), window, cx));
                 let mut run = false;
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
                     doc.saved = Some(file.text);
                     doc.crlf = file.crlf;
                     doc.bom = file.bom;
@@ -927,11 +929,13 @@ impl Workspace {
         let Some(tab) = self.tab(tab_id) else {
             return;
         };
-        let Some(saved) = tab.doc.as_ref().and_then(|d| d.saved.as_deref()) else {
+        let Some(saved) = tab.doc().and_then(|d| d.saved.as_deref()) else {
             return;
         };
-        let dirty = tab.editor.read(cx).value().as_ref() != saved;
-        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+        let dirty = tab
+            .editor()
+            .is_some_and(|e| e.read(cx).value().as_ref() != saved);
+        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
             if doc.dirty != dirty {
                 doc.dirty = dirty;
                 cx.notify();
@@ -947,7 +951,9 @@ impl Workspace {
         let Some(tab) = self.tab(tab_id).filter(|t| t.runs_sql()) else {
             return;
         };
-        let full = tab.editor.read(cx).value().to_string();
+        let Some(full) = tab.editor().map(|e| e.read(cx).value().to_string()) else {
+            return;
+        };
         let range = util::run_range(&full, 0..full.len(), 0);
         let stmt = full[range.clone()].to_string();
         if stmt.trim().is_empty() {
@@ -955,8 +961,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(tab) = self.tab_mut(tab_id) {
-            tab.editor_run = Some((stmt.clone(), range.start));
+        if let Some(pane) = self.tab_mut(tab_id).and_then(|t| t.pane_mut()) {
+            pane.last_run = Some((stmt.clone(), range.start));
         }
         self.run_new_query(tab_id, stmt, cx);
     }
@@ -973,11 +979,11 @@ impl Workspace {
         };
         let loaded = self
             .tab(id)
-            .and_then(|t| t.doc.as_ref())
+            .and_then(|t| t.doc())
             .is_some_and(|d| d.saved.is_some());
         if loaded {
             self.run_file(id, cx);
-        } else if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc.as_mut()) {
+        } else if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
             doc.run_on_load = true;
         }
     }
@@ -998,12 +1004,14 @@ impl Workspace {
                 continue;
             };
             // Nothing read yet: nothing of ours to write.
-            let Some(doc) = tab.doc.as_ref().filter(|d| d.saved.is_some()) else {
+            let Some(doc) = tab.doc().filter(|d| d.saved.is_some()) else {
                 continue;
             };
-            let text = tab.editor.read(cx).value().to_string();
+            let Some(text) = tab.editor().map(|e| e.read(cx).value().to_string()) else {
+                continue;
+            };
             let bytes = encode_text(&text, doc.crlf, doc.bom);
-            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc.as_mut()) {
+            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
                 doc.saving = true;
             }
             writes.push((id, path, text, bytes));
@@ -1052,8 +1060,11 @@ impl Workspace {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let current = self.tab(id).map(|t| t.editor.read(cx).value().to_string());
-            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc.as_mut()) {
+            let current = self
+                .tab(id)
+                .and_then(|t| t.editor())
+                .map(|e| e.read(cx).value().to_string());
+            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
                 doc.saving = false;
                 if let Ok(stat) = &res {
                     // Typed on while it was written: still changed.
@@ -1213,7 +1224,7 @@ impl Workspace {
         let ids = self
             .tabs
             .iter()
-            .filter(|t| t.doc.is_some())
+            .filter(|t| t.doc().is_some())
             .map(|t| t.id)
             .collect();
         self.check_files(ids, false, window, cx);
@@ -1233,10 +1244,7 @@ impl Workspace {
             .filter_map(|id| {
                 let tab = self.tab(id)?;
                 // Still being read, or written: that will settle it.
-                let doc = tab
-                    .doc
-                    .as_ref()
-                    .filter(|d| d.saved.is_some() && !d.saving)?;
+                let doc = tab.doc().filter(|d| d.saved.is_some() && !d.saving)?;
                 Some((id, tab.file_path()?.to_path_buf(), doc.stat))
             })
             .collect();
@@ -1282,14 +1290,17 @@ impl Workspace {
         let Some(tab) = self.tab(tab_id) else {
             return;
         };
-        let Some(doc) = tab.doc.as_ref().filter(|d| d.saved.is_some() && !d.saving) else {
+        let Some(doc) = tab.doc().filter(|d| d.saved.is_some() && !d.saving) else {
             return;
         };
-        let (name, editor, dirty) = (tab.title.clone(), tab.editor.clone(), doc.dirty);
+        let Some(editor) = tab.editor().cloned() else {
+            return;
+        };
+        let (name, dirty) = (tab.title.clone(), doc.dirty);
         let same = |file: &FileText| doc.saved.as_deref() == Some(file.text.as_str());
         match file {
             Ok(file) if same(&file) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
                     doc.stat = file.stat;
                     doc.missing = false;
                     doc.disk_changed = false;
@@ -1297,7 +1308,7 @@ impl Workspace {
             }
             Ok(file) if !dirty => {
                 editor.update(cx, |e, cx| e.set_value(file.text.clone(), window, cx));
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
                     doc.saved = Some(file.text);
                     doc.crlf = file.crlf;
                     doc.bom = file.bom;
@@ -1308,7 +1319,7 @@ impl Workspace {
                 self.status = format!("{name} changed on disk: reloaded");
             }
             Ok(file) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
                     doc.stat = file.stat;
                     doc.missing = false;
                     if !doc.disk_changed {
@@ -1319,7 +1330,7 @@ impl Workspace {
                 }
             }
             Err(ReadError::Missing) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
                     // Nothing to reload from any more.
                     doc.disk_changed = false;
                     if !doc.missing {
@@ -1340,7 +1351,7 @@ impl Workspace {
     /// The "Changed on disk" badge's Reload: the disk's version replaces the
     /// tab's text, unsaved edits and all.
     pub(super) fn reload_file(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc.as_mut()) {
+        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
             doc.dirty = false;
         }
         self.check_files(vec![tab_id], true, window, cx);
@@ -1691,7 +1702,7 @@ mod tests {
     ) {
         window
             .update(cx, |ws, window, cx| {
-                let editor = ws.tab(id).unwrap().editor.clone();
+                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
                 editor.update(cx, |e, cx| e.replace_all(text, window, cx));
             })
             .unwrap();
@@ -1713,7 +1724,10 @@ mod tests {
                 let tab = ws.tab(id).unwrap();
                 assert_eq!(tab.title, "q.sql");
                 assert!(tab.runs_sql());
-                assert_eq!(tab.editor.read(cx).value().as_ref(), "select 1;\n");
+                assert_eq!(
+                    tab.editor().unwrap().read(cx).value().as_ref(),
+                    "select 1;\n"
+                );
                 assert!(!tab.file_dirty());
                 // Opening it again goes to the same tab.
                 assert_eq!(ws.open_file_tab(path.clone(), window, cx), Some(id));
@@ -1882,7 +1896,10 @@ mod tests {
             .update(cx, |ws, _, cx| {
                 let titles: Vec<_> = ws.tabs.iter().map(|t| t.title.as_str()).collect();
                 assert_eq!(titles, ["a.sql", "b.sql"]);
-                assert_eq!(ws.tabs[0].editor.read(cx).value().as_ref(), "select 'a';");
+                assert_eq!(
+                    ws.tabs[0].editor().unwrap().read(cx).value().as_ref(),
+                    "select 'a';"
+                );
                 assert!(!ws.tabs[0].file_dirty());
                 assert!(ws.tabs[1].file_dirty());
                 assert_eq!(ws.active_id(), Some(b));
@@ -1915,7 +1932,7 @@ mod tests {
         window
             .update(cx, |ws, _, cx| {
                 let tab = ws.active_tab().unwrap();
-                assert_eq!(tab.editor.read(cx).value().as_ref(), "select 1;");
+                assert_eq!(tab.editor().unwrap().read(cx).value().as_ref(), "select 1;");
                 // Its row is the selected one.
                 assert_eq!(ws.files.sel, Some(path_id(&root.join("only.sql"))));
             })
@@ -1935,7 +1952,13 @@ mod tests {
     fn text(cx: &mut TestAppContext, window: gpui::WindowHandle<Workspace>, id: u64) -> String {
         window
             .update(cx, |ws, _, cx| {
-                ws.tab(id).unwrap().editor.read(cx).value().to_string()
+                ws.tab(id)
+                    .unwrap()
+                    .editor()
+                    .unwrap()
+                    .read(cx)
+                    .value()
+                    .to_string()
             })
             .unwrap()
     }
@@ -1947,7 +1970,7 @@ mod tests {
     ) -> (bool, bool, bool) {
         window
             .update(cx, |ws, _, _| {
-                let doc = ws.tab(id).unwrap().doc.as_ref().unwrap();
+                let doc = ws.tab(id).unwrap().doc().unwrap();
                 (doc.dirty, doc.disk_changed, doc.missing)
             })
             .unwrap()

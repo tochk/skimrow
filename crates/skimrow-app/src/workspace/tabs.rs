@@ -39,7 +39,7 @@ impl Workspace {
         // Auto-reveal: a Table tab selects + scrolls to its node in the sidebar.
         // A File tab, its file in the Files view.
         match &self.tabs[idx].kind {
-            TabKind::Table { schema, table } => {
+            TabKind::Table { schema, table, .. } => {
                 let (s, t) = (schema.clone(), table.clone());
                 self.reveal_relation(&s, &t, cx);
             }
@@ -60,10 +60,7 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let focus = match tab.kind {
-            TabKind::Table { .. } => tab.where_input.clone(),
-            _ => tab.editor.clone(),
-        };
+        let focus = tab.main_input().clone();
         // Focusing a gpui-component input touches the window's `Root` layer, which
         // only exists under a real app (not in headless `#[gpui::test]` windows).
         if window.root::<gpui_component::Root>().flatten().is_some() {
@@ -109,7 +106,7 @@ impl Workspace {
         let n = session::next_query_n(
             self.tabs
                 .iter()
-                .filter(|t| matches!(t.kind, TabKind::Query))
+                .filter(|t| matches!(t.kind, TabKind::Query(_)))
                 .map(|t| t.title.as_str()),
         );
         let tab = Tab::query(id, n, self.lsp_slot.clone(), window, cx);
@@ -126,7 +123,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(idx) = self.tabs.iter().position(
-            |t| matches!(&t.kind, TabKind::Table { schema: s, table: tt } if *s == schema && *tt == table),
+            |t| matches!(&t.kind, TabKind::Table { schema: s, table: tt, .. } if *s == schema && *tt == table),
         ) {
             self.activate_tab(idx, window, cx);
             return;
@@ -151,10 +148,15 @@ impl Workspace {
         let (Some(conn), Some(tab)) = (self.conn, self.tab(tab_id)) else {
             return then(self, cx);
         };
-        let TabKind::Table { schema, table } = &tab.kind else {
+        let TabKind::Table {
+            schema,
+            table,
+            browse,
+        } = &tab.kind
+        else {
             return then(self, cx);
         };
-        if tab.table_pk.is_some() {
+        if browse.pk.is_some() {
             return then(self, cx);
         }
         let (schema, table) = (schema.clone(), table.clone());
@@ -168,7 +170,9 @@ impl Workspace {
                 return;
             };
             tab.running = false;
-            tab.table_pk = Some(pk.unwrap_or_default());
+            if let Some(browse) = tab.browse_mut() {
+                browse.pk = Some(pk.unwrap_or_default());
+            }
             let since = tab.busy_since;
             this.chain_run(tab_id, since, cx, then);
             // Still the table's first load, as far as the loader says.
@@ -184,7 +188,7 @@ impl Workspace {
         if let Some(idx) = self
             .tabs
             .iter()
-            .position(|t| matches!(t.kind, TabKind::Scratch))
+            .position(|t| matches!(t.kind, TabKind::Scratch(_)))
         {
             self.activate_tab(idx, window, cx);
             return;
@@ -281,9 +285,12 @@ impl Workspace {
         let Some(tab) = self.tab_mut(tab_id) else {
             return;
         };
+        let Some(pane) = tab.pane_mut() else {
+            return;
+        };
         let split = editor_split_at(y, height);
-        if (tab.editor_split - split).abs() > f32::EPSILON {
-            tab.editor_split = split;
+        if (pane.split - split).abs() > f32::EPSILON {
+            pane.split = split;
             cx.notify();
         }
     }
@@ -319,16 +326,21 @@ impl Workspace {
 
     fn table_sql(&self, tab_id: u64, cx: &App) -> Option<TableSql> {
         let tab = self.tab(tab_id)?;
-        let TabKind::Table { schema, table } = &tab.kind else {
+        let TabKind::Table {
+            schema,
+            table,
+            browse,
+        } = &tab.kind
+        else {
             return None;
         };
-        let w = tab.where_input.read(cx).value();
-        let o = tab.order_input.read(cx).value();
-        let l = tab.limit_input.read(cx).value();
+        let w = browse.where_input.read(cx).value();
+        let o = browse.order_input.read(cx).value();
+        let l = browse.limit_input.read(cx).value();
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let relation = format!("{}.{}", quote(schema), quote(table));
-        let pk_order = tab
-            .table_pk
+        let pk_order = browse
+            .pk
             .iter()
             .flatten()
             .map(|c| quote(c))
@@ -340,8 +352,8 @@ impl Workspace {
             o.trim(),
             &pk_order,
             l.trim(),
-            tab.page,
-            tab.total_rows,
+            browse.page,
+            browse.total_rows,
         ))
     }
 
@@ -402,7 +414,7 @@ impl Workspace {
         .find_map(|(start, clause)| start.filter(|&s| at >= s).map(|s| (s, clause)))?;
         let len = self
             .tab(tab_id)?
-            .clause_input(clause)
+            .clause_input(clause)?
             .read(cx)
             .value()
             .chars()
@@ -427,8 +439,10 @@ impl Workspace {
         }
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.sort_state = None;
-            tab.page = 0;
-            tab.total_rows = None;
+            if let Some(browse) = tab.browse_mut() {
+                browse.page = 0;
+                browse.total_rows = None;
+            }
         }
         self.with_table_pk(tab_id, cx, move |this, cx| {
             let sql = this.table_query(tab_id, cx);
@@ -464,12 +478,15 @@ pub(super) fn page_size(limit: &str) -> Option<usize> {
 /// running, and without a LIMIT (no pages). Over staged edits a page turn
 /// asks first (it re-reads the rows, which drops them: `discard.rs`).
 pub(super) fn page_moves(tab: &Tab, cx: &App) -> (bool, bool) {
-    let size = page_size(&tab.limit_input.read(cx).value());
+    let Some(browse) = tab.browse() else {
+        return (false, false);
+    };
+    let size = page_size(&browse.limit_input.read(cx).value());
     let loaded = tab.edits.rows.loaded_len();
     let idle = size.is_some() && !tab.running;
-    let back = idle && tab.page > 0;
+    let back = idle && browse.page > 0;
     let more = idle
-        && match tab.total_rows {
+        && match browse.total_rows {
             Some(total) => tab.first_row + loaded < total,
             None => size.is_some_and(|n| loaded >= n),
         };
@@ -607,13 +624,14 @@ mod tests {
                 // Not looked up yet (no connection): no order at all.
                 assert_eq!(ws.table_query(id, cx), format!("{base} LIMIT 500"));
 
-                ws.tab_mut(id).unwrap().table_pk = Some(vec!["c".into(), "a\"b".into()]);
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().pk =
+                    Some(vec!["c".into(), "a\"b".into()]);
                 let sql = ws.table_query(id, cx);
                 assert_eq!(sql, format!(r#"{base} ORDER BY "c", "a""b" LIMIT 500"#));
                 let pos = sql.find("ORDER BY").unwrap() as u32 + 12;
                 assert_eq!(ws.clause_at(id, &sql, pos, cx), None);
 
-                let order = ws.tab(id).unwrap().order_input.clone();
+                let order = ws.tab(id).unwrap().browse().unwrap().order_input.clone();
                 order.update(cx, |i, cx| i.set_value("name DESC", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -624,8 +642,8 @@ mod tests {
                 // Last of 3 pages of 500: read backwards from the end.
                 {
                     let tab = ws.tab_mut(id).unwrap();
-                    tab.page = 2;
-                    tab.total_rows = Some(1200);
+                    tab.browse_mut().unwrap().page = 2;
+                    tab.browse_mut().unwrap().total_rows = Some(1200);
                 }
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -633,8 +651,8 @@ mod tests {
                 );
 
                 // A view: no key, no order.
-                ws.tab_mut(id).unwrap().table_pk = Some(vec![]);
-                ws.tab_mut(id).unwrap().page = 0;
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().pk = Some(vec![]);
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().page = 0;
                 assert_eq!(ws.table_query(id, cx), format!("{base} LIMIT 500"));
             })
             .unwrap();
@@ -647,7 +665,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
                 let id = ws.active_id().unwrap();
-                let input = ws.tab(id).unwrap().where_input.clone();
+                let input = ws.tab(id).unwrap().browse().unwrap().where_input.clone();
                 input.update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -672,12 +690,12 @@ mod tests {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
                 let id = ws.active_id().unwrap();
                 let base = "SELECT * FROM \"public\".\"users\"";
-                let limit = ws.tab(id).unwrap().limit_input.clone();
+                let limit = ws.tab(id).unwrap().browse().unwrap().limit_input.clone();
                 limit.update(cx, |i, cx| i.set_value("50", window, cx));
 
                 ws.go_page(id, PageMove::Next, cx);
                 ws.go_page(id, PageMove::Next, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 2);
+                assert_eq!(ws.tab(id).unwrap().page(), 2);
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} LIMIT 50 OFFSET 100")
@@ -690,12 +708,12 @@ mod tests {
                 assert!(shown.ends_with("OFFSET 50"), "{shown}");
 
                 ws.go_page(id, PageMove::First, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
+                assert_eq!(ws.tab(id).unwrap().page(), 0);
                 // Last page: from the counted total (counting needs a connection,
                 // so without one nothing moves).
                 ws.go_page(id, PageMove::Last, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
-                ws.tab_mut(id).unwrap().total_rows = Some(120);
+                assert_eq!(ws.tab(id).unwrap().page(), 0);
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().total_rows = Some(120);
                 ws.go_page(id, PageMove::Last, cx);
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -705,11 +723,13 @@ mod tests {
                 // Applying the boxes starts over: first page, total forgotten.
                 ws.tab(id)
                     .unwrap()
+                    .browse()
+                    .unwrap()
                     .where_input
                     .update(cx, |i, cx| i.set_value("id > 5", window, cx));
                 ws.apply_where(id, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
-                assert_eq!(ws.tab(id).unwrap().total_rows, None);
+                assert_eq!(ws.tab(id).unwrap().page(), 0);
+                assert_eq!(ws.tab(id).unwrap().browse().unwrap().total_rows, None);
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} WHERE id > 5 LIMIT 50")
@@ -721,17 +741,19 @@ mod tests {
                 );
                 ws.tab(id)
                     .unwrap()
+                    .browse()
+                    .unwrap()
                     .where_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
 
                 ws.go_page(id, PageMove::Next, cx);
                 ws.tab_mut(id).unwrap().headers = vec!["id".into()];
                 ws.toggle_sort(id, 0, window, cx);
-                assert_eq!(ws.tab(id).unwrap().page, 0);
+                assert_eq!(ws.tab(id).unwrap().page(), 0);
 
                 // No LIMIT: every row, and nothing to page by.
                 limit.update(cx, |i, cx| i.set_value("", window, cx));
-                ws.tab_mut(id).unwrap().page = 3;
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().page = 3;
                 assert_eq!(
                     ws.table_query(id, cx),
                     format!("{base} ORDER BY \"id\" ASC")
@@ -756,10 +778,12 @@ mod tests {
                 let id = ws.active_id().unwrap();
                 ws.tab(id)
                     .unwrap()
+                    .browse()
+                    .unwrap()
                     .limit_input
                     .update(cx, |i, cx| i.set_value("50", window, cx));
                 seed_rows(ws, id, vec!["id"], 50, cx);
-                let page = |ws: &Workspace| ws.tab(id).unwrap().page;
+                let page = |ws: &Workspace| ws.tab(id).unwrap().page();
 
                 ws.page_key(PageMove::Prev, cx);
                 ws.page_key(PageMove::First, cx);
@@ -788,7 +812,7 @@ mod tests {
 
                 // Counted, and these are the last rows: no further.
                 let tab = ws.tab_mut(id).unwrap();
-                tab.total_rows = Some(50);
+                tab.browse_mut().unwrap().total_rows = Some(50);
                 ws.page_key(PageMove::Next, cx);
                 ws.page_key(PageMove::Last, cx);
                 assert_eq!(page(ws), 0);
@@ -807,9 +831,13 @@ mod tests {
                 let id = ws.active_id().unwrap();
                 let base = "SELECT * FROM \"public\".\"users\"";
                 let tab = ws.tab(id).unwrap();
-                tab.limit_input
+                tab.browse()
+                    .unwrap()
+                    .limit_input
                     .update(cx, |i, cx| i.set_value("50", window, cx));
-                tab.order_input
+                tab.browse()
+                    .unwrap()
+                    .order_input
                     .update(cx, |i, cx| i.set_value("id", window, cx));
                 let page = |ws: &Workspace, cx: &App| {
                     let sql = ws.table_query(id, cx);
@@ -827,7 +855,7 @@ mod tests {
                     )
                 );
 
-                ws.tab_mut(id).unwrap().total_rows = Some(120);
+                ws.tab_mut(id).unwrap().browse_mut().unwrap().total_rows = Some(120);
                 ws.go_page(id, PageMove::Last, cx);
                 assert_eq!(
                     page(ws, cx),
@@ -849,14 +877,18 @@ mod tests {
 
                 // An ORDER BY that can't be flipped, or none: forward.
                 let tab = ws.tab_mut(id).unwrap();
-                tab.page = 2;
-                tab.order_input
+                tab.browse_mut().unwrap().page = 2;
+                tab.browse()
+                    .unwrap()
+                    .order_input
                     .update(cx, |i, cx| i.set_value("id USING <", window, cx));
                 assert_eq!(
                     page(ws, cx).0,
                     format!("{base} ORDER BY id USING < LIMIT 50 OFFSET 100")
                 );
                 ws.tab(id)
+                    .unwrap()
+                    .browse()
                     .unwrap()
                     .order_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
@@ -878,7 +910,10 @@ mod tests {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
                 let id = ws.active_id().unwrap();
                 let tab = ws.tab(id).unwrap();
-                let (filter, limit) = (tab.where_input.clone(), tab.limit_input.clone());
+                let (filter, limit) = (
+                    tab.browse().unwrap().where_input.clone(),
+                    tab.browse().unwrap().limit_input.clone(),
+                );
                 filter.update(cx, |i, cx| i.set_value("id >", window, cx));
                 limit.update(cx, |i, cx| i.set_value("ten", window, cx));
                 let sql = ws.table_query(id, cx);
@@ -904,7 +939,7 @@ mod tests {
                 ws.tab_mut(id).unwrap().headers = vec!["id".into(), "name".into()];
                 ws.tab(id)
                     .unwrap()
-                    .where_input
+                    .browse().unwrap().where_input
                     .update(cx, |i, cx| i.set_value("id > 5", window, cx));
 
                 ws.toggle_sort(id, 1, window, cx);
@@ -927,7 +962,7 @@ mod tests {
                 // A hand-typed clause is used verbatim.
                 ws.tab(id)
                     .unwrap()
-                    .order_input
+                    .browse().unwrap().order_input
                     .update(cx, |i, cx| i.set_value("name DESC NULLS LAST", window, cx));
                 assert_eq!(
                     ws.table_query(id, cx),
@@ -1037,7 +1072,7 @@ mod tests {
                 let n = ws
                     .tabs
                     .iter()
-                    .filter(|t| matches!(t.kind, TabKind::Scratch))
+                    .filter(|t| matches!(t.kind, TabKind::Scratch(_)))
                     .count();
                 assert_eq!(n, 1);
             })
