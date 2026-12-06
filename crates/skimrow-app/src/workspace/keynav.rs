@@ -119,6 +119,7 @@ macro_rules! primary {
         }
     };
 }
+#[cfg(test)]
 pub(crate) use primary;
 
 /// `$key` bound under both Ctrl and Cmd, the platform's own modifier LAST: a
@@ -137,11 +138,30 @@ macro_rules! ctrl_and_cmd {
         ]
     }};
 }
-pub(crate) use ctrl_and_cmd;
 
-/// Register the navigation bindings. Must run AFTER `gpui_component::init`:
+/// Register every binding of the workspace: its own keys, the navigation
+/// keys, the menus' (`bind_menu_keys`). Must run AFTER `gpui_component::init`:
 /// the arrow keys override the widgets' own bindings in the same contexts.
-pub fn bind_nav_keys(cx: &mut App) {
+pub fn bind_keys(cx: &mut App) {
+    // Ctrl and Cmd both, the platform's own last: tooltips show an action's
+    // last-bound keys.
+    let mut keys = vec![KeyBinding::new("escape", ClosePalette, None)];
+    keys.extend(ctrl_and_cmd!("enter", RunQuery, None));
+    keys.extend(ctrl_and_cmd!("shift-p", TogglePalette, None));
+    keys.extend(ctrl_and_cmd!("`", ToggleTerminal, None));
+    keys.extend(ctrl_and_cmd!("shift-o", ToggleConnections, None));
+    keys.extend(ctrl_and_cmd!("shift-e", ToggleScratch, None));
+    keys.extend(ctrl_and_cmd!(",", ToggleSettings, None));
+    // Stop: Cmd+. is macOS's own "cancel"; the editor's code-actions chord,
+    // which skimrow doesn't use (the handler passes it on when nothing runs).
+    keys.push(KeyBinding::new(primary!("."), CancelQuery, None));
+    cx.bind_keys(keys);
+    bind_nav_keys(cx);
+    bind_menu_keys(cx);
+}
+
+/// The navigation bindings (grid, tree, panes, tabs, toolbar).
+fn bind_nav_keys(cx: &mut App) {
     // The Table widget's own key context (gpui-component 0.8 renamed it from
     // "Table"; bindings on the old name silently never fired). It sits INSIDE
     // our "Grid" / "GridEdit" wrapper, so its bindings outrank the wrapper's:
@@ -384,145 +404,239 @@ pub fn bind_nav_keys(cx: &mut App) {
     cx.bind_keys(keys);
 }
 
-/// A titled group of `(what it does, keys)` rows in the shortcut reference.
-pub(super) type ShortcutSection = (&'static str, &'static [(&'static str, &'static str)]);
+/// What a row of the shortcut reference shows as its keys.
+#[derive(Clone, Copy)]
+pub(super) enum Keys {
+    /// The keys bound to these actions, " / " between them, looked up in the
+    /// key context given (`None`: among the bindings without one) — so the
+    /// sheet says what the bindings are, the way this platform spells them.
+    Bound(&'static [&'static dyn gpui::Action], Option<&'static str>),
+    /// What no one binding says: arrows, mouse gestures, a widget's own keys,
+    /// a key with two meanings. `Ctrl` here is `Cmd` on macOS.
+    Text(&'static str),
+}
 
-/// The keyboard-shortcut reference (F1), by section. Display-only: keep it in
-/// step with `bind_nav_keys` and the bindings in `main.rs` by hand. `Ctrl` is
-/// `Cmd` on macOS.
+/// A titled group of `(what it does, keys)` rows in the shortcut reference.
+pub(super) type ShortcutSection = (&'static str, &'static [(&'static str, Keys)]);
+
+/// The keyboard-shortcut reference (F1), by section. A new binding gets a
+/// row here: `Keys::Bound` where the keys are one action's.
 pub(super) const SHORTCUTS: &[ShortcutSection] = &[
     (
         "GENERAL",
         &[
-            ("Keyboard shortcuts", "F1"),
-            ("Command palette", "Ctrl+Shift+P"),
-            ("Settings", "Ctrl+,"),
-            ("Connections", "Ctrl+Shift+O"),
-            ("Terminal", "Ctrl+`"),
-            ("Query log / messages panel", "Ctrl+Shift+L / Ctrl+Shift+M"),
-            ("Refresh schemas", "Ctrl+Shift+R"),
+            ("Keyboard shortcuts", Keys::Bound(&[&ToggleShortcuts], None)),
+            ("Command palette", Keys::Bound(&[&TogglePalette], None)),
+            ("Settings", Keys::Bound(&[&ToggleSettings], None)),
+            ("Connections", Keys::Bound(&[&ToggleConnections], None)),
+            ("Terminal", Keys::Bound(&[&ToggleTerminal], None)),
+            (
+                "Query log / messages panel",
+                Keys::Bound(&[&ToggleQueryLog, &ToggleMessages], None),
+            ),
+            ("Refresh schemas", Keys::Bound(&[&RefreshSchemas], None)),
             (
                 "Copy in the terminal",
-                "Ctrl+C with a selection / Ctrl+Shift+C",
+                Keys::Text("Ctrl+C with a selection / Ctrl+Shift+C"),
             ),
-            ("Paste in the terminal", "Ctrl+V / Ctrl+Shift+V"),
-            ("Select all in the terminal", "Ctrl+Shift+A"),
-            ("Close dialog / cancel", "Esc"),
-            ("Quit (not in the terminal)", "Ctrl+Q"),
+            ("Paste in the terminal", Keys::Text("Ctrl+V / Ctrl+Shift+V")),
+            (
+                "Select all in the terminal",
+                Keys::Bound(&[&TerminalSelectAll], Some("Terminal")),
+            ),
+            ("Close dialog / cancel", Keys::Bound(&[&ClosePalette], None)),
+            (
+                "Quit (not in the terminal)",
+                Keys::Bound(&[&menu::Quit], Some("skimrow")),
+            ),
         ],
     ),
     (
         "PANES AND TABS",
         &[
-            ("Focus schema tree", "Ctrl+1"),
-            ("Focus file tree (the connection's folder)", "Ctrl+Shift+B"),
-            ("Focus editor / filter", "Ctrl+2"),
-            ("Focus result grid", "Ctrl+3"),
-            ("Next / previous field", "Tab / Shift+Tab"),
-            ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
-            ("New query tab", "Ctrl+N"),
-            ("Close tab", "Ctrl+W"),
-            ("Scratch editor", "Ctrl+Shift+E"),
+            ("Focus schema tree", Keys::Bound(&[&FocusTree], None)),
+            (
+                "Focus file tree (the connection's folder)",
+                Keys::Bound(&[&FocusFiles], None),
+            ),
+            ("Focus editor / filter", Keys::Bound(&[&FocusEditor], None)),
+            ("Focus result grid", Keys::Bound(&[&FocusGrid], None)),
+            (
+                "Next / previous field",
+                Keys::Bound(&[&FocusNextField, &FocusPrevField], Some("skimrow")),
+            ),
+            (
+                "Next / previous tab",
+                Keys::Bound(&[&NextTab, &PrevTab], None),
+            ),
+            ("New query tab", Keys::Bound(&[&NewQueryTab], None)),
+            ("Close tab", Keys::Bound(&[&CloseTab], None)),
+            ("Scratch editor", Keys::Bound(&[&ToggleScratch], None)),
         ],
     ),
     (
         "QUERY",
         &[
-            ("Run selection, or statement under cursor", "Ctrl+Enter"),
-            ("Stop the running query", "Ctrl+."),
-            ("Accept completion", "Enter / Tab"),
-            ("Format SQL", "Ctrl+Shift+I"),
-            ("Explain / Explain Analyze", "F7 / Shift+F7"),
-            ("Apply staged changes / save the file", "Ctrl+S"),
-            ("Refresh data (drops staged changes)", "Ctrl+R / F5"),
+            (
+                "Run selection, or statement under cursor",
+                Keys::Bound(&[&RunQuery], None),
+            ),
+            ("Stop the running query", Keys::Bound(&[&CancelQuery], None)),
+            ("Accept completion", Keys::Text("Enter / Tab")),
+            ("Format SQL", Keys::Bound(&[&FormatSql], None)),
+            (
+                "Explain / Explain Analyze",
+                Keys::Bound(&[&ExplainQuery, &ExplainAnalyze], None),
+            ),
+            (
+                "Apply staged changes / save the file",
+                Keys::Bound(&[&ApplyEdits], None),
+            ),
+            (
+                "Refresh data (drops staged changes)",
+                Keys::Text("Ctrl+R / F5"),
+            ),
             (
                 "First / previous / next / last page",
-                "Alt+Home / PgUp / PgDn / End",
+                Keys::Bound(&[&PageFirst, &PagePrev, &PageNext, &PageLast], None),
             ),
-            ("Export result (format: Settings)", "Ctrl+Shift+S"),
-            ("Copy result as TSV", "Ctrl+Alt+C"),
+            (
+                "Export result (format: Settings)",
+                Keys::Bound(&[&ExportResult], None),
+            ),
+            ("Copy result as TSV", Keys::Bound(&[&CopyResult], None)),
         ],
     ),
     (
         "RESULT GRID",
         &[
-            ("Move cell", "Arrows"),
-            ("Row start / end", "Home / End"),
-            ("First / last cell", "Ctrl+Home / Ctrl+End"),
-            ("Page up / down", "PgUp / PgDn"),
-            ("Select rows", "Shift+click / Shift+Up / Shift+Down"),
-            ("Select rows with the mouse", "Drag over them"),
-            ("Add / take out one row", "Ctrl+click"),
-            ("Add a range to the selection", "Ctrl+Shift+click"),
+            ("Move cell", Keys::Text("Arrows")),
+            ("Row start / end", Keys::Text("Home / End")),
+            ("First / last cell", Keys::Text("Ctrl+Home / Ctrl+End")),
+            ("Page up / down", Keys::Text("PgUp / PgDn")),
+            (
+                "Select rows",
+                Keys::Text("Shift+click / Shift+Up / Shift+Down"),
+            ),
+            ("Select rows with the mouse", Keys::Text("Drag over them")),
+            ("Add / take out one row", Keys::Text("Ctrl+click")),
+            (
+                "Add a range to the selection",
+                Keys::Text("Ctrl+Shift+click"),
+            ),
             (
                 "Select rows by page / to first / to last",
-                "Shift+PgUp / PgDn / Ctrl+Shift+Home / End",
+                Keys::Text("Shift+PgUp / PgDn / Ctrl+Shift+Home / End"),
             ),
-            ("Select all rows", "Ctrl+A"),
-            ("Copy cell", "Ctrl+C"),
-            ("Paste into cell (staged)", "Ctrl+V"),
-            ("Add row", "Insert (Cmd+I on macOS)"),
-            ("Duplicate selected rows (staged)", "Ctrl+D"),
+            (
+                "Select all rows",
+                Keys::Bound(&[&GridSelectAll], Some("Grid")),
+            ),
+            ("Copy cell", Keys::Bound(&[&GridCopyCell], Some("Grid"))),
+            (
+                "Paste into cell (staged)",
+                Keys::Bound(&[&GridPasteCell], Some("Grid")),
+            ),
+            ("Add row", Keys::Bound(&[&GridAddRow], Some("Grid"))),
+            (
+                "Duplicate selected rows (staged)",
+                Keys::Bound(&[&GridDuplicateRow], Some("Grid")),
+            ),
             (
                 "Remove selected rows (staged)",
-                "Delete (Cmd+Backspace on macOS)",
+                Keys::Bound(&[&GridRemoveRows], Some("Grid")),
             ),
-            ("Row menu: remove, duplicate, copy, paste", "Right click"),
-            ("Undo staged change", "Ctrl+Z"),
             (
-                "Redo staged change",
-                "Ctrl+Y / Ctrl+Shift+Z (Cmd+Shift+Z on macOS)",
+                "Row menu: remove, duplicate, copy, paste",
+                Keys::Text("Right click"),
+            ),
+            (
+                "Undo / redo staged change",
+                Keys::Bound(&[&UndoEdit, &RedoEdit], Some("skimrow")),
             ),
         ],
     ),
     (
         "CELL EDITING",
         &[
-            ("Edit cell", "Enter / F2 / type"),
-            ("Save and move down", "Enter"),
-            ("Save and move sideways", "Tab / Shift+Tab"),
-            ("Discard edit", "Esc"),
-            ("Edit in the value pane", "Shift+Enter"),
-            ("Save in the value pane", "Ctrl+Enter"),
+            ("Edit cell", Keys::Text("Enter / F2 / type")),
+            ("Save and move down", Keys::Text("Enter")),
+            ("Save and move sideways", Keys::Text("Tab / Shift+Tab")),
+            ("Discard edit", Keys::Text("Esc")),
+            ("Edit in the value pane", Keys::Text("Shift+Enter")),
+            ("Save in the value pane", Keys::Text("Ctrl+Enter")),
         ],
     ),
     (
         "SCHEMA TREE",
         &[
-            ("Move", "Up / Down"),
-            ("Collapse / expand", "Left / Right"),
-            ("Top / bottom", "Home / End"),
-            ("Page up / down", "PgUp / PgDn"),
-            ("Open table", "Enter"),
-            ("Context menu", "Shift+F10"),
-            ("Filter box to tree", "Down"),
-            ("Clear filter / to filter box", "Esc"),
+            ("Move", Keys::Text("Up / Down")),
+            ("Collapse / expand", Keys::Text("Left / Right")),
+            ("Top / bottom", Keys::Text("Home / End")),
+            ("Page up / down", Keys::Text("PgUp / PgDn")),
+            ("Open table", Keys::Text("Enter")),
+            ("Context menu", Keys::Text("Shift+F10")),
+            ("Filter box to tree", Keys::Text("Down")),
+            ("Clear filter / to filter box", Keys::Text("Esc")),
         ],
     ),
     (
         "FILE TREE",
         &[
-            ("Move / collapse / expand", "Arrows"),
-            ("Open file (into its editor) / open folder", "Enter"),
-            ("Context menu: open, run, copy path", "Shift+F10"),
+            ("Move / collapse / expand", Keys::Text("Arrows")),
+            (
+                "Open file (into its editor) / open folder",
+                Keys::Text("Enter"),
+            ),
+            (
+                "Context menu: open, run, copy path",
+                Keys::Text("Shift+F10"),
+            ),
         ],
     ),
     (
         "VIM NAVIGATION (IF ENABLED)",
         &[
-            ("Move", "h j k l"),
-            ("Select rows (grid)", "J / K"),
-            ("Top / bottom", "g g / G"),
-            ("Row start / end (grid)", "0 / $"),
-            ("Half page down / up (grid)", "Ctrl+D / Ctrl+U"),
-            ("Edit cell", "i"),
-            ("Copy cell", "y"),
-            ("Paste into cell", "p"),
-            ("Undo / redo staged change", "u / Ctrl+R"),
-            ("Tree filter", "/"),
+            ("Move", Keys::Text("h j k l")),
+            ("Select rows (grid)", Keys::Text("J / K")),
+            ("Top / bottom", Keys::Text("g g / G")),
+            ("Row start / end (grid)", Keys::Text("0 / $")),
+            ("Half page down / up (grid)", Keys::Text("Ctrl+D / Ctrl+U")),
+            ("Edit cell", Keys::Text("i")),
+            ("Copy cell", Keys::Text("y")),
+            ("Paste into cell", Keys::Text("p")),
+            ("Undo / redo staged change", Keys::Text("u / Ctrl+R")),
+            ("Tree filter", Keys::Text("/")),
         ],
     ),
 ];
+
+/// The keys a row of the reference shows.
+pub(super) fn shown_keys(keys: Keys, window: &Window) -> String {
+    let (actions, context) = match keys {
+        Keys::Text(text) => return text.to_string(),
+        Keys::Bound(actions, context) => (actions, context),
+    };
+    let context = context
+        .and_then(|c| gpui::KeyContext::parse(c).ok())
+        .unwrap_or_default();
+    actions
+        .iter()
+        .filter_map(|&action| {
+            window.highest_precedence_binding_for_action_in_context(action, context.clone())
+        })
+        .map(|binding| {
+            use gpui::AsKeystroke as _;
+            binding
+                .keystrokes()
+                .iter()
+                .map(|k| gpui_component::kbd::Kbd::format(k.as_keystroke()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
 
 // ---- cell-cursor math -----------------------------------------------------
 
@@ -685,16 +799,6 @@ pub(super) fn parent_index(nodes: &[FlatNode], ix: usize) -> Option<usize> {
 impl Workspace {
     // ---- panes / tabs ------------------------------------------------------
 
-    /// Whether the embedded terminal holds keyboard focus — the pane/tab chords
-    /// are ordinary shell keys there and must be left to it.
-    pub(super) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
-        self.terminal_open
-            && self
-                .terminal
-                .as_ref()
-                .is_some_and(|t| t.view.read(cx).focus_handle().is_focused(window))
-    }
-
     pub(super) fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.toggle_modal(Modal::Shortcuts, cx);
     }
@@ -703,11 +807,15 @@ impl Workspace {
     /// keyboard in it.
     pub(super) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar(SidebarView::Schema, cx);
-        if self.conn.is_none() {
+        if self.conn(cx).is_none() {
             return;
         }
-        self.tree.focus.focus(window, cx);
-        if self.tree.state.read(cx).selected_index().is_none() {
+        let (focus, state) = {
+            let tree = self.tree.read(cx);
+            (tree.focus.clone(), tree.state.clone())
+        };
+        focus.focus(window, cx);
+        if state.read(cx).selected_index().is_none() {
             self.tree_move(TreeMove::First, cx);
         }
         cx.notify();
@@ -759,165 +867,6 @@ impl Workspace {
         if pending {
             grid.focus(window, cx);
         }
-    }
-
-    pub(super) fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.tabs.len();
-        let Some(active) = self.active.filter(|_| n > 1) else {
-            return;
-        };
-        let next = if forward {
-            (active + 1) % n
-        } else {
-            (active + n - 1) % n
-        };
-        self.activate_tab(next, window, cx);
-    }
-
-    pub(super) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active_id(cx) else {
-            return;
-        };
-        self.cancel_cell_edit(cx);
-        self.close_tab(id, cx);
-        // Land the keyboard in the tab that took its place.
-        if let Some(idx) = self.active {
-            self.activate_tab(idx, window, cx);
-        }
-    }
-
-    /// `ctrl-s`: save a File tab with unsaved changes (or whose file was
-    /// deleted on disk); else apply the active
-    /// tab's staged changes, as its toolbar button does (after showing them,
-    /// unless that's turned off).
-    pub(super) fn apply_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab(cx) else {
-            return;
-        };
-        let id = tab.id;
-        if tab.file_needs_save() {
-            self.save_file(id, window, cx);
-        } else {
-            self.request_apply(id, cx);
-        }
-    }
-
-    // ---- settings toggles --------------------------------------------------
-
-    pub(super) fn set_esc_saves(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.esc_saves_edit = on;
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub(super) fn set_vim_navigation(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.vim_navigation = on;
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub(super) fn set_terminal_ctrl_clipboard(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.terminal_ctrl_clipboard = on;
-        self.save_settings();
-        if let Some(term) = &self.terminal {
-            term.view
-                .update(cx, |view, cx| view.set_ctrl_clipboard(on, cx));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn set_restore_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.restore_tabs = on;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Connections per database (the pool size), kept within
-    /// `1..=POOL_SIZE_MAX`; takes effect on the live connection at once.
-    pub(super) fn set_pool_size(&mut self, size: usize, cx: &mut Context<Self>) {
-        let size = size.clamp(1, skimrow_config::POOL_SIZE_MAX);
-        if size == self.settings.pool_size {
-            return;
-        }
-        self.settings.pool_size = size;
-        if let Some(conn) = self.conn {
-            self.db.set_pool_size(conn, size);
-        }
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → the connect timeout (0 = none), from the next connect on.
-    pub(super) fn set_connect_timeout(&mut self, secs: u64, cx: &mut Context<Self>) {
-        let secs = secs.min(skimrow_config::CONNECT_TIMEOUT_MAX);
-        if secs == self.settings.connect_timeout_secs {
-            return;
-        }
-        self.settings.connect_timeout_secs = secs;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → largest file the Files view opens (MB), kept within
-    /// `1..=FILE_SIZE_MAX_MB`. Applies to the next file read.
-    pub(super) fn set_max_file_mb(&mut self, mb: u64, cx: &mut Context<Self>) {
-        let mb = mb.clamp(1, skimrow_config::FILE_SIZE_MAX_MB);
-        if mb == self.settings.max_file_mb {
-            return;
-        }
-        self.settings.max_file_mb = mb;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → most rows a query run from an editor loads (0 = all).
-    /// Applies from the next run.
-    pub(super) fn set_max_result_rows(&mut self, rows: u64, cx: &mut Context<Self>) {
-        if rows == self.settings.max_result_rows {
-            return;
-        }
-        self.settings.max_result_rows = rows;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → ask before cancelling a query from its loader.
-    pub(super) fn set_confirm_query_cancel(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.confirm_query_cancel = on;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → applying staged edits shows their statements first.
-    pub(super) fn set_confirm_apply(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.confirm_apply = on;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Settings → the format the toolbar's Export button saves.
-    pub(super) fn set_export_format(
-        &mut self,
-        fmt: skimrow_config::ExportFormat,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.export_format = fmt;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Status bar: show / hide the query log (bottom left).
-    pub(super) fn toggle_query_log(&mut self, cx: &mut Context<Self>) {
-        self.settings.show_query_log = !self.settings.show_query_log;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Status bar: show / hide the messages (bottom right).
-    pub(super) fn toggle_messages(&mut self, cx: &mut Context<Self>) {
-        self.settings.show_messages = !self.settings.show_messages;
-        self.save_settings();
-        cx.notify();
     }
 
     // ---- grid --------------------------------------------------------------
@@ -1221,20 +1170,6 @@ impl Workspace {
 
     // ---- schema tree -------------------------------------------------------
 
-    fn tree_select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.tree.state.update(cx, |ts, cx| {
-            // Same strategies as the widget's own arrows: reveal at the edge the
-            // selection is travelling toward.
-            let strategy = if ts.selected_index().is_some_and(|old| ix < old) {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
-            ts.set_selected_index(Some(ix), cx);
-            ts.scroll_to_item(ix, strategy);
-        });
-    }
-
     /// The tree keys act on the tree the sidebar shows (the widget's own
     /// `"Tree"` context is the same for both).
     fn files_shown(&self) -> bool {
@@ -1243,51 +1178,18 @@ impl Workspace {
 
     pub(super) fn tree_move(&mut self, m: TreeMove, cx: &mut Context<Self>) {
         if self.files_shown() {
-            return self.file_tree_move(m, cx);
+            return self.files.update(cx, |f, cx| f.step(m, cx));
         }
-        let len = flatten(&self.tree.items).len();
-        let cur = self.tree.state.read(cx).selected_index();
-        if let Some(ix) = tree_step(cur, len, m) {
-            self.tree_select(ix, cx);
-        }
+        self.tree.update(cx, |t, cx| t.step(m, cx));
     }
 
     /// Left: collapse the selected node, or step out to its parent. Right:
     /// expand it, or step into its first child.
     pub(super) fn tree_expand(&mut self, expand: bool, cx: &mut Context<Self>) {
         if self.files_shown() {
-            return self.file_tree_expand(expand, cx);
+            return self.files.update(cx, |f, cx| f.expand(expand, cx));
         }
-        let nodes = flatten(&self.tree.items);
-        let Some(ix) = self.tree.state.read(cx).selected_index() else {
-            return;
-        };
-        let Some(node) = nodes.get(ix) else {
-            return;
-        };
-        if node.folder && node.expanded != expand {
-            // While filtering, db/schema expansion is forced by the filter and
-            // isn't ours to record (see `sync_expansion`).
-            let filtering = !self.tree.filter.trim().is_empty();
-            let id = node.id.clone();
-            if filtering && (id.as_ref() == "db" || id.as_ref().starts_with(tree::SCH_PREFIX)) {
-                return;
-            }
-            if expand {
-                self.tree.expanded.insert(id.clone());
-            } else {
-                self.tree.expanded.remove(&id);
-            }
-            // `sync_tree` restores the selection from this across its rebuild.
-            self.tree.sel = Some(id);
-            self.sync_tree(cx);
-        } else if expand {
-            if node.folder && ix + 1 < nodes.len() {
-                self.tree_select(ix + 1, cx);
-            }
-        } else if let Some(parent) = parent_index(&nodes, ix) {
-            self.tree_select(parent, cx);
-        }
+        self.tree.update(cx, |t, cx| t.expand(expand, cx));
     }
 
     /// Esc in the tree: drop the filter if there is one, else step back to the
@@ -1297,27 +1199,20 @@ impl Workspace {
         if self.files_shown() {
             return;
         }
-        if self.tree.filter.is_empty() {
+        if !self.tree.update(cx, |t, cx| t.clear_filter(window, cx)) {
             self.focus_tree_filter(window, cx);
-            return;
         }
-        self.tree.filter.clear();
-        self.tree
-            .filter_input
-            .update(cx, |i, cx| i.replace_all("", window, cx));
-        self.sync_tree(cx);
     }
 
     pub(super) fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_shown()
-            || self.conn.is_none()
+            || self.conn(cx).is_none()
             || window.root::<gpui_component::Root>().flatten().is_none()
         {
             return;
         }
-        self.tree
-            .filter_input
-            .update(cx, |i, cx| i.focus(window, cx));
+        let input = self.tree.read(cx).filter_input.clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
     }
 
     /// Shift+F10 / Menu key: the selected node's context menu, anchored under
@@ -1326,65 +1221,53 @@ impl Workspace {
         if self.files_shown() {
             return self.open_file_menu(window, cx);
         }
-        let Some(meta) = self
-            .tree
-            .state
-            .read(cx)
-            .selected_entry()
-            .and_then(|e| self.tree.meta.get(&e.item().id).cloned())
-            .filter(view::has_node_menu)
-        else {
+        let tree = self.tree.read(cx);
+        let Some(meta) = tree.selected_meta(cx).filter(view::has_node_menu) else {
             return;
         };
-        let Some(bounds) = self.tree.sel_bounds.get() else {
+        let Some(bounds) = tree.sel_bounds.get() else {
             return;
         };
         let at: Point<Pixels> = gpui::point(bounds.left() + px(24.), bounds.bottom());
         let weak = cx.weak_entity();
-        let focus = self.tree.focus.clone();
+        let focus = tree.focus.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             // Dismissing hands focus back to the tree.
             view::node_menu(menu.action_context(focus), &meta, &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.tree.menu = None;
+            this.sidebar_menu = None;
             cx.notify();
         })
         .detach();
         menu.focus_handle(cx).focus(window, cx);
-        self.tree.menu = Some((menu, at));
+        self.sidebar_menu = Some((menu, at));
         cx.notify();
     }
 
     /// Shift+F10 / Menu key on the file tree: the selected row's menu.
     fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(meta) = self
-            .files
-            .state
-            .read(cx)
-            .selected_entry()
-            .and_then(|e| self.files.meta.get(&e.item().id).cloned())
-            .filter(view::has_file_menu)
-        else {
+        let files = self.files.read(cx);
+        let Some(meta) = files.selected_row(cx).filter(view::has_file_menu) else {
             return;
         };
-        let Some(bounds) = self.files.sel_bounds.get() else {
+        let Some(bounds) = files.sel_bounds.get() else {
             return;
         };
         let at: Point<Pixels> = gpui::point(bounds.left() + px(24.), bounds.bottom());
         let weak = cx.weak_entity();
-        let focus = self.files.focus.clone();
-        let root = self.files.root.clone();
+        let focus = files.focus.clone();
+        let root = files.root.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.tree.menu = None;
+            this.sidebar_menu = None;
             cx.notify();
         })
         .detach();
         menu.focus_handle(cx).focus(window, cx);
-        self.tree.menu = Some((menu, at));
+        self.sidebar_menu = Some((menu, at));
         cx.notify();
     }
 }
@@ -1411,13 +1294,47 @@ mod tests {
         gpui_component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap())
     }
 
+    /// Every row of the shortcut reference that names actions finds a key for
+    /// each, spelled the platform's way (no "Win+…" off macOS).
+    #[gpui::test]
+    fn the_reference_shows_the_bound_keys(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        cx.update(bind_keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                for (_, rows) in SHORTCUTS {
+                    for (what, keys) in rows.iter() {
+                        let Keys::Bound(actions, _) = *keys else {
+                            continue;
+                        };
+                        let shown = shown_keys(*keys, window);
+                        assert_eq!(shown.split(" / ").count(), actions.len(), "{what}: {shown}");
+                        assert!(!shown.contains("Win"), "{what}: {shown}");
+                    }
+                }
+                let shown = |what: &str| {
+                    SHORTCUTS
+                        .iter()
+                        .flat_map(|(_, rows)| rows.iter())
+                        .find(|(w, _)| *w == what)
+                        .map(|(_, keys)| shown_keys(*keys, window))
+                };
+                assert_eq!(shown("Command palette"), Some(spelled(primary!("shift-p"))));
+                assert_eq!(shown("Close dialog / cancel"), Some(spelled("escape")));
+                let tabs = format!("{} / {}", spelled("ctrl-tab"), spelled("ctrl-shift-tab"));
+                assert_eq!(shown("Next / previous tab"), Some(tabs));
+            })
+            .unwrap();
+    }
+
     /// Every toolbar button's tooltip names its key, with this platform's
     /// modifier: Cmd bound off macOS (or Ctrl bound last on it) would show as
     /// "Win+…" / "⌃…".
     #[gpui::test]
     fn toolbar_tooltips_show_the_platform_keys(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.run_until_parked();
         window
             .update(cx, |_, window, _| {
@@ -1570,7 +1487,7 @@ mod tests {
     #[gpui::test]
     fn undo_keys_resolve_by_focus(cx: &mut TestAppContext) {
         new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.update(|cx| {
             let undo = primary!("z");
             let grid = ["skimrow", "Grid", "DataTable"];
@@ -1606,7 +1523,7 @@ mod tests {
     #[gpui::test]
     fn file_tree_keys_resolve(cx: &mut TestAppContext) {
         new_workspace(cx);
-        cx.update(bind_nav_keys);
+        cx.update(bind_keys);
         cx.update(|cx| {
             let ours = |a: &str| Some(format!("skimrow::{a}"));
             let files = ["skimrow", "FileTree"];

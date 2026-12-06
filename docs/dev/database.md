@@ -72,22 +72,25 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   idle connection shows its LAST statement, which is often the describe's Parse of the
   user SQL or the `now() <> statement_timestamp()` check.
 
-- **Slow networks / connecting** (`conn.rs::start_connect`, `Connecting`, `view.rs::
-  connecting_body`). A connect is `Workspace.connecting: Some(Connecting { gen, name, phase,
-  since, task })` from the click until the first schema list lands: the sidebar body shows a
+- **Slow networks / connecting** (`connection.rs`: the `Connection` entity, `start`,
+  `Connecting`; `view.rs::connecting_body`). A connect is `Connection.connecting:
+  Some(Connecting { gen, name, phase, since, task })` from the click until the first schema list lands: the sidebar body shows a
   spinner + Cancel, after 5s the PHASE + counter (`ConnPhase::{Keychain, Certificates,
   SshTunnel, Server, Schemas}` — the worker reports the middle three through
   `DbHandle::open_watched`'s `ConnectPhases` receiver; Keychain / Schemas are app-side), and
   the title bar a spinner instead of the grey dot. Connected = phase `Schemas` (no Cancel);
-  `load_schemas`' result ends it. Failure / timeout / Cancel → `connect_error` in the sidebar
+  `load_schemas`' result ends it (`TreeEvent::SchemasLoaded` → `Connection::schemas_in`).
+  Connected, the entity emits `ConnectionEvent::Connected`; the workspace sets the pool size,
+  restores the saved tabs and loads the schema tree. Failure / timeout / Cancel →
+  `Connection.error` in the sidebar
   with Retry (`connect_or_refresh`) + Connections — no auto-modal (the user's call).
-  - **Latest click wins**: `start_connect` bumps `connect_gen` and REPLACES `connecting`,
+  - **Latest click wins**: `Connection::start` bumps its `gen` and REPLACES `connecting`,
     dropping the old `task` → its future → `open_watched`'s reply receiver → the worker
     abandons that dial. A stale result that still lands is `disconnect`ed, never applied
-    (it used to overwrite `conn` and leak the pool). `connect_done` runs inside that task, so
+    (it used to overwrite `conn` and leak the pool). `Connection::done` runs inside that task, so
     it `detach()`es it instead of dropping it.
   - **Deadline**: `Settings.connect_timeout_secs` (default 30, 0 = none; stepper over
-    `util::CONNECT_TIMEOUT_STEPS`), set on the config by `start_connect` / `test_connection`
+    `util::CONNECT_TIMEOUT_STEPS`), set on the config by `Connection::start` / `test_connection`
     (`conn::connect_timeout`). Covers every dial — first connect, pool redials, Test, the
     setup trial — via `actor.rs::within`; the keychain read is NOT under it (an OS unlock
     prompt may be waiting). Applies from the next connect.
@@ -116,7 +119,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   (owned by its `ConnState`): one SSH session + a listener on a free 127.0.0.1 port, each
   accepted socket carried over its own `direct-tcpip` channel. Everything dials that local
   end — pool dials, CANCEL requests, and `sqls` (`DbHandle::open` returns `Connected.local`;
-  `conn.rs::lsp_config` points sqls there, verify-full → verify-ca as it has no real host
+  `connection.rs::lsp_config` points sqls there, verify-full → verify-ca as it has no real host
   name). Postgres gets it as tokio-postgres `hostaddr` (`to_pg_config_at`): `host` stays the
   real name, so TLS verify-full and the cancel token's TLS still check it. DON'T call
   `Config::port` twice — it APPENDS (two ports for one host = config error).

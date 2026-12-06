@@ -141,11 +141,53 @@ impl UpdateState {
     }
 }
 
-impl Workspace {
-    /// From `new`: the automatic check, a little after startup and then hourly
-    /// while Settings → "Check for updates automatically" is on (release builds).
+/// The updater, an entity of its own: the state machine above, its timers,
+/// the work on background threads. It reports through `UpdaterEvent`; the
+/// workspace observes it for redraws, and owns what touches the rest of the
+/// app (asking before a restart loses work, saving before it).
+pub(super) struct Updater {
+    state: UpdateState,
+    /// Settings → "Check for updates automatically" (the workspace keeps it in
+    /// step, `Workspace::set_auto_update`).
+    auto: bool,
+    /// The once-a-second progress tick is scheduled.
+    ticker: bool,
+}
+
+/// What the updater tells the workspace.
+pub(super) enum UpdaterEvent {
+    /// A line for the status bar: a manual check's answers, a failed install.
+    Status(String),
+    /// A second of download went by (Settings' progress line).
+    Progress,
+    /// The new version is installed at this path: restart into it.
+    Installed(PathBuf),
+}
+
+impl gpui::EventEmitter<UpdaterEvent> for Updater {}
+
+impl Updater {
+    pub(super) fn new(auto: bool) -> Self {
+        Self {
+            state: UpdateState::Idle,
+            auto,
+            ticker: false,
+        }
+    }
+
+    pub(super) fn state(&self) -> &UpdateState {
+        &self.state
+    }
+
+    /// A message for the status bar.
+    fn say(&self, message: String, cx: &mut Context<Self>) {
+        cx.emit(UpdaterEvent::Status(message));
+    }
+
+    /// The automatic check, a little after startup and then hourly while
+    /// it's on (release builds).
     #[cfg_attr(test, allow(dead_code))]
-    pub(super) fn start_update_checks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_checks(&mut self, cx: &mut Context<Self>) {
         if !crate::build_info::self_update_allowed() {
             return;
         }
@@ -156,8 +198,8 @@ impl Workspace {
                 wait = CHECK_EVERY;
                 let alive = this
                     .update(cx, |this, cx| {
-                        if this.settings.auto_update {
-                            this.check_for_updates(false, cx);
+                        if this.auto {
+                            this.check(false, cx);
                         }
                     })
                     .is_ok();
@@ -169,33 +211,40 @@ impl Workspace {
         .detach();
     }
 
-    /// Ask GitHub for the latest release. `manual` (Settings / palette) reports
-    /// in the status line; the automatic check is quiet until there's a button
-    /// to show.
-    pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
-        match &self.update {
+    /// Settings → check automatically. Turning it on looks now.
+    pub(super) fn set_auto(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.auto = on;
+        if on && crate::build_info::self_update_allowed() {
+            self.check(false, cx);
+        }
+    }
+
+    /// Ask GitHub for the latest release. `manual` (Settings / the menus)
+    /// reports in the status line; the automatic check is quiet until there's
+    /// a button to show.
+    pub(super) fn check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        match &self.state {
             UpdateState::Ready { release, .. } => {
                 if manual {
-                    self.status = format!(
+                    let message = format!(
                         "skimrow {} is downloaded: Restart to update (title bar)",
                         release.version
                     );
-                    cx.notify();
+                    self.say(message, cx);
                 }
                 return;
             }
             state if state.busy() => {
                 if manual {
-                    self.status = state.describe();
-                    cx.notify();
+                    self.say(state.describe(), cx);
                 }
                 return;
             }
             _ => {}
         }
-        self.update = UpdateState::Checking;
+        self.state = UpdateState::Checking;
         if manual {
-            self.status = "Checking for updates…".into();
+            self.say("Checking for updates…".into(), cx);
         }
         cx.notify();
         let url = skimrow_update::endpoint(crate::build_info::REPOSITORY);
@@ -204,28 +253,32 @@ impl Workspace {
             skimrow_update::fetch_latest(&url, &ua, skimrow_update::asset_name())
                 .map_err(|e| format!("{e:#}"))
         });
-        self.spawn_db(cx, task, move |this, result, cx| {
-            this.on_update_checked(manual, result, cx)
-        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| this.on_checked(manual, result, cx))
+                .ok();
+        })
+        .detach();
     }
 
     /// The check's answer.
-    pub(super) fn on_update_checked(
+    pub(super) fn on_checked(
         &mut self,
         manual: bool,
         result: Result<Release, String>,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.update, UpdateState::Checking) {
+        if !matches!(self.state, UpdateState::Checking) {
             return;
         }
+        cx.notify();
         let release = match result {
             Ok(release) => release,
             Err(message) => {
                 if manual {
-                    self.status = format!("Update check failed: {message}");
+                    self.say(format!("Update check failed: {message}"), cx);
                 }
-                self.update = UpdateState::Failed {
+                self.state = UpdateState::Failed {
                     message,
                     release: None,
                 };
@@ -234,88 +287,78 @@ impl Workspace {
         };
         if !skimrow_update::is_newer(crate::build_info::VERSION, &release.version) {
             if manual {
-                self.status = format!("skimrow is up to date ({})", crate::build_info::VERSION);
+                let message = format!("skimrow is up to date ({})", crate::build_info::VERSION);
+                self.say(message, cx);
             }
-            self.update = UpdateState::UpToDate;
+            self.state = UpdateState::UpToDate;
             return;
         }
-        match self.install_blocker(&release) {
+        match install_blocker(&release) {
             Some(why) => {
                 if manual {
-                    self.status = format!("skimrow {} is available ({why})", release.version);
+                    let message = format!("skimrow {} is available ({why})", release.version);
+                    self.say(message, cx);
                 }
-                self.update = UpdateState::Manual { release, why };
+                self.state = UpdateState::Manual { release, why };
             }
             None => self.start_download(release, manual, cx),
         }
     }
 
-    /// Why this copy can't replace itself with `release`, if it can't.
-    fn install_blocker(&self, release: &Release) -> Option<String> {
-        if !crate::build_info::self_update_allowed() {
-            return Some("development builds don't update themselves".into());
-        }
-        if release.asset.is_none() {
-            return Some("no download for this platform".into());
-        }
-        let Some(target) = install_target() else {
-            return Some("can't tell where skimrow is installed".into());
-        };
-        if let Err(e) = target.check_writable() {
-            return Some(format!("{e:#}"));
-        }
-        if update_cache().is_none() {
-            return Some("no cache directory to download into".into());
-        }
-        None
-    }
-
     fn start_download(&mut self, release: Release, manual: bool, cx: &mut Context<Self>) {
         let Some(cache) = update_cache() else { return };
         let done = Arc::new(AtomicU64::new(0));
-        self.update = UpdateState::Downloading {
+        self.state = UpdateState::Downloading {
             release: release.clone(),
             done: done.clone(),
         };
         if manual {
-            self.status = format!("Downloading skimrow {}…", release.version);
+            self.say(format!("Downloading skimrow {}…", release.version), cx);
         }
-        self.tick_update_progress(cx);
+        self.tick_progress(cx);
         let ua = user_agent();
         let job = release.clone();
         let task = cx.background_spawn(async move {
             skimrow_update::prepare(&job, &cache, &ua, &done).map_err(|e| format!("{e:#}"))
         });
-        self.spawn_db(cx, task, move |this, result, _cx| {
-            this.on_update_downloaded(release, manual, result)
-        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.on_downloaded(release, manual, result, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The download (and unpack) is done.
-    pub(super) fn on_update_downloaded(
+    pub(super) fn on_downloaded(
         &mut self,
         release: Release,
         manual: bool,
         result: Result<Staged, String>,
+        cx: &mut Context<Self>,
     ) {
-        if !matches!(self.update, UpdateState::Downloading { .. }) {
+        if !matches!(self.state, UpdateState::Downloading { .. }) {
             return;
         }
+        cx.notify();
         match result {
             Ok(staged) => {
                 if manual {
-                    self.status = format!(
+                    let message = format!(
                         "skimrow {} is downloaded: Restart to update (title bar)",
                         release.version
                     );
+                    self.say(message, cx);
                 }
-                self.update = UpdateState::Ready { release, staged };
+                self.state = UpdateState::Ready { release, staged };
             }
             Err(message) => {
                 if manual {
-                    self.status = format!("Update download failed: {message}");
+                    self.say(format!("Update download failed: {message}"), cx);
                 }
-                self.update = UpdateState::Failed {
+                self.state = UpdateState::Failed {
                     message,
                     release: Some(release),
                 };
@@ -323,20 +366,20 @@ impl Workspace {
         }
     }
 
-    /// Repaint Settings once a second while downloading (its progress line).
-    fn tick_update_progress(&mut self, cx: &mut Context<Self>) {
-        if self.update_ticker {
+    /// Once a second while downloading: `Progress` (Settings' progress line).
+    fn tick_progress(&mut self, cx: &mut Context<Self>) {
+        if self.ticker {
             return;
         }
-        self.update_ticker = true;
+        self.ticker = true;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let go_on = this
                 .update(cx, |this, cx| {
-                    let on = matches!(this.update, UpdateState::Downloading { .. });
-                    this.update_ticker = on;
-                    if on && this.is_modal(Modal::Settings) {
-                        cx.notify();
+                    let on = matches!(this.state, UpdateState::Downloading { .. });
+                    this.ticker = on;
+                    if on {
+                        cx.emit(UpdaterEvent::Progress);
                     }
                     on
                 })
@@ -346,6 +389,126 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Swap the downloaded version in, off the UI thread; `Installed` once
+    /// it's in. False = nothing to install.
+    pub(super) fn install(&mut self, cx: &mut Context<Self>) -> bool {
+        let UpdateState::Ready { release, staged } = &self.state else {
+            return false;
+        };
+        let (release, staged) = (release.clone(), staged.clone());
+        cx.notify();
+        let Some(target) = install_target().cloned() else {
+            self.state = UpdateState::Failed {
+                message: "can't tell where skimrow is installed".into(),
+                release: Some(release),
+            };
+            return false;
+        };
+        self.state = UpdateState::Installing {
+            release: release.clone(),
+        };
+        let task = cx.background_spawn(async move {
+            skimrow_update::install(&staged, &target)
+                .map(|()| target.app)
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(app) => cx.emit(UpdaterEvent::Installed(app)),
+                Err(message) => {
+                    this.say(format!("Update failed: {message}"), cx);
+                    this.state = UpdateState::Failed {
+                        message,
+                        release: Some(release),
+                    };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// Quitting installs a downloaded update too (as Zed does), so the next
+    /// start is the new version. A failure is dropped — the staged copy stays
+    /// in the cache, and the next start's check finds it and offers the
+    /// button again.
+    pub(super) fn install_on_quit(&mut self) {
+        let UpdateState::Ready { release, staged } = &self.state else {
+            return;
+        };
+        let Some(target) = install_target() else {
+            return;
+        };
+        match skimrow_update::install(staged, target) {
+            Ok(()) => {
+                self.state = UpdateState::Installing {
+                    release: release.clone(),
+                }
+            }
+            Err(e) => log(format!("installing the update on quit: {e:#}")),
+        }
+    }
+}
+
+/// Why this copy can't replace itself with `release`, if it can't.
+fn install_blocker(release: &Release) -> Option<String> {
+    if !crate::build_info::self_update_allowed() {
+        return Some("development builds don't update themselves".into());
+    }
+    if release.asset.is_none() {
+        return Some("no download for this platform".into());
+    }
+    let Some(target) = install_target() else {
+        return Some("can't tell where skimrow is installed".into());
+    };
+    if let Err(e) = target.check_writable() {
+        return Some(format!("{e:#}"));
+    }
+    if update_cache().is_none() {
+        return Some("no cache directory to download into".into());
+    }
+    None
+}
+
+/// The workspace's side: what the updater's buttons do to the rest of the app.
+impl Workspace {
+    /// The updater, its entity made and wired up (from `new`).
+    pub(super) fn new_updater(auto: bool, cx: &mut Context<Self>) -> Entity<Updater> {
+        let updater = cx.new(|_| Updater::new(auto));
+        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&updater, |this, _, event: &UpdaterEvent, cx| match event {
+            UpdaterEvent::Status(message) => {
+                this.status = message.clone();
+                cx.notify();
+            }
+            // Only Settings shows the progress.
+            UpdaterEvent::Progress => {
+                if this.is_modal(Modal::Settings) {
+                    cx.notify();
+                }
+            }
+            UpdaterEvent::Installed(app) => {
+                // The path found at startup: once replaced, the running
+                // binary's own path no longer names it (Linux).
+                cx.set_restart_path(app.clone());
+                cx.restart();
+            }
+        })
+        .detach();
+        updater
+    }
+
+    pub(super) fn update_state<'a>(&self, cx: &'a App) -> &'a UpdateState {
+        self.updater.read(cx).state()
+    }
+
+    pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.updater.update(cx, |u, cx| u.check(manual, cx));
     }
 
     /// What a restart would throw away, one line per tab.
@@ -377,10 +540,10 @@ impl Workspace {
             .collect()
     }
 
-    /// The title-bar button (and the palette's "Restart to update"): install
-    /// and relaunch — after asking, when that would lose work.
+    /// The title-bar button (and skimrow → Restart to Update): install and
+    /// relaunch — after asking, when that would lose work.
     pub(super) fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.update, UpdateState::Ready { .. }) {
+        if !matches!(self.update_state(cx), UpdateState::Ready { .. }) {
             self.status = "No update is downloaded yet".into();
             cx.notify();
             return;
@@ -393,85 +556,33 @@ impl Workspace {
         self.install_and_restart(window, cx);
     }
 
-    /// Save what the close paths save (geometry, tabs, scratch), swap the new
-    /// version in off the UI thread, then let gpui relaunch it.
+    /// Save what the close paths save (geometry, tabs, scratch), then have
+    /// the updater swap the new version in and relaunch it.
     pub(super) fn install_and_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let UpdateState::Ready { release, staged } = &self.update else {
+        if !matches!(self.update_state(cx), UpdateState::Ready { .. }) {
             return;
-        };
-        let (release, staged) = (release.clone(), staged.clone());
+        }
         self.close_modal(cx);
-        let Some(target) = install_target().cloned() else {
-            self.update = UpdateState::Failed {
-                message: "can't tell where skimrow is installed".into(),
-                release: Some(release),
-            };
-            cx.notify();
-            return;
-        };
         self.save_window_geometry(window);
         self.flush_session(cx);
         session::store::flush_scratch();
-        self.update = UpdateState::Installing {
-            release: release.clone(),
-        };
-        cx.notify();
-        let task = cx.background_spawn(async move {
-            skimrow_update::install(&staged, &target)
-                .map(|()| target.app)
-                .map_err(|e| format!("{e:#}"))
-        });
-        self.spawn_db(cx, task, move |this, result, cx| match result {
-            Ok(app) => {
-                // The path found at startup: once replaced, the running
-                // binary's own path no longer names it (Linux).
-                cx.set_restart_path(app);
-                cx.restart();
-            }
-            Err(message) => {
-                this.status = format!("Update failed: {message}");
-                this.update = UpdateState::Failed {
-                    message,
-                    release: Some(release),
-                };
-            }
-        });
+        self.updater.update(cx, |u, cx| u.install(cx));
     }
 
-    /// Quitting installs a downloaded update too (as Zed does), so the next
-    /// start is the new version. Called from every close path; a failure is
-    /// dropped — the staged copy stays in the cache, and the next start's check
-    /// finds it and offers the button again.
-    pub(super) fn install_on_quit(&mut self) {
-        let UpdateState::Ready { release, staged } = &self.update else {
-            return;
-        };
-        let Some(target) = install_target() else {
-            return;
-        };
-        match skimrow_update::install(staged, target) {
-            Ok(()) => {
-                self.update = UpdateState::Installing {
-                    release: release.clone(),
-                }
-            }
-            Err(e) => log(format!("installing the update on quit: {e:#}")),
-        }
+    /// Every close path: a downloaded update goes in (see the updater's).
+    pub(super) fn install_on_quit(&mut self, cx: &mut App) {
+        self.updater.update(cx, |u, _| u.install_on_quit());
     }
 
     /// Settings → check for updates automatically. Turning it on looks now.
     pub(super) fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.auto_update = on;
-        self.save_settings();
-        if on && crate::build_info::self_update_allowed() {
-            self.check_for_updates(false, cx);
-        }
-        cx.notify();
+        self.change_settings(cx, |s| s.auto_update = on);
+        self.updater.update(cx, |u, cx| u.set_auto(on, cx));
     }
 
     /// The release page (notes, manual download) of the release it knows about.
     pub(super) fn open_release_page(&mut self, cx: &mut Context<Self>) {
-        if let Some(page) = self.update.release().map(|r| r.page.clone()) {
+        if let Some(page) = self.update_state(cx).release().map(|r| r.page.clone()) {
             if !page.is_empty() {
                 cx.open_url(&page);
             }
@@ -506,17 +617,37 @@ mod tests {
         }
     }
 
+    /// Run `f` on the workspace's updater.
+    fn on_updater<R>(
+        ws: &Workspace,
+        cx: &mut App,
+        f: impl FnOnce(&mut Updater, &mut Context<Updater>) -> R,
+    ) -> R {
+        ws.updater.update(cx, f)
+    }
+
+    fn set_state(ws: &Workspace, state: UpdateState, cx: &mut App) {
+        on_updater(ws, cx, |u, _| u.state = state);
+    }
+
+    /// The workspace's status line, once the updater's events are in.
+    fn status(window: gpui::WindowHandle<Workspace>, cx: &mut TestAppContext) -> String {
+        cx.run_until_parked();
+        window.update(cx, |ws, _, _| ws.status.clone()).unwrap()
+    }
+
     #[gpui::test]
     fn an_older_or_equal_release_is_up_to_date(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, _w, cx| {
-                ws.update = UpdateState::Checking;
-                ws.on_update_checked(true, Ok(release("0.0.1")), cx);
-                assert!(matches!(ws.update, UpdateState::UpToDate));
-                assert!(ws.status.contains("up to date"), "{}", ws.status);
+                set_state(ws, UpdateState::Checking, cx);
+                on_updater(ws, cx, |u, cx| u.on_checked(true, Ok(release("0.0.1")), cx));
+                assert!(matches!(ws.update_state(cx), UpdateState::UpToDate));
             })
             .unwrap();
+        let status = status(window, cx);
+        assert!(status.contains("up to date"), "{status}");
     }
 
     #[gpui::test]
@@ -525,19 +656,21 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, _w, cx| {
-                ws.update = UpdateState::Checking;
-                ws.on_update_checked(false, Ok(release("999.0.0")), cx);
-                match &ws.update {
+                set_state(ws, UpdateState::Checking, cx);
+                on_updater(ws, cx, |u, cx| {
+                    u.on_checked(false, Ok(release("999.0.0")), cx)
+                });
+                match ws.update_state(cx) {
                     UpdateState::Manual { release, why } => {
                         assert_eq!(release.version.major, 999);
                         assert!(why.contains("development"), "{why}");
                     }
                     other => panic!("expected Manual, got {other:?}"),
                 }
-                // The automatic check reports nothing in the status line.
-                assert!(!ws.status.contains("999"));
             })
             .unwrap();
+        // The automatic check reports nothing in the status line.
+        assert!(!status(window, cx).contains("999"));
     }
 
     #[gpui::test]
@@ -545,16 +678,20 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, _w, cx| {
-                ws.update = UpdateState::Checking;
-                ws.on_update_checked(true, Err("offline".into()), cx);
-                assert!(matches!(ws.update, UpdateState::Failed { .. }));
-                assert!(ws.update.describe().contains("offline"));
-                assert!(ws.status.contains("offline"));
+                set_state(ws, UpdateState::Checking, cx);
+                on_updater(ws, cx, |u, cx| {
+                    u.on_checked(true, Err("offline".into()), cx)
+                });
+                assert!(matches!(ws.update_state(cx), UpdateState::Failed { .. }));
+                assert!(ws.update_state(cx).describe().contains("offline"));
                 // A late answer for a check nobody waits on is dropped.
-                ws.on_update_checked(true, Ok(release("999.0.0")), cx);
-                assert!(matches!(ws.update, UpdateState::Failed { .. }));
+                on_updater(ws, cx, |u, cx| {
+                    u.on_checked(true, Ok(release("999.0.0")), cx)
+                });
+                assert!(matches!(ws.update_state(cx), UpdateState::Failed { .. }));
             })
             .unwrap();
+        assert!(status(window, cx).contains("offline"));
     }
 
     #[gpui::test]
@@ -562,32 +699,39 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, _w, cx| {
-                ws.update = UpdateState::Downloading {
+                let downloading = UpdateState::Downloading {
                     release: release("1.2.3"),
                     done: Arc::new(AtomicU64::new(42)),
                 };
-                assert_eq!(ws.update.describe(), "Downloading 1.2.3 · 42%");
-                ws.on_update_downloaded(release("1.2.3"), false, Ok(staged("1.2.3")));
-                assert!(matches!(ws.update, UpdateState::Ready { .. }));
+                assert_eq!(downloading.describe(), "Downloading 1.2.3 · 42%");
+                set_state(ws, downloading, cx);
+                on_updater(ws, cx, |u, cx| {
+                    u.on_downloaded(release("1.2.3"), false, Ok(staged("1.2.3")), cx)
+                });
+                assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
                 // A manual check now just points at the button.
                 ws.check_for_updates(true, cx);
-                assert!(matches!(ws.update, UpdateState::Ready { .. }));
-                assert!(ws.status.contains("Restart to update"), "{}", ws.status);
+                assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
             })
             .unwrap();
+        let status = status(window, cx);
+        assert!(status.contains("Restart to update"), "{status}");
     }
 
     #[gpui::test]
     fn a_failed_download_keeps_the_release(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
-            .update(cx, |ws, _w, _cx| {
-                ws.update = UpdateState::Downloading {
+            .update(cx, |ws, _w, cx| {
+                let downloading = UpdateState::Downloading {
                     release: release("1.2.3"),
                     done: Arc::new(AtomicU64::new(0)),
                 };
-                ws.on_update_downloaded(release("1.2.3"), true, Err("disk full".into()));
-                match &ws.update {
+                set_state(ws, downloading, cx);
+                on_updater(ws, cx, |u, cx| {
+                    u.on_downloaded(release("1.2.3"), true, Err("disk full".into()), cx)
+                });
+                match ws.update_state(cx) {
                     UpdateState::Failed { release, message } => {
                         assert_eq!(message, "disk full");
                         assert!(release.is_some(), "the page stays reachable");
@@ -605,17 +749,18 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 ws.tab_mut(id, cx).unwrap().in_transaction = true;
-                ws.update = UpdateState::Ready {
+                let ready = UpdateState::Ready {
                     release: release("1.2.3"),
                     staged: staged("1.2.3"),
                 };
+                set_state(ws, ready, cx);
                 let lost = ws.unsaved_work(cx);
                 assert_eq!(lost.len(), 1);
                 assert!(lost[0].contains("open transaction"), "{lost:?}");
                 ws.request_update_restart(window, cx);
                 assert!(ws.is_modal(Modal::ConfirmRestart));
                 // Nothing was installed or restarted: still ready.
-                assert!(matches!(ws.update, UpdateState::Ready { .. }));
+                assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
             })
             .unwrap();
     }
@@ -627,14 +772,15 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
-                ws.update = UpdateState::Ready {
+                let ready = UpdateState::Ready {
                     release: release("1.2.3"),
                     staged: staged("1.2.3"),
                 };
-                ws.install_on_quit();
-                assert!(matches!(ws.update, UpdateState::Ready { .. }));
+                set_state(ws, ready, cx);
+                ws.install_on_quit(cx);
+                assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
                 ws.request_update_restart(window, cx);
-                assert!(matches!(ws.update, UpdateState::Failed { .. }));
+                assert!(matches!(ws.update_state(cx), UpdateState::Failed { .. }));
             })
             .unwrap();
     }
@@ -659,9 +805,10 @@ mod tests {
                 assert!(ws.settings.auto_update);
                 ws.set_auto_update(false, cx);
                 assert!(!ws.settings.auto_update);
+                assert!(!ws.updater.read(cx).auto);
                 ws.set_auto_update(true, cx);
-                assert!(ws.settings.auto_update);
-                assert!(matches!(ws.update, UpdateState::Idle));
+                assert!(ws.settings.auto_update && ws.updater.read(cx).auto);
+                assert!(matches!(ws.update_state(cx), UpdateState::Idle));
             })
             .unwrap();
     }

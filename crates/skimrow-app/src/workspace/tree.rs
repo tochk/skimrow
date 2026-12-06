@@ -1,15 +1,23 @@
-//! Schema-tree sidebar: model types, the pure build/sync functions, and the
-//! `Workspace` methods that load schema data and sync it into the tree widget.
+//! The sidebar's schema tree, an entity of its own (`SchemaTree`): the loaded
+//! model, the widget's state, the loads (lazy, per schema / table) and the
+//! keyboard moves. It tells the workspace what happened through `TreeEvent`;
+//! the workspace opens the tabs its rows ask for. Plus the pure build / sync
+//! functions.
 
 use super::*;
-use gpui::{Bounds, FocusHandle, Pixels, Point};
-use gpui_component::menu::PopupMenu;
+use gpui::{Bounds, FocusHandle, Pixels};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// All sidebar schema-tree state: the loaded model, the widget's retained
-/// items/state, expansion, filter, and lazy-load bookkeeping.
+/// All sidebar schema-tree state: the connection it shows, the loaded model,
+/// the widget's retained items/state, expansion, filter, and lazy-load
+/// bookkeeping.
 pub(super) struct SchemaTree {
+    db: DbHandle,
+    /// The connection it shows (`None`: not connected), and its database's
+    /// name (the root row).
+    pub(super) conn: Option<ConnId>,
+    pub(super) dbname: Option<String>,
     /// Loaded schema nodes (the model).
     pub(super) schemas: Vec<SchemaNode>,
     pub(super) state: Entity<TreeState>,
@@ -43,29 +51,41 @@ pub(super) struct SchemaTree {
     /// Where the selected row was last painted — the anchor for the keyboard-
     /// opened context menu.
     pub(super) sel_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The keyboard-opened context menu and its position, while it is showing.
-    pub(super) menu: Option<(Entity<PopupMenu>, Point<Pixels>)>,
 }
 
+/// What the tree tells the workspace.
+pub(super) enum TreeEvent {
+    /// A line for the status bar ("3 schema(s)", a failed load).
+    Status(String),
+    /// The schema list is in (or failed): the first after a connect ends the
+    /// connect's loader.
+    SchemasLoaded { ok: bool },
+}
+
+impl gpui::EventEmitter<TreeEvent> for SchemaTree {}
+
 impl SchemaTree {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(db: DbHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|cx| TreeState::new(cx));
         // Fires on every widget-side select/toggle (they all notify).
-        cx.observe(&state, Workspace::on_tree_notify).detach();
+        cx.observe(&state, Self::on_state_notify).detach();
 
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
         cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let v = input.read(cx).value().trim().to_string();
-                if v != this.tree.filter {
-                    this.tree.filter = v;
-                    this.sync_tree(cx);
+                if v != this.filter {
+                    this.filter = v;
+                    this.sync(cx);
                 }
             }
         })
         .detach();
 
         Self {
+            db,
+            conn: None,
+            dbname: None,
             schemas: Vec::new(),
             state,
             items: Vec::new(),
@@ -81,12 +101,20 @@ impl SchemaTree {
             pending_clear_filter: false,
             focus: cx.focus_handle().tab_stop(true),
             sel_bounds: Rc::default(),
-            menu: None,
         }
     }
 
+    /// Show connection `conn` (its database `dbname`) from now on — its
+    /// schemas are loaded next (`load_schemas`).
+    pub(super) fn connected(&mut self, conn: ConnId, dbname: String) {
+        self.conn = Some(conn);
+        self.dbname = Some(dbname);
+    }
+
     /// Drop all tree state (connection switch — the old schemas are invalid).
-    pub(super) fn reset(&mut self, cx: &mut Context<Workspace>) {
+    pub(super) fn reset(&mut self, cx: &mut Context<Self>) {
+        self.conn = None;
+        self.dbname = None;
         self.schemas.clear();
         self.items.clear();
         self.meta.clear();
@@ -98,7 +126,6 @@ impl SchemaTree {
         self.schemas_loading = false;
         self.filter.clear();
         self.pending_clear_filter = true;
-        self.menu = None;
         self.state
             .update(cx, |ts, cx| ts.set_items(Vec::<TreeItem>::new(), cx));
     }
@@ -553,18 +580,18 @@ pub(super) fn sync_expansion(
     changed
 }
 
-impl Workspace {
+impl SchemaTree {
     /// (Re)load the schema list — after a connect, or Refresh (which also
     /// retries every load that failed). One at a time.
     pub(super) fn load_schemas(&mut self, cx: &mut Context<Self>) {
         let Some(conn) = self.conn else { return };
-        if self.tree.schemas_loading {
+        if self.schemas_loading {
             return;
         }
-        self.tree.schemas_loading = true;
-        self.tree.failed.clear();
+        self.schemas_loading = true;
+        self.failed.clear();
         let db = self.db.clone();
-        self.spawn_db(
+        self.spawn_load(
             cx,
             async move { db.schemas(conn).await },
             move |this, result, cx| {
@@ -572,14 +599,11 @@ impl Workspace {
                 if this.conn != Some(conn) {
                     return;
                 }
-                this.tree.schemas_loading = false;
-                // The first list after a connect ends the sidebar's loader.
-                if this.connecting.as_ref().is_some_and(|c| c.connected()) {
-                    this.connecting = None;
-                }
+                this.schemas_loading = false;
+                let ok = result.is_ok();
                 match result {
                     Ok(schemas) => {
-                        this.tree.schemas = schemas
+                        this.schemas = schemas
                             .into_iter()
                             .map(|s| SchemaNode {
                                 name: s.name,
@@ -587,59 +611,60 @@ impl Workspace {
                                 objects: None,
                             })
                             .collect();
-                        log(format!("schemas loaded: {}", this.tree.schemas.len()));
-                        this.status = format!("{} schema(s)", this.tree.schemas.len());
-                        if std::env::var_os("SKIMROW_SELFTEST").is_some() {
-                            this.selftest(cx);
-                        }
+                        log(format!("schemas loaded: {}", this.schemas.len()));
+                        cx.emit(TreeEvent::Status(format!(
+                            "{} schema(s)",
+                            this.schemas.len()
+                        )));
                     }
                     Err(e) => {
-                        this.status = format!("Failed to load schemas: {e}");
-                        this.tree.failed.insert("db".into(), e.to_string());
+                        cx.emit(TreeEvent::Status(format!("Failed to load schemas: {e}")));
+                        this.failed.insert("db".into(), e.to_string());
                     }
                 }
+                cx.emit(TreeEvent::SchemasLoaded { ok });
                 // Expansion is kept across a refresh (relations of
-                // still-expanded schemas re-fetch via `sync_tree`).
-                this.tree.expanded.insert("db".into());
-                this.sync_tree(cx);
+                // still-expanded schemas re-fetch via `sync`).
+                this.expanded.insert("db".into());
+                this.sync(cx);
             },
         );
         cx.notify();
     }
 
     /// An error row's click / Enter: run its load again.
-    pub(super) fn retry_tree_load(&mut self, load: TreeLoad, cx: &mut Context<Self>) {
-        self.tree.failed.remove(&load.node());
+    pub(super) fn retry(&mut self, load: TreeLoad, cx: &mut Context<Self>) {
+        self.failed.remove(&load.node());
         match load {
             TreeLoad::Schemas => self.load_schemas(cx),
             TreeLoad::Relations { schema } => self.load_relations(schema, cx),
-            TreeLoad::Detail { schema, table } => self.load_relation_detail(schema, table, cx),
+            TreeLoad::Detail { schema, table } => self.load_detail(schema, table, cx),
         }
-        self.sync_tree(cx);
+        self.sync(cx);
     }
 
-    /// Rebuild the widget's items from the model + `expanded_ids`, kick lazy
+    /// Rebuild the widget's items from the model + `expanded`, kick lazy
     /// loads for anything expanded-but-unloaded, and restore selection (or a
     /// pending reveal) across the `set_items` selection wipe. The single sink
     /// for every tree change: data arrival, filter edits, refresh, reveal.
-    pub(super) fn sync_tree(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync(&mut self, cx: &mut Context<Self>) {
         self.ensure_loads(cx);
-        let (items, meta) = self.build_tree_items();
-        self.tree.meta = meta;
-        self.tree.items = items;
+        let (items, meta) = self.build_items();
+        self.meta = meta;
+        self.items = items;
         let mut reveal = false;
-        let sel_id = match &self.tree.pending_reveal {
+        let sel_id = match &self.pending_reveal {
             // Consume the reveal only once its node is actually visible
             // (schema loaded + expanded); until then keep the last selection.
-            Some(rid) if flat_index_of(&self.tree.items, rid).is_some() => {
+            Some(rid) if flat_index_of(&self.items, rid).is_some() => {
                 reveal = true;
-                self.tree.pending_reveal.take()
+                self.pending_reveal.take()
             }
-            _ => self.tree.sel.clone(),
+            _ => self.sel.clone(),
         };
-        let sel_ix = sel_id.and_then(|id| flat_index_of(&self.tree.items, &id));
-        let items = self.tree.items.clone();
-        self.tree.state.update(cx, |ts, cx| {
+        let sel_ix = sel_id.and_then(|id| flat_index_of(&self.items, &id));
+        let items = self.items.clone();
+        self.state.update(cx, |ts, cx| {
             ts.set_items(items, cx);
             ts.set_selected_index(sel_ix, cx);
             if reveal {
@@ -651,18 +676,14 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn build_tree_items(&self) -> (Vec<TreeItem>, NodeMetaMap) {
-        let dbname = self
-            .cfg
-            .as_ref()
-            .filter(|_| self.conn.is_some())
-            .map(|c| c.dbname.as_str());
+    pub(super) fn build_items(&self) -> (Vec<TreeItem>, NodeMetaMap) {
+        let dbname = self.dbname.as_deref().filter(|_| self.conn.is_some());
         build_tree(
             dbname,
-            &self.tree.schemas,
-            &self.tree.expanded,
-            &self.tree.failed,
-            &self.tree.filter,
+            &self.schemas,
+            &self.expanded,
+            &self.failed,
+            &self.filter,
         )
     }
 
@@ -670,15 +691,15 @@ impl Workspace {
     /// already in flight. While filtering, all schemas count as expanded so
     /// the search is global.
     pub(super) fn ensure_loads(&mut self, cx: &mut Context<Self>) {
-        let filtering = !self.tree.filter.trim().is_empty();
+        let filtering = !self.filter.trim().is_empty();
         let mut schemas = Vec::new();
         let mut rels = Vec::new();
-        for node in &self.tree.schemas {
+        for node in &self.schemas {
             let sid = node_id(&["sch", &node.name]);
             let Some(relations) = &node.relations else {
-                if (filtering || self.tree.expanded.contains(&sid))
-                    && !self.tree.loads.contains(&sid)
-                    && !self.tree.failed.contains_key(&sid)
+                if (filtering || self.expanded.contains(&sid))
+                    && !self.loads.contains(&sid)
+                    && !self.failed.contains_key(&sid)
                 {
                     schemas.push(node.name.clone());
                 }
@@ -689,9 +710,9 @@ impl Workspace {
                     continue;
                 }
                 let rid = node_id(&["rel", &node.name, &rel.name]);
-                if self.tree.expanded.contains(&rid)
-                    && !self.tree.loads.contains(&rid)
-                    && !self.tree.failed.contains_key(&rid)
+                if self.expanded.contains(&rid)
+                    && !self.loads.contains(&rid)
+                    && !self.failed.contains_key(&rid)
                 {
                     rels.push((node.name.clone(), rel.name.clone()));
                 }
@@ -701,7 +722,7 @@ impl Workspace {
             self.load_relations(schema, cx);
         }
         for (schema, table) in rels {
-            self.load_relation_detail(schema, table, cx);
+            self.load_detail(schema, table, cx);
         }
     }
 
@@ -710,25 +731,260 @@ impl Workspace {
     /// for newly expanded unloaded nodes. Never calls `set_items` — the
     /// widget already shows the toggle via the shared item state, so there is
     /// no rebuild here (and thus no notify loop).
-    pub(super) fn on_tree_notify(&mut self, state: Entity<TreeState>, cx: &mut Context<Self>) {
-        self.tree.sel = state.read(cx).selected_entry().map(|e| e.item().id.clone());
-        let filtering = !self.tree.filter.trim().is_empty();
-        if sync_expansion(&self.tree.items, filtering, &mut self.tree.expanded) {
+    fn on_state_notify(&mut self, state: Entity<TreeState>, cx: &mut Context<Self>) {
+        self.sel = state.read(cx).selected_entry().map(|e| e.item().id.clone());
+        let filtering = !self.filter.trim().is_empty();
+        if sync_expansion(&self.items, filtering, &mut self.expanded) {
             self.ensure_loads(cx);
         }
     }
 
     /// Select + scroll the sidebar to `schema.table`, expanding ancestors and
     /// loading the schema's relations first if needed.
-    pub(super) fn reveal_relation(&mut self, schema: &str, table: &str, cx: &mut Context<Self>) {
+    pub(super) fn reveal(&mut self, schema: &str, table: &str, cx: &mut Context<Self>) {
         if self.conn.is_none() {
             return;
         }
-        self.tree.expanded.insert("db".into());
-        self.tree.expanded.insert(node_id(&["sch", schema]));
-        self.tree.expanded.insert(node_id(&["tbls", schema]));
-        self.tree.pending_reveal = Some(node_id(&["rel", schema, table]));
-        self.sync_tree(cx);
+        self.expanded.insert("db".into());
+        self.expanded.insert(node_id(&["sch", schema]));
+        self.expanded.insert(node_id(&["tbls", schema]));
+        self.pending_reveal = Some(node_id(&["rel", schema, table]));
+        self.sync(cx);
+    }
+
+    pub(super) fn load_relations(&mut self, schema: String, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn else { return };
+        let sid = node_id(&["sch", &schema]);
+        if !self.loads.insert(sid.clone()) {
+            return; // already in flight
+        }
+        // An explicit load (a schema's Refresh) is a retry too.
+        self.failed.remove(&sid);
+        let db = self.db.clone();
+        let sch = schema.clone();
+        let fut = async move {
+            let rels = db.relations(conn, sch.clone()).await;
+            let objects = db.schema_objects(conn, sch).await;
+            (rels, objects)
+        };
+        self.spawn_load(cx, fut, move |this, (rels, objects), cx| {
+            if this.conn != Some(conn) {
+                return;
+            }
+            this.loads.remove(&sid);
+            match rels {
+                Ok(rels) => {
+                    // Look the node up by name: the tree may have been
+                    // reloaded/reordered while the query ran.
+                    if let Some(node) = this.schemas.iter_mut().find(|n| n.name == schema) {
+                        node.relations = Some(
+                            rels.into_iter()
+                                .map(|r| RelNode {
+                                    name: r.name,
+                                    kind: r.kind,
+                                    detail: None,
+                                })
+                                .collect(),
+                        );
+                        node.objects = objects.ok();
+                    }
+                    // TABLES starts open (the primary content);
+                    // SEQUENCES/FUNCTIONS start folded.
+                    this.expanded.insert(node_id(&["tbls", &schema]));
+                }
+                Err(e) => {
+                    cx.emit(TreeEvent::Status(format!("Failed to load relations: {e}")));
+                    // An error row instead of "loading…" — and no reload until
+                    // asked (`ensure_loads` would otherwise retry at once, forever).
+                    this.failed.insert(sid, e.to_string());
+                }
+            }
+            this.sync(cx);
+        });
+    }
+
+    pub(super) fn load_detail(&mut self, schema: String, table: String, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn else { return };
+        let rid = node_id(&["rel", &schema, &table]);
+        if !self.loads.insert(rid.clone()) {
+            return; // already in flight
+        }
+        self.failed.remove(&rid);
+        let db = self.db.clone();
+        let (sch, tbl) = (schema.clone(), table.clone());
+        let fut = async move { db.relation_detail(conn, sch, tbl).await };
+        self.spawn_load(cx, fut, move |this, result, cx| {
+            if this.conn != Some(conn) {
+                return;
+            }
+            this.loads.remove(&rid);
+            match result {
+                Ok(detail) => {
+                    // Groups start folded; the user expands the one they need.
+                    if let Some(node) = this
+                        .schemas
+                        .iter_mut()
+                        .find(|n| n.name == schema)
+                        .and_then(|s| s.relations.as_mut())
+                        .and_then(|r| r.iter_mut().find(|r| r.name == table))
+                    {
+                        node.detail = Some(detail);
+                    }
+                }
+                Err(e) => {
+                    cx.emit(TreeEvent::Status(format!(
+                        "Failed to load relation detail: {e}"
+                    )));
+                    this.failed.insert(rid, e.to_string());
+                }
+            }
+            this.sync(cx);
+        });
+    }
+
+    /// Run `fut`, then apply its output to the tree (the async-result helper
+    /// of its loads; each checks the connection is still the one it was for).
+    fn spawn_load<T: 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        fut: impl std::future::Future<Output = T> + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let out = fut.await;
+            this.update(cx, |this, cx| {
+                apply(this, out, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What the selected row stands for.
+    pub(super) fn selected_meta(&self, cx: &App) -> Option<NodeMeta> {
+        let entry = self.state.read(cx).selected_entry()?;
+        self.meta.get(&entry.item().id).cloned()
+    }
+
+    // ---- keyboard --------------------------------------------------------
+
+    /// Select row `ix`, scrolled into view.
+    pub(super) fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.state.update(cx, |ts, cx| {
+            // Same strategies as the widget's own arrows: reveal at the edge the
+            // selection is travelling toward.
+            let strategy = if ts.selected_index().is_some_and(|old| ix < old) {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Bottom
+            };
+            ts.set_selected_index(Some(ix), cx);
+            ts.scroll_to_item(ix, strategy);
+        });
+    }
+
+    pub(super) fn step(&mut self, m: TreeMove, cx: &mut Context<Self>) {
+        let len = flatten(&self.items).len();
+        let cur = self.state.read(cx).selected_index();
+        if let Some(ix) = tree_step(cur, len, m) {
+            self.select(ix, cx);
+        }
+    }
+
+    /// Left: collapse the selected node, or step out to its parent. Right:
+    /// expand it, or step into its first child.
+    pub(super) fn expand(&mut self, expand: bool, cx: &mut Context<Self>) {
+        let nodes = flatten(&self.items);
+        let Some(ix) = self.state.read(cx).selected_index() else {
+            return;
+        };
+        let Some(node) = nodes.get(ix) else {
+            return;
+        };
+        if node.folder && node.expanded != expand {
+            // While filtering, db/schema expansion is forced by the filter and
+            // isn't ours to record (see `sync_expansion`).
+            let filtering = !self.filter.trim().is_empty();
+            let id = node.id.clone();
+            if filtering && (id.as_ref() == "db" || id.as_ref().starts_with(SCH_PREFIX)) {
+                return;
+            }
+            if expand {
+                self.expanded.insert(id.clone());
+            } else {
+                self.expanded.remove(&id);
+            }
+            // `sync` restores the selection from this across its rebuild.
+            self.sel = Some(id);
+            self.sync(cx);
+        } else if expand {
+            if node.folder && ix + 1 < nodes.len() {
+                self.select(ix + 1, cx);
+            }
+        } else if let Some(parent) = parent_index(&nodes, ix) {
+            self.select(parent, cx);
+        }
+    }
+
+    /// Drop the filter (Esc in the tree). False = there was none.
+    pub(super) fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.filter.is_empty() {
+            return false;
+        }
+        self.filter.clear();
+        self.filter_input
+            .update(cx, |i, cx| i.replace_all("", window, cx));
+        self.sync(cx);
+        true
+    }
+}
+
+/// The workspace's side: the tree's entity wired up, and what its rows open.
+impl Workspace {
+    pub(super) fn new_schema_tree(
+        db: DbHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SchemaTree> {
+        let tree = cx.new(|cx| SchemaTree::new(db, window, cx));
+        cx.observe(&tree, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| {
+            match event {
+                TreeEvent::Status(message) => this.status = message.clone(),
+                TreeEvent::SchemasLoaded { ok } => {
+                    // The first list after a connect ends the sidebar's loader.
+                    this.connection.update(cx, |c, cx| c.schemas_in(cx));
+                    if *ok && std::env::var_os("SKIMROW_SELFTEST").is_some() {
+                        this.selftest(cx);
+                    }
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        tree
+    }
+
+    /// (Re)load the schema list — after a connect, or Refresh (which also
+    /// retries every load that failed).
+    pub(super) fn load_schemas(&mut self, cx: &mut Context<Self>) {
+        self.tree.update(cx, |t, cx| t.load_schemas(cx));
+    }
+
+    /// An error row's click / Enter: run its load again.
+    pub(super) fn retry_tree_load(&mut self, load: TreeLoad, cx: &mut Context<Self>) {
+        self.tree.update(cx, |t, cx| t.retry(load, cx));
+    }
+
+    /// Select + scroll the sidebar to `schema.table` (see `SchemaTree::reveal`).
+    pub(super) fn reveal_relation(&mut self, schema: &str, table: &str, cx: &mut Context<Self>) {
+        self.tree.update(cx, |t, cx| t.reveal(schema, table, cx));
+    }
+
+    /// A schema's Refresh: its relations again.
+    pub(super) fn load_relations(&mut self, schema: String, cx: &mut Context<Self>) {
+        self.tree.update(cx, |t, cx| t.load_relations(schema, cx));
     }
 
     /// A click on a relation's name: open it, the way Zed's project panel opens
@@ -750,7 +1006,7 @@ impl Workspace {
             return;
         }
         self.open_table_tab(schema, table, window, cx);
-        self.tree.focus.focus(window, cx);
+        self.tree.read(cx).focus.clone().focus(window, cx);
     }
 
     /// Enter on the tree: open the selected relation in a tab and hand the
@@ -760,16 +1016,7 @@ impl Workspace {
         if self.sidebar == SidebarView::Files {
             return self.open_selected_file(window, cx);
         }
-        let Some(id) = self
-            .tree
-            .state
-            .read(cx)
-            .selected_entry()
-            .map(|e| e.item().id.clone())
-        else {
-            return;
-        };
-        let (schema, name) = match self.tree.meta.get(&id).cloned() {
+        let (schema, name) = match self.tree.read(cx).selected_meta(cx) {
             Some(NodeMeta::Rel { schema, name, .. }) => (schema, name),
             Some(NodeMeta::Failed { retry, .. }) => return self.retry_tree_load(retry, cx),
             _ => return,
@@ -787,100 +1034,6 @@ impl Workspace {
             self.set_cursor(id, 0, 0, cx);
         }
         self.pending_grid_focus = true;
-    }
-
-    pub(super) fn load_relations(&mut self, schema: String, cx: &mut Context<Self>) {
-        let Some(conn) = self.conn else { return };
-        let sid = node_id(&["sch", &schema]);
-        if !self.tree.loads.insert(sid.clone()) {
-            return; // already in flight
-        }
-        // An explicit load (a schema's Refresh) is a retry too.
-        self.tree.failed.remove(&sid);
-        let db = self.db.clone();
-        let sch = schema.clone();
-        let fut = async move {
-            let rels = db.relations(conn, sch.clone()).await;
-            let objects = db.schema_objects(conn, sch).await;
-            (rels, objects)
-        };
-        self.spawn_db(cx, fut, move |this, (rels, objects), cx| {
-            if this.conn != Some(conn) {
-                return;
-            }
-            this.tree.loads.remove(&sid);
-            match rels {
-                Ok(rels) => {
-                    // Look the node up by name: the tree may have been
-                    // reloaded/reordered while the query ran.
-                    if let Some(node) = this.tree.schemas.iter_mut().find(|n| n.name == schema) {
-                        node.relations = Some(
-                            rels.into_iter()
-                                .map(|r| RelNode {
-                                    name: r.name,
-                                    kind: r.kind,
-                                    detail: None,
-                                })
-                                .collect(),
-                        );
-                        node.objects = objects.ok();
-                    }
-                    // TABLES starts open (the primary content);
-                    // SEQUENCES/FUNCTIONS start folded.
-                    this.tree.expanded.insert(node_id(&["tbls", &schema]));
-                }
-                Err(e) => {
-                    this.status = format!("Failed to load relations: {e}");
-                    // An error row instead of "loading…" — and no reload until
-                    // asked (`ensure_loads` would otherwise retry at once, forever).
-                    this.tree.failed.insert(sid, e.to_string());
-                }
-            }
-            this.sync_tree(cx);
-        });
-    }
-
-    pub(super) fn load_relation_detail(
-        &mut self,
-        schema: String,
-        table: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(conn) = self.conn else { return };
-        let rid = node_id(&["rel", &schema, &table]);
-        if !self.tree.loads.insert(rid.clone()) {
-            return; // already in flight
-        }
-        self.tree.failed.remove(&rid);
-        let db = self.db.clone();
-        let (sch, tbl) = (schema.clone(), table.clone());
-        let fut = async move { db.relation_detail(conn, sch, tbl).await };
-        self.spawn_db(cx, fut, move |this, result, cx| {
-            if this.conn != Some(conn) {
-                return;
-            }
-            this.tree.loads.remove(&rid);
-            match result {
-                Ok(detail) => {
-                    // Groups start folded; the user expands the one they need.
-                    if let Some(node) = this
-                        .tree
-                        .schemas
-                        .iter_mut()
-                        .find(|n| n.name == schema)
-                        .and_then(|s| s.relations.as_mut())
-                        .and_then(|r| r.iter_mut().find(|r| r.name == table))
-                    {
-                        node.detail = Some(detail);
-                    }
-                }
-                Err(e) => {
-                    this.status = format!("Failed to load relation detail: {e}");
-                    this.tree.failed.insert(rid, e.to_string());
-                }
-            }
-            this.sync_tree(cx);
-        });
     }
 }
 
@@ -1028,22 +1181,29 @@ mod tests {
         assert!(!expanded.contains(&SharedString::from("db")));
     }
 
+    /// The tree as connected to `dbname`, holding `schemas` (no real DB).
+    fn fake_tree(ws: &Workspace, schemas: Vec<SchemaNode>, cx: &mut App) {
+        ws.tree.update(cx, |t, _| {
+            t.connected(1, "skimrow".into());
+            t.schemas = schemas;
+        });
+    }
+
     #[gpui::test]
     fn opening_table_reveals_tree_node(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
-                // Fake a connected state with loaded relations (no real DB).
-                ws.conn = Some(1);
-                ws.cfg = Some(ConnectionConfig::new("dev", "h", "skimrow", "u"));
-                ws.tree.schemas = sample_tree();
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
+                fake_tree(ws, sample_tree(), cx);
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                assert!(ws.tree.expanded.contains(&SharedString::from("db")));
-                assert!(ws.tree.expanded.contains(&node_id(&["sch", "public"])));
-                assert!(ws.tree.pending_reveal.is_none(), "reveal consumed");
+                let tree = ws.tree.read(cx);
+                assert!(tree.expanded.contains(&SharedString::from("db")));
+                assert!(tree.expanded.contains(&node_id(&["sch", "public"])));
+                assert!(tree.pending_reveal.is_none(), "reveal consumed");
                 let rel = node_id(&["rel", "public", "users"]);
-                let ix = flat_index_of(&ws.tree.items, &rel).expect("node visible");
-                assert_eq!(ws.tree.state.read(cx).selected_index(), Some(ix));
+                let ix = flat_index_of(&tree.items, &rel).expect("node visible");
+                assert_eq!(tree.state.read(cx).selected_index(), Some(ix));
             })
             .unwrap();
     }
@@ -1053,32 +1213,31 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, _w, cx| {
-                ws.conn = Some(1);
-                ws.cfg = Some(ConnectionConfig::new("dev", "h", "skimrow", "u"));
-                ws.tree.schemas = vec![SchemaNode {
+                let public = SchemaNode {
                     name: "public".into(),
                     relations: None,
                     objects: None,
-                }];
-                ws.tree.expanded.insert("db".into());
-                ws.sync_tree(cx);
-                assert!(
-                    ws.tree.loads.is_empty(),
-                    "collapsed schema: nothing to load"
-                );
-                // Simulate the widget expanding the schema row through the
-                // shared item state + its notify.
-                let sch = &ws.tree.items[0].children[0];
-                assert!(sch.is_folder(), "loading placeholder keeps it expandable");
-                sch.clone().expanded(true);
-                ws.tree.state.update(cx, |_, cx| cx.notify());
+                };
+                fake_tree(ws, vec![public], cx);
+                ws.tree.update(cx, |t, cx| {
+                    t.expanded.insert("db".into());
+                    t.sync(cx);
+                    assert!(t.loads.is_empty(), "collapsed schema: nothing to load");
+                    // Simulate the widget expanding the schema row through the
+                    // shared item state + its notify.
+                    let sch = &t.items[0].children[0];
+                    assert!(sch.is_folder(), "loading placeholder keeps it expandable");
+                    sch.clone().expanded(true);
+                    t.state.update(cx, |_, cx| cx.notify());
+                });
             })
             .unwrap();
         // The observer runs when the first update's effects flush.
         window
-            .update(cx, |ws, _w, _cx| {
-                assert!(ws.tree.expanded.contains(&node_id(&["sch", "public"])));
-                assert!(ws.tree.loads.contains(&node_id(&["sch", "public"])));
+            .update(cx, |ws, _w, cx| {
+                let tree = ws.tree.read(cx);
+                assert!(tree.expanded.contains(&node_id(&["sch", "public"])));
+                assert!(tree.loads.contains(&node_id(&["sch", "public"])));
             })
             .unwrap();
     }
@@ -1092,17 +1251,18 @@ mod tests {
         let sid = node_id(&["sch", "public"]);
         window
             .update(cx, |ws, _w, cx| {
-                ws.conn = Some(1);
-                ws.cfg = Some(ConnectionConfig::new("t", "h", "db", "u"));
-                ws.tree.schemas = vec![SchemaNode {
+                let public = SchemaNode {
                     name: "public".into(),
                     relations: None,
                     objects: None,
-                }];
-                ws.tree.expanded.insert("db".into());
-                ws.tree.expanded.insert(sid.clone());
-                ws.sync_tree(cx);
-                assert!(ws.tree.loads.contains(&sid));
+                };
+                fake_tree(ws, vec![public], cx);
+                ws.tree.update(cx, |t, cx| {
+                    t.expanded.insert("db".into());
+                    t.expanded.insert(sid.clone());
+                    t.sync(cx);
+                    assert!(t.loads.contains(&sid));
+                });
             })
             .unwrap();
         // Relations, then (whatever they did) the schema's other objects.
@@ -1117,27 +1277,25 @@ mod tests {
         assert_eq!(unserved.pending_jobs(), 0, "loaded again by itself");
         window
             .update(cx, |ws, _w, cx| {
-                assert_eq!(
-                    ws.tree.failed.get(&sid).map(String::as_str),
-                    Some("query failed: boom")
-                );
-                assert!(!ws.tree.loads.contains(&sid));
-                let fail = SharedString::from(format!("fail\u{1}{sid}"));
-                assert!(matches!(
-                    ws.tree.meta.get(&fail),
-                    Some(NodeMeta::Failed { .. })
-                ));
-                // Another sync (a filter keystroke, a toggle) doesn't retry…
-                ws.sync_tree(cx);
-                assert!(!ws.tree.loads.contains(&sid));
+                ws.tree.update(cx, |t, cx| {
+                    assert_eq!(
+                        t.failed.get(&sid).map(String::as_str),
+                        Some("query failed: boom")
+                    );
+                    assert!(!t.loads.contains(&sid));
+                    let fail = SharedString::from(format!("fail\u{1}{sid}"));
+                    assert!(matches!(t.meta.get(&fail), Some(NodeMeta::Failed { .. })));
+                    // Another sync (a filter keystroke, a toggle) doesn't retry…
+                    t.sync(cx);
+                    assert!(!t.loads.contains(&sid));
+                });
                 // …the error row does.
-                ws.retry_tree_load(
-                    TreeLoad::Relations {
-                        schema: "public".into(),
-                    },
-                    cx,
-                );
-                assert!(ws.tree.loads.contains(&sid) && ws.tree.failed.is_empty());
+                let retry = TreeLoad::Relations {
+                    schema: "public".into(),
+                };
+                ws.retry_tree_load(retry, cx);
+                let tree = ws.tree.read(cx);
+                assert!(tree.loads.contains(&sid) && tree.failed.is_empty());
             })
             .unwrap();
         cx.run_until_parked();

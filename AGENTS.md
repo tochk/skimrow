@@ -25,18 +25,29 @@ crates/
                scratch per connection (tabs.rs), OS-keychain passwords (secret.rs).
   skimrow-update/  self-update, no gpui: GitHub latest-release lookup, download +
                sha256 check, unpack, swap-in install (docs/dev/build-and-release.md).
-  skimrow-app/     gpui app (bin `skimrow`): workspace/ (the UI — ONE `Workspace` gpui
-               entity, split by concern into child modules; each file holds an
-               `impl Workspace` block + its own tests):
-                 mod.rs     struct def + new(), actions!, palette/terminal/
-                            selftest, settings + geometry saving, and `spawn_db`
-                            (the one async-result helper every DB call goes through)
-                 conn.rs    connect/switch/save + `ConnForm` (add-form inputs)
+  skimrow-app/     gpui app (bin `skimrow`): workspace/ (the UI). `Workspace` is the
+               window's root entity; its parts are entities of their own, each
+               owning its state and reporting through events (see "Parts are
+               entities" below). One file per concern, each with its tests:
+                 mod.rs     struct def + new(), actions!, selftest, geometry
+                            saving, and `spawn_db` (the one async-result helper
+                            every tab's DB call goes through)
+                 connection.rs the connection (entity): connect, its loader,
+                            typed passwords, the `sqls` server
+                 conn.rs    the connection form (`ConnForm`), switch / save /
+                            disconnect, the host-key question
+                 tree.rs    the schema tree (entity `SchemaTree`): model, loads,
+                            keys; pure build/sync fns
+                 files.rs   the Files view's tree (entity `FileTree`), the folder,
+                            the watcher, File tabs, the unsaved-changes question
+                 bottom.rs  the bottom panel: query log | messages | the terminal
+                            (entity `TerminalPanel`)
+                 update.rs  the updater (entity `Updater`: check, download,
+                            install) + restart / quit-time install
                  tabs.rs    tab accessors/lifecycle + table_query/apply_where
-                 tree.rs    schema sidebar: `SchemaTree`, model types, pure
-                            build/sync fns, loaders
-                 files.rs   the sidebar's Files view + File tabs, and the
-                            unsaved-changes question (`ask_unsaved`)
+                 tab.rs     Tab (an entity): what each kind of tab owns, how it's built
+                 tab_view.rs a tab draws itself: toolbar, editor, results, pager
+                 grid.rs    ResultDelegate: the grid widget's delegate (draws a tab's rows)
                  query.rs   run/explain/sort/format, `QueryLog`, `drain_query`
                  session.rs per-connection saved tabs + the `store` disk shim
                             (in-memory under test)
@@ -47,16 +58,17 @@ crates/
                  undo.rs    per-tab undo / redo (snapshots of `StagedEdits`)
                  select.rs  grid row selection (`RowSel`), Explorer-style mouse
                  autoscroll.rs  middle-click autoscroll of the grid
-                 keynav.rs  keyboard navigation + `bind_nav_keys` (ALL nav bindings)
-                 menu.rs    the application menu (☰ / macOS menu bar), Quit /
-                            Disconnect wiring
-                 modal.rs   dialogs: one-at-a-time `Modal`, focus trap, backdrop
-                 settings.rs the Settings dialog (`SettingsPage`)
+                 keynav.rs  keyboard navigation, `bind_keys` (EVERY binding of the
+                            workspace), the shortcut sheet (`SHORTCUTS`)
+                 menu.rs    the application menu (☰ / macOS menu bar) and the
+                            command palette, which lists the menus' items
+                 modal.rs   dialogs: one-at-a-time `Modal` (a question's data in
+                            its variant), focus trap, backdrop
+                 settings.rs the Settings dialog (`SettingsPage`) + every setter
+                            (`change_settings`)
                  export.rs  CSV/JSON/INSERTs/COPY/TSV export
-                 update.rs  updater state machine (check, download, restart)
-                 view.rs    all render_* + impl Render
-                 tab.rs     Tab: what each kind of tab owns, and how it is built
-                 grid.rs    ResultDelegate: the grid widget's delegate (draws a tab's rows)
+                 view.rs    the window: title bar, sidebar, tab strip, status bar,
+                            dialogs, impl Render for Workspace
                  colors.rs / util.rs   palette / pure SQL+config helpers
                  test_support.rs       shared #[cfg(test)] fixtures
                Child modules see Workspace's private fields (defined in the
@@ -64,7 +76,7 @@ crates/
                so siblings/tests can call them. No visibility bumps beyond that.
                Also lsp.rs (the `sqls` completion client), terminal.rs +
                terminal_view.rs (embedded terminal), main.rs (entry, WSL X11
-               guard, keybindings, theme).
+               guard, theme).
 ```
 
 The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
@@ -129,9 +141,20 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
   never keep a strong `Entity<Tab>` in a task or callback — a closed tab must be freed
   (its DB session closes on drop). A kind's own state is behind `editor()` / `pane()` /
   `browse()` / `doc()`. (`tabs-and-results.md`)
+- **A tab draws itself** (`tab_view.rs`, `impl Render for Tab`); its buttons reach the
+  workspace through `Ws` (a weak handle: `ws.listener(…)` where the workspace's own
+  elements use `cx.listener(…)`). (`tabs-and-results.md`)
 - **Async results find their tab again.** Every DB call goes through `spawn_db`; the
   handler applies its result with `with_run(tab_id, gen, …)`, which drops it when the tab
   was closed, stopped or re-run meanwhile. (`tabs-and-results.md`)
+- **Parts are entities**: the connection, the schema tree, the Files tree, the terminal
+  and the updater. Each owns its state and its async work, and tells the workspace what
+  happened through its events (`ConnectionEvent`, `TreeEvent`, …; status lines too);
+  the workspace observes each for redraws and does what touches the rest. Read one with
+  `x.read(cx)`, change it through its methods with `x.update(cx, …)`. (`workspace.md`)
+- **A dialog carries its data**: a question's subject (the tab, the host key, the
+  unsaved files, the staged changes) and its "Don't ask again" box live in its `Modal`
+  variant, never in a side field — they go when the dialog does. (`workspace.md`)
 - **gpui-component**: `set_value` doesn't emit `InputEvent::Change` (use `replace_all`
   where a subscriber must hear it); switch themes with `colors::change_theme`; spinners
   with `view::spinner()`; a new icon needs its SVG in `assets.rs`. (`gpui.md`)
@@ -143,8 +166,10 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
   cell values go to the value pane. (`gpui.md`, `editing.md`)
 - **Keys**: a binding with no context outranks every context binding; the grid
   widget's context is `DataTable`; a tooltip / menu shows an action's LAST-bound key
-  (`ctrl_and_cmd!` / `primary!`); every new binding gets a row in `keynav::SHORTCUTS`;
-  a menu item needs an action with a root handler. (`keyboard.md`)
+  (`ctrl_and_cmd!` / `primary!`); every binding is registered in `keynav::bind_keys`
+  and gets a row in `keynav::SHORTCUTS` (`Keys::Bound`: its keys read from the binding);
+  a menu item needs an action with a root handler — the command palette lists the menus'
+  items, so a menu item is a palette command too. (`keyboard.md`)
 - **Title bar**: the `Drag` area must not wrap the window controls, and nothing that
   contains the title bar may `track_focus` — either kills min / max / close on Windows.
   (`gpui.md`, `keyboard.md`)
@@ -154,7 +179,8 @@ The UI talks to the DB only through `DbHandle` channels; it never touches Tokio
   never `BEGIN … COMMIT`. A new entry point that changes staged state goes through
   `undoable`. (`editing.md`)
 - **Settings on disk** have one writer (the in-memory copy), are written atomically,
-  and a file that can't be read is kept aside, never overwritten. (`workspace.md`)
+  and a file that can't be read is kept aside, never overwritten; a setting changes
+  through `change_settings` (`settings.rs`). (`workspace.md`)
 - A background command's "exit 0" from `… | tee | tail` is the tail's exit — grep the
   log for `error:` to confirm a build actually passed.
 - **Check the GUI on Xvfb `:99`, never the user's display**, with an isolated

@@ -578,11 +578,11 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = tab_4(ws, window, cx);
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 both_ways(ws, id, cx);
                 ws.tab_mut(id, cx).unwrap().base_sql = Some("SELECT * FROM widget".into());
                 ws.reload_data(id, cx);
-                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmDiscard(_))));
                 ws.confirm_discard(window, cx);
                 let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.edits.pending().is_empty());
@@ -599,7 +599,7 @@ mod tests {
         let id = window
             .update(cx, |ws, window, cx| {
                 let id = tab_4(ws, window, cx);
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 ws.tab_mut(id, cx).unwrap().last_sql = Some("SELECT * FROM widget".into());
                 both_ways(ws, id, cx);
                 ws.apply_pending(id, cx);

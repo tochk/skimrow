@@ -183,6 +183,9 @@ pub(crate) struct Tab {
     /// `Settings.max_result_rows` (the toolbar then says "First N of M rows").
     pub(crate) capped_total: Option<usize>,
     pub(crate) table: Entity<TableState<ResultDelegate>>,
+    /// The workspace it's in, for its buttons (`tab_view.rs`); set by
+    /// `Workspace::add_tab`. Weak: a tab never keeps the workspace alive.
+    pub(crate) ws: gpui::WeakEntity<super::Workspace>,
     /// The grid's focus handle (a clone of the `TableState`'s). Kept here because
     /// `render_td` runs while that entity is being rendered and can't read it.
     pub(crate) grid_focus: FocusHandle,
@@ -614,6 +617,7 @@ impl Tab {
             first_row: 0,
             capped_total: None,
             table,
+            ws: gpui::WeakEntity::new_invalid(),
             grid_focus,
             headers: Vec::new(),
             edits: StagedEdits::default(),

@@ -2,8 +2,10 @@
 
 The bottom-panel terminal (`terminal.rs`, `terminal_view.rs`). Part of the agent notes — see `AGENTS.md`.
 
-- **Embedded terminal** (`src/terminal.rs` + `src/terminal_view.rs` + `mod.rs`
-  `open/toggle/close_terminal`, `view.rs::terminal_pane`). OUR view over
+- **Embedded terminal** (`src/terminal.rs` + `src/terminal_view.rs`; in the workspace the
+  `TerminalPanel` entity in `bottom.rs`: the shell's life, the shells found for Settings,
+  and its pane, which it draws itself; status lines go to the workspace as
+  `TerminalEvent`s). OUR view over
   `alacritty_terminal` + `portable-pty` (gpui-terminal, which pinned gpui 0.2.2, was dropped:
   its palette and key encoding now live in `terminal.rs` / `terminal_view.rs`). It lives in the BOTTOM panel (log | messages | terminal; beside it the log
   and messages shrink to `SIDE_W`, the terminal takes the rest, and the panel may grow to
@@ -38,11 +40,12 @@ The bottom-panel terminal (`terminal.rs`, `terminal_view.rs`). Part of the agent
     `prompt_for_paths`). Picks land in `pending_shell` → `render` sets the input (needs the
     window) → its Change saves. Applies to the next terminal started. `default_shell()` /
     `shell_choices()` scan PATH (`is_file` per dir — a dead mapped drive / UNC entry stalls
-    each check on Windows), so `Workspace::new` runs them on `background_spawn`; the results
-    land in `Workspace.default_shell` / `shell_choices` and `flush_pending_shell` sets the
-    placeholder (`InputState::set_placeholder`). `open_terminal` passes the found default.
-  - **Exit**: a thread `child.wait()`s and resolves a oneshot → `terminal_exited(gen)` drops
-    it (`terminal_gen` ignores a replaced one). Needed because on Windows ConPTY's output
+    each check on Windows), so `TerminalPanel::new` runs them on `background_spawn`; the
+    results land in its `default_shell` / `shell_choices` (`TerminalEvent::ShellsFound`), and
+    the workspace's `flush_pending_shell` sets the placeholder
+    (`InputState::set_placeholder`). `TerminalPanel::start` passes the found default.
+  - **Exit**: a thread `child.wait()`s and resolves a oneshot → `TerminalPanel::exited(gen)`
+    drops it (its `gen` ignores a replaced one). Needed because on Windows ConPTY's output
     pipe does NOT hit EOF when the shell exits (only when the console is closed), so the
     crate's own Exit event never fires there. `Drop for Terminal` kills the child
     (`clone_killer`) — closing the panel or the app doesn't orphan a shell.

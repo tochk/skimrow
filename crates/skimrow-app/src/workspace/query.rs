@@ -138,7 +138,7 @@ impl Workspace {
     /// its work never queues behind another tab's and Stop cancels only its
     /// own. Dialed by the first job given to it; closed with the tab.
     pub(super) fn tab_session(&mut self, tab_id: u64, cx: &mut App) -> Option<Session> {
-        let session = Session::new(self.conn?, tab_id);
+        let session = Session::new(self.conn(cx)?, tab_id);
         let db = self.db.clone();
         let mut tab = self.tab_mut(tab_id, cx)?;
         if tab.db_session.as_ref().map(|s| s.session) != Some(session) {
@@ -645,7 +645,7 @@ impl Workspace {
 
     /// Execute `sql` for display in `tab_id` (does not change editability or sort base).
     pub(super) fn run_sql(&mut self, tab_id: u64, sql: String, cx: &mut Context<Self>) {
-        if self.conn.is_none() {
+        if self.conn(cx).is_none() {
             self.status = "Not connected".into();
             cx.notify();
             return;
@@ -804,20 +804,22 @@ impl Workspace {
         if !self.settings.confirm_query_cancel {
             return self.cancel_tab(tab_id, cx);
         }
-        self.cancel_dont_ask = false;
-        self.modal = Some(Modal::ConfirmCancel(tab_id));
+        self.modal = Some(Modal::ConfirmCancel(Confirm::new(tab_id)));
         cx.notify();
     }
 
     /// The confirmation's "Cancel query": stop the query, close the dialog,
     /// and stop asking if "Don't ask again" is ticked. ("Keep running" / Esc
     /// leave the setting alone, ticked or not.)
-    pub(super) fn confirm_cancel(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.cancel_dont_ask) {
+    pub(super) fn confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::ConfirmCancel(ask)) = self.modal.take() else {
+            return;
+        };
+        if ask.dont_ask {
             self.set_confirm_query_cancel(false, cx);
         }
-        self.close_modal(cx);
-        self.cancel_tab(tab_id, cx);
+        cx.notify();
+        self.cancel_tab(ask.tab, cx);
     }
 
     /// Stop `tab_id`'s run (see `cancel`).
@@ -1186,7 +1188,7 @@ mod tests {
                 ws.add_row(id, cx);
                 assert!(ws.tab(id, cx).unwrap().can_undo());
                 ws.toggle_sort(id, 1, window, cx);
-                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmDiscard(_))));
                 ws.confirm_discard(window, cx);
                 let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.sort_state, Some((1, false)));
@@ -1281,7 +1283,7 @@ mod tests {
         let run = |sql: &'static str, cx: &mut TestAppContext| {
             window
                 .update(cx, |ws, window, cx| {
-                    ws.conn = Some(1);
+                    ws.connection.update(cx, |c, _| c.conn = Some(1));
                     let id = match ws.active_id(cx) {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
@@ -1314,7 +1316,7 @@ mod tests {
         let run = |cx: &mut TestAppContext| {
             window
                 .update(cx, |ws, window, cx| {
-                    ws.conn = Some(1);
+                    ws.connection.update(cx, |c, _| c.conn = Some(1));
                     let id = match ws.active_id(cx) {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
@@ -1641,11 +1643,11 @@ mod tests {
                 // A click on the loader asks first; keeping it running
                 // changes nothing, confirming stops it.
                 ws.ask_cancel(id, cx);
-                assert!(ws.is_modal(Modal::ConfirmCancel(id)));
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmCancel(a)) if a.tab == id));
                 ws.close_modal(cx);
                 assert!(ws.tab(id, cx).unwrap().running);
                 ws.ask_cancel(id, cx);
-                ws.confirm_cancel(id, cx);
+                ws.confirm_cancel(cx);
                 assert!(!ws.modal_open());
                 assert!(
                     ws.settings.confirm_query_cancel,
@@ -1671,15 +1673,15 @@ mod tests {
                 ws.begin_run(id, Busy::Running, cx).unwrap();
 
                 ws.ask_cancel(id, cx);
-                ws.cancel_dont_ask = true;
+                ws.set_dont_ask(true, cx);
                 ws.close_modal(cx); // Keep running
                 assert!(ws.settings.confirm_query_cancel);
                 assert!(ws.tab(id, cx).unwrap().running);
 
                 ws.ask_cancel(id, cx);
-                assert!(!ws.cancel_dont_ask, "the box starts unticked each time");
-                ws.cancel_dont_ask = true;
-                ws.confirm_cancel(id, cx);
+                assert!(!ws.dont_ask_ticked(), "the box starts unticked each time");
+                ws.set_dont_ask(true, cx);
+                ws.confirm_cancel(cx);
                 assert!(!ws.settings.confirm_query_cancel);
 
                 ws.begin_run(id, Busy::Running, cx).unwrap();
@@ -1872,7 +1874,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 {
                     let mut tab = ws.tab_mut(id, cx).unwrap();
                     tab.base_sql = Some("SELECT 1".into());

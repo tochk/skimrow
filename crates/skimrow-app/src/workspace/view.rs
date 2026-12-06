@@ -5,29 +5,23 @@
 
 use super::*;
 use gpui::{
-    anchored, canvas, deferred, relative, Action, AnyElement, DispatchPhase, DragMoveEvent,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, WeakEntity,
+    anchored, canvas, deferred, Action, AnyElement, DispatchPhase, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, WeakEntity,
 };
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::{IndentInline, OutdentInline};
 use gpui_component::list::ListItem;
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::spinner::Spinner;
-use gpui_component::table::DataTable;
 use gpui_component::tree::{tree, TreeEntry};
 use gpui_component::{ActiveTheme, Selectable as _};
 
 /// Amber of the "transaction open" markers (tab chip dot, toolbar badge).
-const TX_AMBER: u32 = 0xf59e0bff;
+pub(super) const TX_AMBER: u32 = 0xf59e0bff;
 /// Blue of the "N changes staged" toolbar badge (the edited cells' hue).
-const PENDING_BLUE: u32 = 0x3b82f6ff;
+pub(super) const PENDING_BLUE: u32 = 0x3b82f6ff;
 /// Height of the status bar along the window's bottom edge: Zed's, 22px buttons
 /// with 4px above and below.
 const STATUS_BAR_H: gpui::Pixels = px(30.);
-/// Width of the query log while Messages shares the bottom panel with it.
-const LOG_W: gpui::Pixels = px(520.);
-/// The query log's / Messages' width beside the terminal.
-const SIDE_W: gpui::Pixels = px(360.);
 
 /// The app's loading spinner (gpui-component's default icon isn't bundled).
 pub(super) fn spinner() -> Spinner {
@@ -35,7 +29,7 @@ pub(super) fn spinner() -> Spinner {
 }
 
 /// A spinner's icon for `Button::loading_icon`.
-fn loader_icon() -> Icon {
+pub(super) fn loader_icon() -> Icon {
     Icon::empty().path("icons/loader-circle.svg")
 }
 
@@ -43,10 +37,9 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let files_view = self.sidebar == SidebarView::Files;
-        let connected = self.conn.is_some();
+        let connected = self.conn(cx).is_some();
         let title = self
-            .cfg
-            .as_ref()
+            .conn_cfg(cx)
             .filter(|_| connected)
             .map(|cfg| cfg.name.clone())
             .unwrap_or_else(|| "DATABASE".into());
@@ -85,7 +78,7 @@ impl Workspace {
                     .ghost()
                     .tab_stop(false)
                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .loading(self.tree.schemas_loading)
+                    .loading(self.tree.read(cx).schemas_loading)
                     .loading_icon(loader_icon())
                     .tooltip_with_action("Refresh schemas", &RefreshSchemas, None)
                     .on_click(
@@ -178,14 +171,19 @@ impl Workspace {
                     // `down` steps from the filter box into the tree (the single-
                     // line input declines the key, so it reaches this context).
                     div().flex_1().key_context("TreeFilter").child(
-                        Input::new(&self.tree.filter_input)
+                        Input::new(&self.tree.read(cx).filter_input)
                             .appearance(false)
                             .small(),
                     ),
                 )
         });
 
-        let body: AnyElement = if let Some(connecting) = &self.connecting {
+        let tree_state = self.tree.read(cx).state.clone();
+        let tree_focus = self.tree.read(cx).focus.clone();
+        let connecting = self
+            .connecting(cx)
+            .map(|c| (c.label(), c.since, c.connected()));
+        let body: AnyElement = if let Some(connecting) = connecting {
             self.connecting_body(connecting, c, cx).into_any_element()
         } else if connected {
             let weak = cx.weak_entity();
@@ -195,18 +193,15 @@ impl Workspace {
                 // Our own focus target + key context around the widget: its focus
                 // handle is private, so the keyboard reaches the tree through
                 // this one (the handlers are on the workspace root).
-                .track_focus(&self.tree.focus)
+                .track_focus(&tree_focus)
                 .key_context(if self.settings.vim_navigation {
                     "SchemaTree vim"
                 } else {
                     "SchemaTree"
                 })
-                .child(tree(
-                    &self.tree.state,
-                    move |ix, entry, selected, window, cx| {
-                        schema_tree_row(ix, entry, selected, &weak, window, cx)
-                    },
-                ))
+                .child(tree(&tree_state, move |ix, entry, selected, window, cx| {
+                    schema_tree_row(ix, entry, selected, &weak, window, cx)
+                }))
                 .into_any_element()
         } else {
             let mut body = v_flex()
@@ -215,7 +210,7 @@ impl Workspace {
                 .child(div().text_sm().text_color(c.fg_dim).child("Not connected"));
             // Why the last connect didn't happen, and another go at it; after
             // a Disconnect, the way back.
-            if let Some(error) = &self.connect_error {
+            if let Some(error) = &self.connection.read(cx).error {
                 body = body.child(
                     div()
                         .id("connect-error")
@@ -224,8 +219,8 @@ impl Workspace {
                         .child(error.clone()),
                 );
             }
-            if self.connect_error.is_some() || self.cfg.is_some() {
-                let again = if self.connect_error.is_some() {
+            if self.connection.read(cx).error.is_some() || self.conn_cfg(cx).is_some() {
+                let again = if self.connection.read(cx).error.is_some() {
                     "Retry"
                 } else {
                     "Reconnect"
@@ -285,7 +280,8 @@ impl Workspace {
                 )
                 .into_any_element()];
         }
-        let Some(root) = self.files.root.clone() else {
+        let files = self.files.read(cx);
+        let Some(root) = files.root.clone() else {
             return vec![v_flex()
                 .p_3()
                 .gap_2()
@@ -297,7 +293,7 @@ impl Workspace {
                             .tab_stop(false)
                             .icon(Icon::empty().path("icons/folder-open.svg"))
                             .label("Open folder…")
-                            .loading(self.files.picking)
+                            .loading(self.picking_folder)
                             .loading_icon(loader_icon())
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx)),
@@ -347,7 +343,7 @@ impl Workspace {
                     "icons/folder-open.svg",
                     "Open another folder",
                 )
-                .loading(self.files.picking)
+                .loading(self.picking_folder)
                 .loading_icon(loader_icon())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_folder(cx))),
             )
@@ -357,11 +353,13 @@ impl Workspace {
                     "icons/chevrons-down-up.svg",
                     "Collapse all",
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_files(cx))),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.files.update(cx, |f, cx| f.collapse(cx))
+                })),
             )
             .child(
                 button("files-refresh", "icons/refresh-cw.svg", "Refresh files")
-                    .loading(self.files.loading())
+                    .loading(files.loading())
                     .loading_icon(loader_icon())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_files(cx))),
             );
@@ -370,14 +368,14 @@ impl Workspace {
             .flex_grow(1.)
             .min_h(px(0.))
             // As the schema tree: our focus + key context around the widget.
-            .track_focus(&self.files.focus)
+            .track_focus(&files.focus)
             .key_context(if self.settings.vim_navigation {
                 "FileTree vim"
             } else {
                 "FileTree"
             })
             .child(tree(
-                &self.files.state,
+                &files.state,
                 move |ix, entry, selected, window, cx| {
                     file_tree_row(ix, entry, selected, &weak, window, cx)
                 },
@@ -385,11 +383,12 @@ impl Workspace {
         vec![bar.into_any_element(), body.into_any_element()]
     }
 
-    /// The sidebar while a connect is on: a spinner, what it's doing once that
-    /// takes a while (`LABEL_AFTER`), and Cancel until it's connected.
+    /// The sidebar while a connect is on: a spinner, what it's doing (`label`,
+    /// shown once that takes a while: `LABEL_AFTER`), and Cancel until it's
+    /// `connected`.
     fn connecting_body(
         &self,
-        connecting: &conn::Connecting,
+        (label, since, connected): (String, std::time::Instant, bool),
         c: Colors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -400,16 +399,14 @@ impl Workspace {
             .gap_2()
             .items_center()
             .child(spinner().color(c.fg_dim))
-            .children(
-                util::wait_label(&connecting.label(), connecting.since.elapsed()).map(|text| {
-                    div()
-                        .text_sm()
-                        .text_color(c.fg_dim)
-                        .text_center()
-                        .child(text)
-                }),
-            )
-            .when(!connecting.connected(), |this| {
+            .children(util::wait_label(&label, since.elapsed()).map(|text| {
+                div()
+                    .text_sm()
+                    .text_color(c.fg_dim)
+                    .text_center()
+                    .child(text)
+            }))
+            .when(!connected, |this| {
                 this.child(
                     Button::new("connect-cancel")
                         .small()
@@ -423,20 +420,13 @@ impl Workspace {
             })
     }
 
-    fn render_center(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let strip = self.render_tab_strip(c, cx);
-        let body = match self.active {
-            Some(idx) if idx < self.tabs.len() => Self::render_tab_body(
-                self.tabs[idx].read(cx),
-                &self.cell_multi,
-                &self.settings,
-                window,
-                c,
-                cx,
-            )
-            .into_any_element(),
-            _ => welcome_pane(c).into_any_element(),
+        // The active tab draws itself (`tab_view.rs`).
+        let body = match self.active.and_then(|idx| self.tabs.get(idx)) {
+            Some(tab) => tab.clone().into_any_element(),
+            None => welcome_pane(c).into_any_element(),
         };
         v_flex()
             .size_full()
@@ -692,749 +682,10 @@ impl Workspace {
             .child(buttons)
     }
 
-    /// The body of one tab: the action toolbar + (editor split | table grid).
-    fn render_tab_body(
-        tab: &Tab,
-        cell_multi: &Entity<TextareaState>,
-        settings: &Settings,
-        window: &Window,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let tab_id = tab.id;
-        let vim = settings.vim_navigation;
-        let export_fmt = settings.export_format;
-        let editable = tab.edit_target.is_some();
-        // The grid's keys live on a context that exists only while no cell is
-        // being edited — see `keynav.rs` for why it can't be the widget's own.
-        let grid_context = match (tab.editing.is_some(), vim) {
-            (true, _) => "GridEdit",
-            (false, true) => "Grid vim",
-            (false, false) => "Grid",
-        };
-        // A file that isn't SQL: its editor under a Save button, nothing else.
-        if !tab.runs_sql() {
-            let toolbar = h_flex()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .bg(c.center)
-                .border_b_1()
-                .border_color(c.border)
-                .children(Self::save_button(tab, cx))
-                .children(Self::disk_badge(tab, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_xs()
-                        .text_color(c.fg_dim)
-                        .children(tab.file_path().map(|p| p.display().to_string())),
-                );
-            return v_flex()
-                .debug_selector(|| "tab-body".into())
-                .size_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .bg(c.center)
-                .child(toolbar)
-                .children(
-                    tab.pane()
-                        .map(|pane| Self::editor_split(tab, pane, None, c, cx)),
-                );
-        }
-        let is_editor = !matches!(tab.kind, TabKind::Table { .. });
-        let has_result = !tab.headers.is_empty();
-        let has_sql = tab
-            .editor()
-            .is_none_or(|e| !e.read(cx).value().trim().is_empty());
-
-        // Run toggles to Stop while a query is in flight.
-        let run_btn = if tab.running {
-            Button::new("run")
-                .ghost()
-                .tab_stop(false)
-                .icon(
-                    Icon::empty()
-                        .path("icons/circle-x.svg")
-                        .text_color(rgba(0xef4444ff)),
-                )
-                .tooltip_with_action("Stop", &CancelQuery, None)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
-        } else {
-            Button::new("run")
-                .ghost()
-                .tab_stop(false)
-                .icon(
-                    Icon::empty()
-                        .path("icons/play.svg")
-                        .text_color(rgba(0x22c55eff)),
-                )
-                .tooltip_with_action("Run", &RunQuery, None)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_active_tab(cx)))
-        };
-
-        // +/- always visible; disabled when the result isn't editable / no row is
-        // selected. Save-row appears only mid-insert.
-        let del_tip = edit::remove_rows_label(tab);
-        let dup_tip = edit::duplicate_label(tab);
-        // The row keys are the grid's (bound on its context); under vim
-        // Ctrl+D pages, so duplicate shows no key there.
-        let grid_keys = Some(if vim { "Grid vim" } else { "Grid" });
-        // Red only when actionable. Disabled, it takes the button's own (dimmed)
-        // text color — a fixed one would make it look live.
-        let del_enabled = editable && tab.current_row.is_some() && !tab.running;
-        let can_apply = tab.edits.has_changes() && !tab.running;
-        let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(c.border);
-        let del_icon = Icon::empty()
-            .path("icons/minus.svg")
-            .when(del_enabled, |i| i.text_color(rgba(0xef4444ff)));
-        // The content's color, like Zed's toolbar: the active tab chip runs on
-        // into it.
-        let mut toolbar = h_flex()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .items_center()
-            .bg(c.center)
-            .border_b_1()
-            .border_color(c.border)
-            .child(run_btn)
-            // Staged changes: review + apply them (one transaction). Refresh
-            // drops them; Ctrl+Z / Ctrl+Y step through them one at a time.
-            .child(
-                Button::new("apply-changes")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(
-                        Icon::empty()
-                            .path("icons/check.svg")
-                            .when(can_apply, |i| i.text_color(rgba(0x22c55eff))),
-                    )
-                    .tooltip_with_action("Apply changes", &ApplyEdits, None)
-                    .disabled(!can_apply)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.request_apply(tab_id, cx)
-                    })),
-            )
-            .children(Self::save_button(tab, cx))
-            .child(divider())
-            .child(
-                Button::new("add-row")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(IconName::Plus)
-                    .tooltip_with_action("Add row", &GridAddRow, grid_keys)
-                    .disabled(!editable || tab.running)
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.add_row(tab_id, cx)),
-                    ),
-            )
-            .child(
-                Button::new("dup-row")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/copy-plus.svg"))
-                    .tooltip_with_action(dup_tip, &GridDuplicateRow, grid_keys)
-                    .disabled(!del_enabled)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.duplicate_row(tab_id, cx)
-                    })),
-            )
-            .child(
-                Button::new("del-row")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(del_icon)
-                    .tooltip_with_action(del_tip, &GridRemoveRows, grid_keys)
-                    .disabled(!del_enabled)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.delete_current_row(tab_id, cx)
-                    })),
-            )
-            .child(
-                Button::new("reload")
-                    .ghost()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .tooltip_with_action("Refresh data", &RefreshData, None)
-                    .disabled(tab.base_sql.is_none() || tab.running)
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.reload_data(tab_id, cx)
-                        }),
-                    ),
-            );
-        // Groups: run + changes | row actions | pager (Table tabs) | what to do
-        // with the result. The icons carry no color of their own, so a
-        // disabled one dims.
-        let action = |id: &'static str,
-                      icon: &'static str,
-                      tip: &'static str,
-                      key: &dyn Action,
-                      enabled: bool| {
-            Button::new(id)
-                .ghost()
-                .tab_stop(false)
-                .icon(Icon::empty().path(icon))
-                .tooltip_with_action(tip, key, None)
-                .disabled(!enabled)
-        };
-        if matches!(tab.kind, TabKind::Table { .. }) {
-            toolbar = toolbar
-                .child(divider())
-                .child(Self::render_pager(tab, c, cx));
-        }
-        // Lit while its plan is up; a click then closes the plan.
-        let explained = |analyze: bool| tab.plan.is_some() && tab.plan_analyze == analyze;
-        toolbar = toolbar
-            .child(divider())
-            // EXPLAIN the current statement (plan shown in place of the grid).
-            .child(
-                action(
-                    "explain",
-                    "icons/list-tree.svg",
-                    "Explain — query plan (click again to close)",
-                    &ExplainQuery,
-                    has_sql && !tab.running,
-                )
-                .selected(explained(false))
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.explain_active(false, cx)),
-                ),
-            )
-            .child(
-                action(
-                    "explain-analyze",
-                    "icons/gauge.svg",
-                    "Explain Analyze — runs the query, plan with real timings",
-                    &ExplainAnalyze,
-                    has_sql && !tab.running,
-                )
-                .selected(explained(true))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.explain_active(true, cx))),
-            )
-            // Export / copy the current result.
-            .child(Self::export_button(has_result, export_fmt, cx))
-            .child(
-                action(
-                    "copy-tsv",
-                    "icons/copy.svg",
-                    "Copy result to clipboard (TSV)",
-                    &CopyResult,
-                    has_result,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_active_tsv(cx))),
-            );
-        if is_editor {
-            toolbar = toolbar.child(
-                action(
-                    "format-sql",
-                    "icons/braces.svg",
-                    "Format SQL",
-                    &FormatSql,
-                    has_sql,
-                )
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.format_active(window, cx)),
-                ),
-            );
-        }
-        if let (Some(total), true) = (tab.capped_total, tab.shows_grid()) {
-            let shown = tab.edits.rows.loaded_len();
-            toolbar = toolbar.child(divider()).child(
-                div()
-                    .id("capped-badge")
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_md()
-                    .bg(c.active)
-                    .text_xs()
-                    .text_color(c.fg_dim)
-                    .cursor_pointer()
-                    .child(format!(
-                        "First {} of {} rows",
-                        util::grouped(shown),
-                        util::grouped(total)
-                    ))
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            "Only these rows were loaded; Export and Copy take just \
-                             them. Click to change the limit.",
-                        )
-                        .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.show_settings_page(SettingsPage::QueriesData, cx)
-                    })),
-            );
-        }
-        if tab.edits.has_changes() {
-            let n = tab.edits.pending().len();
-            toolbar = toolbar.child(divider()).child(
-                div()
-                    .id("pending-badge")
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_md()
-                    .bg(rgba(PENDING_BLUE & 0xffffff00 | 0x26))
-                    .text_xs()
-                    .text_color(rgba(PENDING_BLUE))
-                    .cursor_pointer()
-                    .child(format!(
-                        "{n} change{} staged",
-                        if n == 1 { "" } else { "s" }
-                    ))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.request_apply(tab_id, cx)
-                    })),
-            );
-        }
-        if tab.in_transaction {
-            toolbar = toolbar.child(divider()).child(
-                div()
-                    .id("tx-badge")
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_md()
-                    .bg(rgba(TX_AMBER & 0xffffff00 | 0x26))
-                    .text_xs()
-                    .text_color(rgba(TX_AMBER))
-                    .child("Transaction open")
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            "This tab holds its own connection until COMMIT or ROLLBACK. \
-                             Closing the tab rolls the transaction back.",
-                        )
-                        .build(window, cx)
-                    }),
-            );
-        }
-        if let Some(badge) = Self::disk_badge(tab, cx) {
-            toolbar = toolbar.child(divider()).child(badge);
-        }
-        if tab.edits.new_row().is_some() {
-            toolbar = toolbar.child(
-                Button::new("save-row")
-                    .tab_stop(false)
-                    .icon(IconName::Check)
-                    .tooltip("Save row")
-                    .primary()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.save_new_row(tab_id, cx)
-                    })),
-            );
-        }
-
-        // `min_w(0)` + `overflow_hidden` all the way down to the Table element:
-        // a flex item's automatic minimum size is its MIN-CONTENT width, which for
-        // a wide grid is the sum of all column widths. Without the clamp every
-        // ancestor (incl. gpui-component's `resizable_panel`, which is `flex_grow`
-        // + `size_full` with no min-width of its own) grows to that width, the
-        // table believes it fits, its internal horizontal scroll never engages, and
-        // the off-window columns are simply clipped by the root `overflow_hidden`.
-        let mut results = fill(v_flex()).overflow_hidden();
-        if let Some(browse) = tab.browse() {
-            results = results.child(Self::render_filter_bar(tab, browse, window, c, cx));
-        }
-        results = results.children(Self::render_run_error(tab, c, cx));
-        // The results area shows the grid, or — after EXPLAIN — the plan text in
-        // that same place (query data vs. plan, same spot). On a Query / Scratch
-        // tab the statements that returned no rows list their messages there
-        // (above the grid, if a later one did return rows). A running query
-        // puts its loader over it.
-        let grid = tab.plan.is_none() && tab.shows_grid();
-        let shown = if let Some(plan) = &tab.plan {
-            Self::plan_view(tab_id, plan, tab.plan_analyze, c, cx).into_any_element()
-        } else if !grid {
-            fill(v_flex())
-                .children(Self::render_messages(tab, true, c, cx))
-                .into_any_element()
-        } else {
-            let grid = fill(div())
-                .debug_selector(|| "result-grid".into())
-                .overflow_hidden()
-                .key_context(grid_context)
-                // Type-to-edit: keys no binding claimed.
-                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                    this.grid_key_down(tab_id, ev, window, cx)
-                }))
-                // Wheel press = autoscroll (see `autoscroll.rs`). Stopping
-                // propagation keeps the workspace root's "any click exits"
-                // handler from undoing the press that just started it.
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.toggle_autoscroll(tab_id, ev.position, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(DataTable::new(&tab.table).stripe(true).bordered(true));
-            fill(v_flex())
-                .overflow_hidden()
-                .children(Self::render_messages(tab, false, c, cx))
-                .child(grid)
-                .into_any_element()
-        };
-        let loader = tab.loader();
-        let label = util::wait_label(&tab.busy.label(), tab.busy_since.elapsed());
-        results = results.child(
-            fill(v_flex())
-                .relative()
-                .overflow_hidden()
-                .child(shown)
-                .children(loader.map(|l| Self::loading_overlay(tab_id, l, label, c, cx))),
-        );
-
-        // Table tabs hide the redundant generated `SELECT *` editor and let the
-        // rows fill the pane; Query / Scratch keep the editor above the results
-        // — once there are any: until then the editor has the whole tab.
-        let body = match tab.pane() {
-            Some(pane) => Self::editor_split(tab, pane, tab.has_output().then_some(results), c, cx)
-                .into_any_element(),
-            None => results.into_any_element(),
-        };
-        let body = if tab.editing_multi {
-            Self::value_split(tab, body, cell_multi, c, cx).into_any_element()
-        } else {
-            body
-        };
-
-        v_flex()
-            .debug_selector(|| "tab-body".into())
-            .size_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .bg(c.center)
-            .child(toolbar)
-            .child(body)
-    }
-
-    /// A File tab's Save: lit while it has unsaved changes, spinning while
-    /// they're written.
-    fn save_button(tab: &Tab, cx: &Context<Self>) -> Option<Button> {
-        let doc = tab.doc()?;
-        let tab_id = tab.id;
-        Some(
-            Button::new("save-file")
-                .ghost()
-                .tab_stop(false)
-                .icon(Icon::empty().path("icons/save.svg"))
-                .loading(doc.saving)
-                .loading_icon(loader_icon())
-                .tooltip_with_action("Save file", &ApplyEdits, None)
-                .disabled(!tab.file_needs_save() || doc.saving)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.save_file(tab_id, window, cx)
-                })),
-        )
-    }
-
-    /// A File tab whose file changed on disk under unsaved edits (with
-    /// Reload), or was deleted there.
-    fn disk_badge(tab: &Tab, cx: &Context<Self>) -> Option<AnyElement> {
-        let doc = tab.doc()?;
-        let tab_id = tab.id;
-        let pill = |id: &'static str, text: &'static str, tip: &'static str| {
-            div()
-                .id(id)
-                .px_2()
-                .py(px(2.))
-                .rounded_md()
-                .bg(rgba(TX_AMBER & 0xffffff00 | 0x26))
-                .text_xs()
-                .text_color(rgba(TX_AMBER))
-                .child(text)
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
-                })
-        };
-        if doc.disk_changed {
-            return Some(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(pill(
-                        "disk-changed",
-                        "Changed on disk",
-                        "The file changed on disk while you edited it. Save writes your \
-                         version over it; Reload takes the disk's (your edits are lost).",
-                    ))
-                    .child(
-                        Button::new("disk-reload")
-                            .ghost()
-                            .xsmall()
-                            .tab_stop(false)
-                            .label("Reload")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.reload_file(tab_id, window, cx)
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-        doc.missing.then(|| {
-            pill(
-                "disk-missing",
-                "Deleted on disk",
-                "The file was deleted or moved on disk. Save writes it again.",
-            )
-            .into_any_element()
-        })
-    }
-
-    /// A Query / Scratch tab under its toolbar: the SQL editor over the
-    /// results, sharing the height by `Tab.editor_split` (half each to begin
-    /// with), and a handle between them to drag (double-click: back to half).
-    ///
-    /// Built from flex weights, NOT gpui-component's `v_resizable` + `h_full`
-    /// inputs: those size by percentage heights, which taffy can leave
-    /// unresolved at fractional device sizes (a 1.25 scale makes 170px 212.5
-    /// device px) — the editor then collapsed to one line, or the results to
-    /// 100px, with the rest of the pane empty. Nothing here is a percentage:
-    /// the panes take `split : 1 - split` of the space left by the handle, and
-    /// the editor grows into its pane. `layout_tests` sweeps window sizes to
-    /// keep it that way.
-    ///
-    /// No `results` (nothing run yet, or nothing left to show): the editor
-    /// fills it all, no handle; the split comes back as it was with them.
-    fn editor_split(
-        tab: &Tab,
-        pane: &tab::EditorPane,
-        results: Option<gpui::Div>,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let tab_id = tab.id;
-        let editor = Editor::new(&pane.editor)
-            .flex_grow(1.)
-            .flex_basis(px(0.))
-            .min_h(px(0.));
-        let Some(results) = results else {
-            return fill(v_flex())
-                .debug_selector(|| "editor-split".into())
-                .overflow_hidden()
-                .child(
-                    fill(v_flex())
-                        .debug_selector(|| "editor-pane".into())
-                        .overflow_hidden()
-                        .child(editor),
-                );
-        };
-        let split = pane.split;
-        let handle = split_handle("editor-split-handle", c)
-            .on_drag(EditorSplitDrag(tab_id), |drag, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| drag.clone())
-            })
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                if e.click_count() == 2 {
-                    this.with_tab(tab_id, cx, |t| {
-                        if let Some(pane) = t.pane_mut() {
-                            pane.split = tab::EDITOR_SPLIT;
-                        }
-                    });
-                    cx.notify();
-                }
-            }));
-        fill(v_flex())
-            .debug_selector(|| "editor-split".into())
-            .overflow_hidden()
-            // Fires for the whole window while the handle is dragged; `bounds`
-            // is this split's own box.
-            .on_drag_move(
-                cx.listener(move |this, e: &DragMoveEvent<EditorSplitDrag>, _, cx| {
-                    if e.drag(cx).0 == tab_id {
-                        let y = e.event.position.y - e.bounds.top();
-                        this.set_editor_split(tab_id, y, e.bounds.size.height, cx);
-                    }
-                }),
-            )
-            .child(
-                weighted(v_flex(), split)
-                    .debug_selector(|| "editor-pane".into())
-                    .overflow_hidden()
-                    .child(editor),
-            )
-            .child(handle)
-            .child(
-                weighted(v_flex(), 1. - split)
-                    .debug_selector(|| "results-pane".into())
-                    .overflow_hidden()
-                    .child(results),
-            )
-    }
-
-    /// The messages of a run's statements that returned no rows (`Tab.messages`):
-    /// one line each — what it was, what it did, how long it took — under a
-    /// header with a close button. `alone`: no grid under them, so they take
-    /// the whole results pane; above a grid they keep to a few lines and scroll.
-    fn render_messages(
-        tab: &Tab,
-        alone: bool,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if tab.messages.is_empty() {
-            return None;
-        }
-        let tab_id = tab.id;
-        let mut lines = v_flex().py_1();
-        for m in &tab.messages {
-            lines = lines.child(
-                h_flex()
-                    .px_3()
-                    .py(px(3.))
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .child(
-                        Icon::empty()
-                            .path("icons/check.svg")
-                            .small()
-                            .text_color(rgba(0x22c55eff)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.fg)
-                            .child(m.tag.clone()),
-                    )
-                    .child(div().text_color(c.fg).child(m.outcome()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c.fg_dim)
-                            .child(util::took(m.elapsed)),
-                    ),
-            );
-        }
-        let n = tab.messages.len();
-        let header = h_flex()
-            .flex_none()
-            .px_2()
-            .py_1()
-            .items_center()
-            .justify_between()
-            .bg(c.header)
-            .border_b_1()
-            .border_color(c.border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.fg_dim)
-                    .child(if n == 1 {
-                        "MESSAGES".to_string()
-                    } else {
-                        format!("MESSAGES · {n} statements")
-                    }),
-            )
-            .child(
-                Button::new("close-messages")
-                    .ghost()
-                    .xsmall()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/close.svg"))
-                    .tooltip("Dismiss")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.dismiss_messages(tab_id, cx)
-                    })),
-            );
-        let list = div()
-            .id("run-messages")
-            .overflow_y_scroll()
-            .map(|d| {
-                if alone {
-                    d.flex_1().min_h(px(0.))
-                } else {
-                    d.max_h(px(112.))
-                }
-            })
-            .child(lines);
-        Some(
-            v_flex()
-                .debug_selector(|| "run-messages".into())
-                .overflow_hidden()
-                .map(|d| {
-                    if alone {
-                        fill(d)
-                    } else {
-                        d.flex_none().border_b_1().border_color(c.border)
-                    }
-                })
-                .child(header)
-                .child(list),
-        )
-    }
-
-    /// Export: saves the result in the format picked in Settings.
-    fn export_button(
-        has_result: bool,
-        format: skimrow_config::ExportFormat,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        Button::new("export")
-            .ghost()
-            .tab_stop(false)
-            .icon(Icon::empty().path("icons/download.svg"))
-            .tooltip_with_action(
-                format!(
-                    "Export result as {} (format: Settings)",
-                    export::export_label(format)
-                ),
-                &ExportResult,
-                None,
-            )
-            .disabled(!has_result)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_default(cx)))
-    }
-
-    /// The loader over a running tab's results: an animated spinner, on a
-    /// blank pane or over the previous rows, dimmed. Either way it
-    /// `occlude()`s what's under it — no click, hover or wheel reaches the grid
-    /// until the run is over (its keys are ignored meanwhile too) — and a
-    /// click on it asks whether to cancel the query.
-    fn loading_overlay(
-        tab_id: u64,
-        loader: Loader,
-        label: Option<String>,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let backdrop = match loader {
-            Loader::Blank => c.center,
-            Loader::OverData => c.center.opacity(0.6),
-        };
-        div()
-            .id("loading-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(backdrop)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.ask_cancel(tab_id, cx)))
-            .child(spinner().color(c.fg_dim).large())
-            // What it's waiting for, once that takes a while.
-            .children(label.map(|text| {
-                div()
-                    .debug_selector(|| "loader-label".into())
-                    .text_sm()
-                    .text_color(c.fg_dim)
-                    .child(text)
-            }))
-    }
-
     /// "Cancel the running query?" — asked by a click on a tab's loader.
-    fn render_confirm_cancel(&self, tab_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_confirm_cancel(&self, ask: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
+        let tab_id = ask.tab;
         let title = self
             .tab(tab_id, cx)
             .map(|t| t.title.clone())
@@ -1476,10 +727,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("cancel-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.cancel_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.cancel_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1490,8 +740,8 @@ impl Workspace {
                             Button::new("confirm-cancel")
                                 .label(confirm)
                                 .danger()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.confirm_cancel(tab_id, cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_cancel(cx)
                                 })),
                         ),
                 );
@@ -1537,10 +787,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("discard-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.discard_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.discard_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1632,11 +881,12 @@ impl Workspace {
     /// (one transaction; its BEGIN / COMMIT aren't shown), for review first.
     fn render_confirm_apply(
         &self,
-        tab_id: u64,
+        ask: &Confirm,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = palette(cx);
+        let tab_id = ask.tab;
         let mono = cx.theme().mono_font_family.clone();
         let stmts = self.pending_statements(tab_id, cx);
         let n = stmts.len();
@@ -1696,10 +946,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("apply-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.apply_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.apply_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1710,676 +959,13 @@ impl Workspace {
                             Button::new("apply-confirm")
                                 .label("Apply")
                                 .primary()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.confirm_apply(tab_id, cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_apply(cx)
                                 })),
                         ),
                 );
         let width = px(760.).min(window.viewport_size().width - px(80.));
         self.modal_layer(v_flex().mt(px(90.)).w(width).child(body), cx)
-    }
-
-    /// The last run's error, across the top of the results: the message
-    /// (DETAIL / HINT under it), its SQLSTATE, and — while the text it ran
-    /// from is unedited — a link that puts the cursor where it happened (the
-    /// spot is underlined in the editor, or its Table tab box tinted).
-    fn render_run_error(tab: &Tab, c: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let err = tab.run_error.as_ref()?;
-        let tab_id = tab.id;
-        let spot = err.at.map(|at| match at {
-            tab::ErrorAt::Editor { line, col } => {
-                format!("Line {}, column {}", line + 1, col + 1)
-            }
-            tab::ErrorAt::Clause { clause, col } => {
-                format!("{}, column {}", clause.keyword(), col + 1)
-            }
-        });
-        let link = cx.theme().blue;
-        let extra = |label: &'static str, text: &Option<String>| {
-            text.as_ref().map(|t| {
-                div()
-                    .text_xs()
-                    .text_color(c.fg_dim)
-                    .child(format!("{label}: {t}"))
-            })
-        };
-        Some(
-            h_flex()
-                .debug_selector(|| "run-error".into())
-                .flex_none()
-                .items_start()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .max_h(px(140.))
-                .overflow_hidden()
-                .bg(c.danger.opacity(0.08))
-                .border_b_1()
-                .border_color(c.danger.opacity(0.4))
-                .child(
-                    div().flex_none().pt(px(2.)).child(
-                        Icon::empty()
-                            .path("icons/circle-x.svg")
-                            .small()
-                            .text_color(c.danger),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(2.))
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c.danger)
-                                        .child(err.message.clone()),
-                                )
-                                .children(spot.map(|spot| {
-                                    div()
-                                        .id("run-error-goto")
-                                        .text_xs()
-                                        .text_color(link)
-                                        .cursor_pointer()
-                                        .hover(|s| s.underline())
-                                        .child(spot)
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.go_to_error(tab_id, window, cx)
-                                            },
-                                        ))
-                                })),
-                        )
-                        .children(extra("DETAIL", &err.detail))
-                        .children(extra("HINT", &err.hint)),
-                )
-                .children(err.code.clone().map(|code| {
-                    div()
-                        .flex_none()
-                        .pt(px(2.))
-                        .text_xs()
-                        .text_color(c.fg_dim)
-                        .child(code)
-                }))
-                .child(
-                    Button::new("run-error-close")
-                        .ghost()
-                        .xsmall()
-                        .tab_stop(false)
-                        .icon(Icon::empty().path("icons/close.svg"))
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dismiss_run_error(tab_id, cx)
-                        })),
-                ),
-        )
-    }
-
-    /// A Table tab's WHERE / ORDER BY / LIMIT strip, built like Zed's "Search
-    /// threads…" box: one full-width bar with no field chrome — a muted icon and
-    /// the SQL keyword, a borderless input that reads as the rest of the clause,
-    /// and a clear button once there's something to clear (not on LIMIT, where
-    /// empty means every row). The focused box lights up in place of a focus
-    /// border, and turns red when the last run failed on its text (the error
-    /// itself is in the banner under the bar). Enter (or Run / refresh) applies them all.
-    fn render_filter_bar(
-        tab: &Tab,
-        browse: &tab::TableBrowse,
-        window: &Window,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let tab_id = tab.id;
-        let field = |id: &'static str,
-                     icon: &'static str,
-                     keyword: &'static str,
-                     clause: Clause,
-                     input: &Entity<EditorState>,
-                     clearable: bool,
-                     cx: &Context<Self>| {
-            let state = input.read(cx);
-            let failed = browse.clause_error == Some(clause);
-            let tint = if failed {
-                c.danger
-            } else if state.focus_handle(cx).is_focused(window) {
-                c.fg
-            } else {
-                c.fg_dim
-            };
-            let clear = (clearable && !state.value().is_empty()).then(|| {
-                let input = input.clone();
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/close.svg").text_color(c.fg_dim))
-                    .tooltip("Clear")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        input.update(cx, |i, cx| {
-                            i.replace_all("", window, cx);
-                            i.focus(window, cx);
-                        });
-                        this.apply_where(tab_id, cx);
-                    }))
-            });
-            h_flex()
-                .h(px(24.))
-                .min_w(px(0.))
-                .px_1p5()
-                .gap_1p5()
-                .items_center()
-                .rounded_md()
-                // The run failed on this box's text: the whole box says so.
-                // (The border is always there, so the text doesn't shift.)
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .when(failed, |d| {
-                    d.bg(c.danger.opacity(0.12))
-                        .border_color(c.danger.opacity(0.5))
-                })
-                .child(tree_icon(icon, tint))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tint)
-                        .child(keyword),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        // Tab moves between fields here, it doesn't indent.
-                        .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                            cx.stop_propagation();
-                            this.step_focus(true, window, cx);
-                        }))
-                        .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
-                            cx.stop_propagation();
-                            this.step_focus(false, window, cx);
-                        }))
-                        // As tall as its text and padding, wider than the box: the row
-                        // centers it, which centers the text.
-                        .child(Editor::new(input).appearance(false).small().h(px(25.))),
-                )
-                .children(clear)
-        };
-        let filter = field(
-            "clear-where",
-            "icons/list-filter.svg",
-            "WHERE",
-            Clause::Where,
-            &browse.where_input,
-            true,
-            cx,
-        );
-        let order = field(
-            "clear-order",
-            "icons/arrow-up-down.svg",
-            "ORDER BY",
-            Clause::OrderBy,
-            &browse.order_input,
-            true,
-            cx,
-        );
-        let limit = field(
-            "clear-limit",
-            "icons/hash.svg",
-            "LIMIT",
-            Clause::Limit,
-            &browse.limit_input,
-            false,
-            cx,
-        );
-        let divider = || div().flex_none().w(px(1.)).h(px(16.)).bg(c.border);
-        h_flex()
-            .h(px(32.))
-            .flex_none()
-            .pl_3()
-            .pr_2()
-            .gap_3()
-            .items_center()
-            .bg(c.center)
-            .border_b_1()
-            .border_color(c.border)
-            // The inputs hold SQL: set them (and their keywords) in the code font.
-            .font_family(cx.theme().mono_font_family.clone())
-            .child(filter.flex_1())
-            .child(divider())
-            .child(order.flex_none().w(relative(0.32)))
-            .child(divider())
-            .child(limit.flex_none().w(px(124.)))
-    }
-
-    /// A Table tab's pager: `« ‹ 501–1000 of 12000 › »`. A page is LIMIT rows,
-    /// so without a LIMIT there's nothing to page; it also holds still while a
-    /// query runs (over staged edits a page turn asks first: it re-reads the
-    /// rows, which drops them). There's more to see while a page comes back full
-    /// — or, once the total is known, until it's reached. The total comes from
-    /// the `count(*)` that "last page" runs (not one per load: it can be slow on
-    /// a big table).
-    fn render_pager(tab: &Tab, c: Colors, cx: &Context<Self>) -> impl IntoElement {
-        let tab_id = tab.id;
-        let loaded = tab.edits.rows.loaded_len();
-        let (back, more) = tabs::page_moves(tab, cx);
-        let mut label = if loaded == 0 {
-            "No rows".to_string()
-        } else {
-            let (from, to) = (tab.first_row + 1, tab.first_row + loaded);
-            format!("{}–{}", util::grouped(from), util::grouped(to))
-        };
-        if let Some(total) = tab.browse().and_then(|b| b.total_rows) {
-            label.push_str(&format!(" of {}", util::grouped(total)));
-        }
-        let step = |id: &'static str,
-                    icon: &'static str,
-                    tip: &'static str,
-                    key: &dyn Action,
-                    to: PageMove,
-                    on: bool| {
-            Button::new(id)
-                .ghost()
-                .tab_stop(false)
-                .icon(Icon::empty().path(icon))
-                .tooltip_with_action(tip, key, None)
-                .disabled(!on)
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.go_page(tab_id, to, cx)),
-                )
-        };
-        h_flex()
-            .gap_1()
-            .items_center()
-            .child(step(
-                "page-first",
-                "icons/chevrons-left.svg",
-                "First page",
-                &PageFirst,
-                PageMove::First,
-                back,
-            ))
-            .child(step(
-                "page-prev",
-                "icons/chevron-left.svg",
-                "Previous page",
-                &PagePrev,
-                PageMove::Prev,
-                back,
-            ))
-            .child(
-                div()
-                    .min_w(px(72.))
-                    .px_1()
-                    .flex()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(c.fg_dim)
-                    .child(label),
-            )
-            .child(step(
-                "page-next",
-                "icons/chevron-right.svg",
-                "Next page",
-                &PageNext,
-                PageMove::Next,
-                more,
-            ))
-            .child(step(
-                "page-last",
-                "icons/chevrons-right.svg",
-                "Last page",
-                &PageLast,
-                PageMove::Last,
-                more,
-            ))
-    }
-
-    /// The tab's content over the value pane, sharing the height by
-    /// `Tab.value_split` with a handle to drag (double-click: back to the
-    /// default). Flex weights, no percentages — see `editor_split`.
-    fn value_split(
-        tab: &Tab,
-        body: AnyElement,
-        cell_multi: &Entity<TextareaState>,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let tab_id = tab.id;
-        let split = tab.value_split;
-        let handle = split_handle("value-split-handle", c)
-            .on_drag(ValueSplitDrag(tab_id), |drag, _, _, cx| {
-                cx.stop_propagation();
-                cx.new(|_| drag.clone())
-            })
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                if e.click_count() == 2 {
-                    if let Some(mut tab) = this.tab_mut(tab_id, cx) {
-                        tab.value_split = tab::VALUE_SPLIT;
-                    }
-                    cx.notify();
-                }
-            }));
-        fill(v_flex())
-            .debug_selector(|| "value-split".into())
-            .overflow_hidden()
-            .on_drag_move(
-                cx.listener(move |this, e: &DragMoveEvent<ValueSplitDrag>, _, cx| {
-                    if e.drag(cx).0 == tab_id {
-                        let y = e.event.position.y - e.bounds.top();
-                        this.set_value_split(tab_id, y, e.bounds.size.height, cx);
-                    }
-                }),
-            )
-            .child(
-                weighted(v_flex(), split)
-                    .debug_selector(|| "value-above".into())
-                    .overflow_hidden()
-                    .child(body),
-            )
-            .child(handle)
-            .child(
-                weighted(v_flex(), 1. - split)
-                    .debug_selector(|| "value-pane".into())
-                    .overflow_hidden()
-                    .child(Self::value_pane(tab, cell_multi, c, cx)),
-            )
-    }
-
-    /// The value pane: a cell's value in full, for one that doesn't fit the
-    /// grid's one-line editor. Enter inserts a line break, so saving is
-    /// Ctrl/Cmd+Enter or Save; Esc leaves it like any other cell edit.
-    fn value_pane(
-        tab: &Tab,
-        cell_multi: &Entity<TextareaState>,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let (row, col) = tab.editing.unwrap_or_default();
-        let name = tab
-            .headers
-            .get(col)
-            .cloned()
-            .unwrap_or_else(|| format!("column {}", col + 1));
-        let value = cell_multi.read(cx).value();
-        let size = value_size(&value);
-        let mono = cx.theme().mono_font_family.clone();
-        let save_keys = if cfg!(target_os = "macos") {
-            "Cmd+Enter"
-        } else {
-            "Ctrl+Enter"
-        };
-        let header = h_flex()
-            .flex_none()
-            .h(px(32.))
-            .px_3()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(c.border)
-            .text_xs()
-            .text_color(c.fg_dim)
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_color(c.fg)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .child(format!("row {} · {size}", tab.first_row + row + 1)),
-            )
-            .child(div().flex_none().child(format!("{save_keys} to save")))
-            .child(
-                Button::new("value-cancel")
-                    .tab_stop(false)
-                    .label("Cancel")
-                    .ghost()
-                    .xsmall()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.cancel_cell_edit(cx);
-                        this.pending_grid_focus = true;
-                    })),
-            )
-            .child(
-                Button::new("value-save")
-                    .tab_stop(false)
-                    .label("Save")
-                    .primary()
-                    .xsmall()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.commit_cell_edit(cx);
-                        this.pending_grid_focus = true;
-                    })),
-            );
-        let input = Textarea::new(cell_multi)
-            .appearance(false)
-            .font_family(mono)
-            .flex_grow(1.)
-            .flex_basis(px(0.))
-            .min_h(px(0.));
-        fill(v_flex()).bg(c.center).child(header).child(input)
-    }
-
-    /// The EXPLAIN plan view: a header with a close button and a scrollable
-    /// monospace body (one row per plan line, horizontally scrollable so long
-    /// lines aren't clipped).
-    fn plan_view(
-        tab_id: u64,
-        plan: &str,
-        analyze: bool,
-        c: Colors,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let mut lines = v_flex().p_2().gap(px(1.));
-        for line in plan.lines() {
-            lines = lines.child(
-                div()
-                    .whitespace_nowrap()
-                    .text_color(c.fg)
-                    .child(line.to_string()),
-            );
-        }
-        fill(v_flex())
-            .bg(c.center)
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .items_center()
-                    .justify_between()
-                    .bg(c.header)
-                    .border_b_1()
-                    .border_color(c.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.fg_dim)
-                            .child(if analyze {
-                                "QUERY PLAN — EXPLAIN ANALYZE"
-                            } else {
-                                "QUERY PLAN"
-                            }),
-                    )
-                    .child(
-                        Button::new("close-plan")
-                            .ghost()
-                            .tab_stop(false)
-                            .icon(Icon::empty().path("icons/close.svg").text_color(c.fg))
-                            .tooltip("Close plan")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.close_plan(tab_id, cx)
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("plan-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_x_scroll()
-                    .overflow_y_scroll()
-                    .text_sm()
-                    .font_family(mono)
-                    .child(lines),
-            )
-    }
-
-    /// Whether the bottom panel shows at all: the query log, Messages or the
-    /// terminal is toggled on in the status bar.
-    fn bottom_visible(&self) -> bool {
-        self.settings.show_query_log || self.settings.show_messages || self.terminal_shown()
-    }
-
-    /// The bottom panel, left to right: query log | messages | terminal. The
-    /// last one shown takes the width that's left; the others keep a fixed one.
-    fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = palette(cx);
-        let terminal = self.terminal.as_ref().filter(|_| self.terminal_open);
-        let show_right = self.settings.show_messages;
-
-        let mut log_list = v_flex().p_1().gap(px(1.));
-        for e in self.log.entries.iter().rev() {
-            let glyph = if e.ok { "✓" } else { "✗" };
-            log_list = log_list.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(if e.ok { c.fg } else { c.danger })
-                    .truncate()
-                    .child(format!("{glyph}  {}", oneline(&e.sql))),
-            );
-        }
-        // Next to the right pane it keeps a fixed width; alone it takes the
-        // whole panel.
-        let log_panel = v_flex()
-            .h_full()
-            .overflow_hidden()
-            .map(|d| {
-                if terminal.is_some() {
-                    d.w(SIDE_W).flex_none().border_r_1().border_color(c.border)
-                } else if show_right {
-                    d.w(LOG_W).flex_none().border_r_1().border_color(c.border)
-                } else {
-                    d.flex_1().min_w(px(0.))
-                }
-            })
-            .child(section_header("QUERY LOG", c))
-            .child(
-                div()
-                    .id("log-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(log_list),
-            );
-
-        let right = v_flex()
-            .h_full()
-            .overflow_hidden()
-            .map(|d| {
-                if terminal.is_some() {
-                    d.w(SIDE_W).flex_none().border_r_1().border_color(c.border)
-                } else {
-                    d.flex_grow(1.)
-                }
-            })
-            .child(section_header("MESSAGES", c))
-            .child(
-                div()
-                    .id("messages-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(c.fg)
-                    .child(self.status.clone()),
-            );
-
-        h_flex()
-            .size_full()
-            .overflow_hidden()
-            .bg(c.messages)
-            .border_t_1()
-            .border_color(c.border)
-            .when(self.settings.show_query_log, |d| d.child(log_panel))
-            .when(show_right, |d| d.child(right))
-            .children(terminal.map(|t| Self::terminal_pane(t, c, cx)))
-    }
-
-    /// The terminal's pane: what it runs in the header, with a button that
-    /// ends it; the view itself in the theme's colors (see `terminal.rs`).
-    fn terminal_pane(
-        term: &crate::terminal::Terminal,
-        c: Colors,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let header = section_header("TERMINAL", c)
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .font_weight(FontWeight::NORMAL)
-                    .child(term.command.clone()),
-            )
-            .child(
-                div()
-                    .id("terminal-close")
-                    .flex_none()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c.hover))
-                    .child(Icon::empty().path("icons/close.svg").xsmall())
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Close terminal (ends the shell)")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_terminal(window, cx)
-                    })),
-            );
-        // The view fills its box with `size_full`; an absolutely inset box has
-        // a definite size for those percentages to resolve against at any
-        // scale (see the editor-split note in docs/dev/gpui.md).
-        let body = div()
-            .flex_1()
-            .min_h(px(0.))
-            .relative()
-            .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .child(term.view.clone()),
-            );
-        v_flex()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .overflow_hidden()
-            .child(header)
-            .child(body)
     }
 
     /// Zed-style status bar along the window's bottom edge: toggles for the
@@ -2440,7 +1026,7 @@ impl Workspace {
                     "icons/square-terminal.svg",
                     "Terminal",
                     &ToggleTerminal,
-                    self.terminal_shown(),
+                    self.terminal_shown(cx),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2715,8 +1301,8 @@ impl Workspace {
         } else {
             let mut list = v_flex().p_1().gap(px(2.));
             for (i, e) in self.settings.connections.iter().enumerate() {
-                let active =
-                    self.conn.is_some() && self.cfg.as_ref().is_some_and(|cur| cur.name == e.name);
+                let active = self.conn(cx).is_some()
+                    && self.conn_cfg(cx).is_some_and(|cur| cur.name == e.name);
                 let mut subtitle = format!("{}@{}:{}/{}", e.user, e.host, e.port, e.dbname);
                 if let Some(ssh) = &e.ssh {
                     subtitle.push_str(&format!(" via {}", ssh.host));
@@ -2813,7 +1399,7 @@ impl Workspace {
     fn render_confirm_restart(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let version = self
-            .update
+            .update_state(cx)
             .release()
             .map(|r| r.version.to_string())
             .unwrap_or_default();
@@ -2861,12 +1447,15 @@ impl Workspace {
 
     /// "Save changes to …?" before a step drops File tabs with unsaved
     /// changes (closing them, switching connections, closing the window).
-    fn render_confirm_unsaved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_confirm_unsaved(
+        &self,
+        ask: &files::Unsaved,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = palette(cx);
-        let names: Vec<String> = self
-            .unsaved
+        let names: Vec<String> = ask
+            .tabs
             .iter()
-            .flat_map(|u| &u.tabs)
             .filter_map(|&id| self.tab(id, cx))
             .map(|t| {
                 t.file_path()
@@ -2874,12 +1463,10 @@ impl Workspace {
                     .unwrap_or_else(|| t.title.clone())
             })
             .collect();
-        let title = match self.unsaved.iter().flat_map(|u| &u.tabs).count() {
+        let title = match ask.tabs.len() {
             1 => format!(
                 "Save changes to {}?",
-                self.unsaved
-                    .as_ref()
-                    .and_then(|u| self.tab(u.tabs[0], cx))
+                self.tab(ask.tabs[0], cx)
                     .map(|t| t.title.clone())
                     .unwrap_or_default()
             ),
@@ -2938,11 +1525,12 @@ impl Workspace {
     /// `keynav::SHORTCUTS`, flowed into two columns.
     fn render_shortcuts(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        let column = |sections: &'static [ShortcutSection]| {
+        let column = |sections: &'static [ShortcutSection], window: &Window| {
             let mut col = v_flex().flex_1().min_w(px(0.));
             for (title, keys) in sections.iter().copied() {
                 let mut list = v_flex().px_3().py_1().gap(px(2.));
                 for (action, key) in keys.iter().copied() {
+                    let key = shown_keys(key, window);
                     list = list.child(
                         h_flex()
                             .py(px(2.))
@@ -2984,8 +1572,8 @@ impl Workspace {
                         .min_h(px(0.))
                         .items_start()
                         .overflow_y_scroll()
-                        .child(column(&SHORTCUTS[..split]))
-                        .child(column(&SHORTCUTS[split..])),
+                        .child(column(&SHORTCUTS[..split], window))
+                        .child(column(&SHORTCUTS[split..], window)),
                 )
                 .child(
                     h_flex()
@@ -3009,25 +1597,40 @@ impl Workspace {
         )
     }
 
-    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let query = self.palette_input.read(cx).value().to_lowercase();
-        let mut list = v_flex().p_1().gap(px(1.));
-        for (label, cmd) in PALETTE_COMMANDS.iter().copied() {
+        let mut list = v_flex()
+            .id("palette-commands")
+            .p_1()
+            .gap(px(1.))
+            .max_h(window.viewport_size().height - px(200.))
+            .overflow_y_scroll();
+        for (label, item) in self.palette_commands(cx) {
             if !query.is_empty() && !label.to_lowercase().contains(&query) {
                 continue;
             }
+            let keys = menu::key_hint(
+                item.hint.as_deref().unwrap_or(item.action.as_ref()),
+                item.keys_in,
+                window,
+            );
+            let action = item.action;
             list = list.child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("cmd-{label}")))
                     .px_3()
                     .py_2()
+                    .gap_3()
+                    .justify_between()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(c.fg)
+                    .hover(|s| s.bg(c.hover))
                     .child(label)
+                    .children(keys)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.run_command(cmd, window, cx)
+                        this.run_palette_command(action.boxed_clone(), window, cx)
                     })),
             );
         }
@@ -3060,12 +1663,11 @@ impl Workspace {
     /// `window_control_area` hit-test hints; on Linux we wire the actions.
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        let connected = self.conn.is_some();
-        let conn_name = match &self.connecting {
+        let connected = self.conn(cx).is_some();
+        let conn_name = match self.connecting(cx) {
             Some(connecting) if !connected => format!("Connecting to {}…", connecting.name),
             _ => self
-                .cfg
-                .as_ref()
+                .conn_cfg(cx)
                 .filter(|_| connected)
                 .map(|cfg| cfg.name.clone())
                 .unwrap_or_else(|| "Not connected".into()),
@@ -3106,7 +1708,7 @@ impl Workspace {
                 )
             })
             .child(div().w(px(1.)).h(px(14.)).bg(c.border))
-            .child(match self.connecting.as_ref().filter(|c| !c.connected()) {
+            .child(match self.connecting(cx).filter(|c| !c.connected()) {
                 // Connecting: a spinner where the dot goes, and to whom.
                 Some(_) => spinner().color(c.fg_dim).xsmall().into_any_element(),
                 None => div().size(px(7.)).rounded_full().bg(dot).into_any_element(),
@@ -3194,7 +1796,7 @@ impl Workspace {
     /// once there is something to click — a downloaded update, or a newer
     /// release this copy can't install itself (opens its page).
     fn render_update_button(&self, c: Colors, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let inner = match &self.update {
+        let inner = match self.update_state(cx) {
             UpdateState::Ready { release, .. } => Button::new("update-restart")
                 .small()
                 .tab_stop(false)
@@ -3307,9 +1909,9 @@ impl Render for Workspace {
         // connections change from windowless contexts, so diff it here rather
         // than threading a `&mut Window` into `conn.rs`.
         let title = window_title(
-            self.cfg
+            self.conn_cfg(cx)
                 .as_ref()
-                .filter(|_| self.conn.is_some())
+                .filter(|_| self.conn(cx).is_some())
                 .map(|cfg| cfg.name.as_str()),
         );
         if title != self.window_title {
@@ -3336,11 +1938,12 @@ impl Render for Workspace {
         self.tick_wait_labels(cx);
         self.flush_pending_key(window, cx);
         // Filter cleared from a window-less context (connection switch).
-        if self.tree.pending_clear_filter {
-            self.tree.pending_clear_filter = false;
-            self.tree
-                .filter_input
-                .update(cx, |i, cx| i.replace_all("", window, cx));
+        let clear = self
+            .tree
+            .update(cx, |t, _| std::mem::take(&mut t.pending_clear_filter));
+        if clear {
+            let input = self.tree.read(cx).filter_input.clone();
+            input.update(cx, |i, cx| i.replace_all("", window, cx));
         }
         self.flush_pending_focus(window, cx);
         // A dialog came up over an open menu (a key, or the menu's own item).
@@ -3367,7 +1970,7 @@ impl Render for Workspace {
                 cx.notify();
             }
         }
-        let center = self.render_center(window, cx).into_any_element();
+        let center = self.render_center(cx).into_any_element();
         let top = h_resizable("skimrow-top")
             .child(
                 resizable_panel()
@@ -3383,9 +1986,9 @@ impl Render for Workspace {
         // Hidden from the status bar, the bottom panel stays in the group as an
         // invisible panel (so its height is remembered for the next show) and
         // the top one, uncapped, fills the space.
-        let bottom = self.bottom_visible();
+        let bottom = self.bottom_visible(cx);
         // A terminal wants more height than the log / messages do.
-        let bottom_max = if self.terminal_shown() {
+        let bottom_max = if self.terminal_shown(cx) {
             px(1000.)
         } else {
             px(460.)
@@ -3560,7 +2163,7 @@ impl Render for Workspace {
         }
 
         // The tree's keyboard-opened context menu, anchored under its row.
-        if let Some((menu, at)) = &self.tree.menu {
+        if let Some((menu, at)) = &self.sidebar_menu {
             root = root.child(
                 deferred(
                     anchored()
@@ -3571,75 +2174,52 @@ impl Render for Workspace {
                 .with_priority(1),
             );
         }
-        // The query it asks about finished meanwhile: nothing left to cancel.
-        if let Some(Modal::ConfirmCancel(id)) = self.modal {
-            if !self.tab(id, cx).is_some_and(|t| t.running) {
-                self.modal = None;
+        // A question whose subject went meanwhile is closed: the query it
+        // asks about finished, the changes or unsaved files it asks about are
+        // gone (applied, undone, saved, the tab closed), nothing is left to
+        // restart into.
+        let stale = match &self.modal {
+            Some(Modal::ConfirmCancel(ask)) => !self.tab(ask.tab, cx).is_some_and(|t| t.running),
+            Some(Modal::ConfirmApply(ask)) => {
+                self.tab(ask.tab, cx).is_none_or(|t| !t.edits.has_changes())
             }
-        }
-        // The host-key question is only good while its dialog is up.
-        if self.modal != Some(Modal::TrustHostKey) {
-            self.host_key = None;
-        }
-        // Its changes are gone (tab closed, reloaded): nothing to apply.
-        if let Some(Modal::ConfirmApply(id)) = self.modal {
-            if self.tab(id, cx).is_none_or(|t| !t.edits.has_changes()) {
-                self.modal = None;
-            }
-        }
-        // The unsaved-changes question lives only as long as its dialog (Esc /
-        // the backdrop = Cancel), and goes once none of its files is changed.
-        if self.modal != Some(Modal::ConfirmUnsaved) {
-            self.unsaved = None;
-        } else if self
-            .unsaved
-            .as_ref()
-            .is_none_or(|u| self.dirty_files(&u.tabs, cx).is_empty())
-        {
-            self.modal = None;
-            self.unsaved = None;
-        }
-        // The staged changes it asks about are gone (applied, undone, the tab
-        // closed): nothing left to ask. It lives only as long as its dialog.
-        if self.modal != Some(Modal::ConfirmDiscard) {
-            self.discard = None;
-        } else if self.discard.as_ref().is_none_or(|d| {
-            d.tabs
+            Some(Modal::ConfirmUnsaved(ask)) => self.dirty_files(&ask.tabs, cx).is_empty(),
+            Some(Modal::ConfirmDiscard(ask)) => ask
+                .tabs
                 .iter()
-                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied()))
-        }) {
-            self.modal = None;
-            self.discard = None;
-        }
-        // Nothing to restart into any more (installing, or it failed).
-        if self.modal == Some(Modal::ConfirmRestart)
-            && !matches!(self.update, UpdateState::Ready { .. })
-        {
+                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
+            Some(Modal::ConfirmRestart) => {
+                !matches!(self.update_state(cx), UpdateState::Ready { .. })
+            }
+            _ => false,
+        };
+        if stale {
             self.modal = None;
         }
-        let dialog = match self.modal {
+        let dialog = match &self.modal {
             Some(Modal::Connections) => {
                 Some(self.render_conn_manager(window, cx).into_any_element())
             }
             Some(Modal::Settings) => Some(self.render_settings(window, cx).into_any_element()),
             Some(Modal::Shortcuts) => Some(self.render_shortcuts(window, cx).into_any_element()),
-            Some(Modal::Palette) => Some(self.render_palette(cx).into_any_element()),
-            Some(Modal::ConfirmCancel(id)) => {
-                Some(self.render_confirm_cancel(id, cx).into_any_element())
+            Some(Modal::Palette) => Some(self.render_palette(window, cx).into_any_element()),
+            Some(Modal::ConfirmCancel(ask)) => {
+                Some(self.render_confirm_cancel(ask, cx).into_any_element())
             }
-            Some(Modal::ConfirmApply(id)) => {
-                Some(self.render_confirm_apply(id, window, cx).into_any_element())
-            }
+            Some(Modal::ConfirmApply(ask)) => Some(
+                self.render_confirm_apply(ask, window, cx)
+                    .into_any_element(),
+            ),
             Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
-            Some(Modal::ConfirmUnsaved) => Some(self.render_confirm_unsaved(cx).into_any_element()),
-            Some(Modal::ConfirmDiscard) => self
-                .discard
-                .as_ref()
-                .map(|ask| self.render_confirm_discard(ask, cx).into_any_element()),
-            Some(Modal::TrustHostKey) => self
-                .host_key
-                .as_ref()
-                .map(|(key, _)| self.render_trust_host_key(key, cx).into_any_element()),
+            Some(Modal::ConfirmUnsaved(ask)) => {
+                Some(self.render_confirm_unsaved(ask, cx).into_any_element())
+            }
+            Some(Modal::ConfirmDiscard(ask)) => {
+                Some(self.render_confirm_discard(ask, cx).into_any_element())
+            }
+            Some(Modal::TrustHostKey(ask)) => {
+                Some(self.render_trust_host_key(&ask.key, cx).into_any_element())
+            }
             None => None,
         };
         root.children(dialog)
@@ -3648,7 +2228,7 @@ impl Render for Workspace {
 
 impl Workspace {
     /// Keyboard-navigation handlers, all on the workspace root: every action is
-    /// bound to a key context (see `keynav::bind_nav_keys`), so it only ever
+    /// bound to a key context (see `keynav::bind_keys`), so it only ever
     /// arrives from the pane it belongs to.
     fn nav_actions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         // Pane / tab chords: swallowed behind a dialog (they act on what it
@@ -3720,7 +2300,7 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefreshSchemas, _, cx| {
-                if !this.modal_open() && this.conn.is_some() {
+                if !this.modal_open() && this.conn(cx).is_some() {
                     this.connect_or_refresh(cx)
                 }
             }))
@@ -3847,12 +2427,12 @@ impl Workspace {
 /// flex, not `size_full`'s percentage (see `editor_split` for why). `min_*(0)`
 /// lets it shrink below its content: a wide grid must scroll, not stretch
 /// every ancestor (the "can't scroll right" clamp chain).
-fn fill<E: Styled>(e: E) -> E {
+pub(super) fn fill<E: Styled>(e: E) -> E {
     weighted(e, 1.)
 }
 
 /// `fill`, taking `weight` of the free space next to its weighted siblings.
-fn weighted<E: Styled>(mut e: E, weight: f32) -> E {
+pub(super) fn weighted<E: Styled>(mut e: E, weight: f32) -> E {
     let style = e.style();
     style.flex_grow = Some(weight);
     style.flex_shrink = Some(1.);
@@ -3860,7 +2440,7 @@ fn weighted<E: Styled>(mut e: E, weight: f32) -> E {
 }
 
 /// A split's divider: a thin line in a slightly taller grab zone.
-fn split_handle(id: &'static str, c: Colors) -> gpui::Stateful<gpui::Div> {
+pub(super) fn split_handle(id: &'static str, c: Colors) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_none()
@@ -3874,7 +2454,7 @@ fn split_handle(id: &'static str, c: Colors) -> gpui::Stateful<gpui::Div> {
 
 /// "4 lines · 45 chars" for the value pane's header; an empty value saves as
 /// NULL, and says so.
-fn value_size(value: &str) -> String {
+pub(super) fn value_size(value: &str) -> String {
     if value.is_empty() {
         return "NULL".into();
     }
@@ -3890,7 +2470,7 @@ fn value_size(value: &str) -> String {
 
 /// Drag payload of the divider above the value pane (its tab id).
 #[derive(Clone)]
-struct ValueSplitDrag(u64);
+pub(super) struct ValueSplitDrag(pub(super) u64);
 
 impl Render for ValueSplitDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -3900,7 +2480,7 @@ impl Render for ValueSplitDrag {
 
 /// Drag payload of a Query tab's editor / results divider (its tab id).
 #[derive(Clone)]
-struct EditorSplitDrag(u64);
+pub(super) struct EditorSplitDrag(pub(super) u64);
 
 impl Render for EditorSplitDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -3990,7 +2570,7 @@ fn tab_edges<E: Styled>(chip: E, idx: usize, active: Option<usize>, n: usize) ->
     }
 }
 
-fn tree_icon(path: &'static str, color: Hsla) -> impl IntoElement {
+pub(super) fn tree_icon(path: &'static str, color: Hsla) -> impl IntoElement {
     Icon::empty().path(path).text_color(color).small()
 }
 
@@ -4019,17 +2599,17 @@ fn schema_tree_row(
     let item = entry.item();
     let (meta, tree_state, sel_bounds, refreshing) = match weak.upgrade() {
         Some(ws) => {
-            let ws = ws.read(cx);
-            let meta = ws.tree.meta.get(&item.id).cloned();
+            let tree = ws.read(cx).tree.read(cx);
+            let meta = tree.meta.get(&item.id).cloned();
             // A loaded schema being loaded again (its Refresh): there is no
             // "loading…" row then, so the spinner takes the chevron's place.
-            let refreshing = ws.tree.loads.contains(&item.id)
+            let refreshing = tree.loads.contains(&item.id)
                 && matches!(&meta, Some(NodeMeta::Schema { name })
-                    if ws.tree.schemas.iter().any(|s| &s.name == name && s.relations.is_some()));
+                    if tree.schemas.iter().any(|s| &s.name == name && s.relations.is_some()));
             (
                 meta,
-                Some(ws.tree.state.clone()),
-                Some(ws.tree.sel_bounds.clone()),
+                Some(tree.state.clone()),
+                Some(tree.sel_bounds.clone()),
                 refreshing,
             )
         }
@@ -4259,7 +2839,8 @@ fn file_tree_row(
     let (meta, tree_state, sel_bounds, root, open) = match weak.upgrade() {
         Some(ws) => {
             let ws = ws.read(cx);
-            let meta = ws.files.meta.get(&item.id).cloned();
+            let files = ws.files.read(cx);
+            let meta = files.meta.get(&item.id).cloned();
             // The active tab's file, as Zed marks it.
             let open = match (&meta, ws.active_tab(cx).and_then(|t| t.file_path())) {
                 (Some(files::FileMeta::File(p)), Some(active)) => p.as_path() == active,
@@ -4267,9 +2848,9 @@ fn file_tree_row(
             };
             (
                 meta,
-                Some(ws.files.state.clone()),
-                Some(ws.files.sel_bounds.clone()),
-                ws.files.root.clone(),
+                Some(files.state.clone()),
+                Some(files.sel_bounds.clone()),
+                files.root.clone(),
                 open,
             )
         }
@@ -4373,7 +2954,10 @@ fn file_tree_row(
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         let dir = dir.clone();
-                        weak.update(cx, |this, cx| this.retry_dir(dir, cx)).ok();
+                        weak.update(cx, |this, cx| {
+                            this.files.update(cx, |f, cx| f.retry_dir(dir, cx))
+                        })
+                        .ok();
                     }),
             )
         }
@@ -4458,7 +3042,10 @@ pub(super) fn file_menu(
         files::FileMeta::Dir(dir) => {
             let (d, w) = (dir.clone(), weak.clone());
             let menu = menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
-                w.update(cx, |this, cx| this.load_dir(d.clone(), cx)).ok();
+                w.update(cx, |this, cx| {
+                    this.files.update(cx, |f, cx| f.load_dir(d.clone(), cx))
+                })
+                .ok();
             }));
             paths(menu.separator(), dir)
         }

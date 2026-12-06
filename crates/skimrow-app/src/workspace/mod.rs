@@ -1,5 +1,9 @@
 //! The main application view: schema sidebar, center (SQL editor + results
-//! table), and a bottom area (query log + pending-edit review).
+//! table), and a bottom area (query log, messages, terminal).
+//!
+//! `Workspace` is the window's root entity; the connection, the sidebar's two
+//! trees, the terminal, the updater and each tab are entities of their own
+//! that report to it through events (docs/dev/workspace.md).
 //!
 //! Editing works for any query whose result maps to a single table with a known
 //! primary key (resolved via `DbHandle::describe`). Cells are edited inline in
@@ -34,8 +38,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 mod autoscroll;
+mod bottom;
 pub(crate) mod colors;
 mod conn;
+mod connection;
 mod discard;
 mod edit;
 mod export;
@@ -50,6 +56,7 @@ mod session;
 mod settings;
 mod staged;
 mod tab;
+mod tab_view;
 mod tabs;
 mod tree;
 mod undo;
@@ -60,19 +67,21 @@ mod view;
 use autoscroll::AutoScroll;
 use colors::{palette, Colors};
 use conn::ConnForm;
+use connection::Connection;
 use files::{FileTree, SidebarView};
-pub use keynav::bind_nav_keys;
+pub use keynav::bind_keys;
+#[cfg(test)]
+pub(crate) use keynav::primary;
 use keynav::*;
-pub(crate) use keynav::{ctrl_and_cmd, primary};
-pub use menu::bind_menu_keys;
+use menu::bind_menu_keys;
 use menu::MenuBar;
-use modal::{Modal, ModalFocus};
+use modal::{Confirm, Modal, ModalFocus, TrustHostKey};
 use query::QueryLog;
 use settings::SettingsPage;
 use tab::{Busy, Clause, Loader, PageMove, Tab, TabKind};
 use tree::{NodeMeta, SchemaTree};
 pub use update::init_updates;
-use update::UpdateState;
+use update::{UpdateState, Updater};
 use util::{entry_config, entry_to_config, oneline, order_by_sql, rel_icon, window_title};
 
 actions!(
@@ -96,76 +105,6 @@ actions!(
 
 const ROW_LIMIT: usize = 500;
 
-/// One command-palette entry.
-#[derive(Clone, Copy)]
-enum PaletteCmd {
-    Run,
-    Explain,
-    ExplainAnalyze,
-    Cancel,
-    Refresh,
-    Terminal,
-    Connections,
-    Settings,
-    Shortcuts,
-    FocusTree,
-    FocusFiles,
-    OpenFolder,
-    SaveFile,
-    FocusEditor,
-    FocusGrid,
-    NextTab,
-    PrevTab,
-    CloseTab,
-    ApplyEdits,
-    Undo,
-    Redo,
-    DuplicateRow,
-    Export,
-    CopyTsv,
-    Format,
-    QueryLog,
-    Messages,
-    CheckUpdates,
-    RestartToUpdate,
-    Disconnect,
-    Quit,
-}
-
-const PALETTE_COMMANDS: &[(&str, PaletteCmd)] = &[
-    ("Run query", PaletteCmd::Run),
-    ("Explain query", PaletteCmd::Explain),
-    ("Explain analyze (runs query)", PaletteCmd::ExplainAnalyze),
-    ("Format SQL", PaletteCmd::Format),
-    ("Export result (format: Settings)", PaletteCmd::Export),
-    ("Copy result (TSV) to clipboard", PaletteCmd::CopyTsv),
-    ("Cancel query", PaletteCmd::Cancel),
-    ("Refresh schemas", PaletteCmd::Refresh),
-    ("Manage connections", PaletteCmd::Connections),
-    ("Disconnect", PaletteCmd::Disconnect),
-    ("Open settings", PaletteCmd::Settings),
-    ("Keyboard shortcuts", PaletteCmd::Shortcuts),
-    ("Toggle terminal", PaletteCmd::Terminal),
-    ("Toggle query log", PaletteCmd::QueryLog),
-    ("Toggle messages", PaletteCmd::Messages),
-    ("Focus schema tree", PaletteCmd::FocusTree),
-    ("Focus file tree", PaletteCmd::FocusFiles),
-    ("Open folder for this connection…", PaletteCmd::OpenFolder),
-    ("Save file", PaletteCmd::SaveFile),
-    ("Focus editor / filter", PaletteCmd::FocusEditor),
-    ("Focus result grid", PaletteCmd::FocusGrid),
-    ("Next tab", PaletteCmd::NextTab),
-    ("Previous tab", PaletteCmd::PrevTab),
-    ("Close tab", PaletteCmd::CloseTab),
-    ("Apply staged changes", PaletteCmd::ApplyEdits),
-    ("Undo change", PaletteCmd::Undo),
-    ("Redo change", PaletteCmd::Redo),
-    ("Duplicate row", PaletteCmd::DuplicateRow),
-    ("Check for updates", PaletteCmd::CheckUpdates),
-    ("Restart to update", PaletteCmd::RestartToUpdate),
-    ("Quit", PaletteCmd::Quit),
-];
-
 /// Lightweight milestone logging to stderr, enabled by setting `SKIMROW_LOG`.
 fn log(msg: impl AsRef<str>) {
     if std::env::var_os("SKIMROW_LOG").is_some() {
@@ -177,21 +116,30 @@ fn log(msg: impl AsRef<str>) {
 
 pub struct Workspace {
     db: DbHandle,
-    cfg: Option<ConnectionConfig>,
-    conn: Option<ConnId>,
+    /// The connection (see `connection.rs`).
+    connection: Entity<Connection>,
     status: String,
 
-    /// Sidebar schema tree (model + widget state; see `tree.rs`).
-    tree: SchemaTree,
+    /// Sidebar schema tree (see `tree.rs`).
+    tree: Entity<SchemaTree>,
     /// The sidebar's other view: the connection's folder (see `files.rs`).
-    files: FileTree,
+    files: Entity<FileTree>,
+    /// The folder dialog is up.
+    picking_folder: bool,
+    /// The file-system watcher (none under test, or where the OS refused
+    /// one): the directories the Files view shows and those of the open
+    /// files (`files.rs`).
+    watch: Option<files::FsWatch>,
     /// Which of the two the sidebar shows.
     sidebar: SidebarView,
+    /// A tree row's keyboard-opened context menu and where it shows (either
+    /// tree's).
+    sidebar_menu: Option<(
+        Entity<gpui_component::menu::PopupMenu>,
+        gpui::Point<gpui::Pixels>,
+    )>,
     /// The env connection's folder (it has no saved entry to keep one in).
     env_folder: Option<PathBuf>,
-    /// The unsaved-changes question while its dialog is up: which File tabs,
-    /// and what to do once they're saved or let go.
-    unsaved: Option<files::Unsaved>,
 
     /// Open center tabs and the index of the active one (None = welcome pane).
     tabs: Vec<Entity<Tab>>,
@@ -228,12 +176,6 @@ pub struct Workspace {
     /// Full-value editor for cells whose text spans multiple lines.
     cell_multi: Entity<TextareaState>,
 
-    /// Running `sqls` LSP handle (schema-aware completion), filled on connect.
-    /// Shared with every SQL editor's completion provider.
-    lsp_slot: LspSlot,
-    /// Bumped per `start_lsp`: a server spawned for an older one is dropped.
-    lsp_gen: u64,
-
     log: QueryLog,
 
     /// The dialog showing, if any (see `modal.rs`).
@@ -245,53 +187,24 @@ pub struct Workspace {
     settings_nav: gpui::FocusHandle,
     /// The application menu (see `menu.rs`).
     app_menu: MenuBar,
-    /// The cancel confirmation's "Don't ask again" box (taken on confirm only).
-    cancel_dont_ask: bool,
-    /// The apply-changes dialog's "Don't ask again" box.
-    apply_dont_ask: bool,
-    /// The question before an action drops staged changes, while its dialog
-    /// is up (see `discard.rs`), and its "Don't ask again" box.
-    discard: Option<discard::DiscardAsk>,
-    discard_dont_ask: bool,
     modal_focus: ModalFocus,
     palette_input: Entity<InputState>,
 
-    // Embedded terminal (a bottom panel). Hidden, it keeps running; it goes
-    // when its shell exits or the panel's close button kills it.
-    terminal: Option<crate::terminal::Terminal>,
-    terminal_open: bool,
-    /// Bumped per spawned terminal, so a late "exited" from a replaced one is
-    /// ignored.
-    terminal_gen: u64,
-    /// Settings' shell field, and the shells found on this machine for its
-    /// picker. A pick / Browse lands in `pending_shell` (setting the field
-    /// needs the window, which `render` has).
+    /// The embedded terminal (see `bottom.rs`).
+    terminal: Entity<bottom::TerminalPanel>,
+    /// Settings' shell field. A pick / Browse lands in `pending_shell`
+    /// (setting the field needs the window, which `render` has).
     shell_input: Entity<InputState>,
-    shell_choices: Vec<String>,
     pending_shell: Option<String>,
-    /// The platform's default shell, once found (off the UI thread at startup:
-    /// on Windows it's a PATH scan, which a dead network drive on PATH can
-    /// stall for seconds). `render` then names it in the shell field.
-    default_shell: Option<String>,
+    /// The terminal found the default shell: `render` names it in the shell
+    /// field.
     shell_placeholder_due: bool,
 
     // Connections.
     settings: Settings,
-    passwords: HashMap<String, String>,
     /// Whether the connection manager is showing the add form.
     conn_adding: bool,
     form: ConnForm,
-    /// An SSH server's new host key the trust dialog asks about, and the
-    /// config to connect with once it is trusted.
-    host_key: Option<(skimrow_db::HostKey, ConnectionConfig)>,
-    /// The connect in flight (sidebar + title bar loader), until its schema
-    /// list is in. Dropping it abandons the connect.
-    connecting: Option<conn::Connecting>,
-    /// Bumped by every connect started or cancelled; a result for an older
-    /// one is closed again, never applied.
-    connect_gen: u64,
-    /// Why the last connect didn't happen (the sidebar shows it with Retry).
-    connect_error: Option<String>,
     /// A once-a-second repaint is scheduled while something waits on the
     /// database, so the loaders' elapsed counters move even when the spinners
     /// don't animate (the OS asks for reduced motion).
@@ -307,10 +220,8 @@ pub struct Workspace {
     /// A left-button drag selecting grid rows, while it runs (see `select.rs`).
     row_drag: Option<select::RowDrag>,
 
-    /// The updater (see `update.rs`), and whether its once-a-second repaint
-    /// (download progress) is scheduled.
-    update: UpdateState,
-    update_ticker: bool,
+    /// The updater (see `update.rs`).
+    updater: Entity<Updater>,
 
     /// Focus the active grid on the next render (see `flush_pending_focus`).
     pending_grid_focus: bool,
@@ -388,8 +299,8 @@ impl Workspace {
         .detach();
 
         let form = ConnForm::new(window, cx);
-        let tree = SchemaTree::new(window, cx);
-        let files = FileTree::new(cx);
+        let tree = Self::new_schema_tree(db.clone(), window, cx);
+        let files = Self::new_file_tree(cx);
         // Back from another app: the files may have changed meanwhile (the
         // watcher may have missed it, e.g. on a network drive).
         cx.observe_window_activation(window, |this, window, cx| {
@@ -404,23 +315,6 @@ impl Workspace {
         // started uses it.
         let shell_input =
             cx.new(|cx| InputState::new(window, cx).default_value(settings.terminal_shell.clone()));
-        let shells = cx.background_spawn(async {
-            (
-                crate::terminal::default_shell(),
-                crate::terminal::shell_choices(),
-            )
-        });
-        cx.spawn(async move |this, cx| {
-            let (default, choices) = shells.await;
-            this.update(cx, |this, cx| {
-                this.default_shell = Some(default);
-                this.shell_choices = choices;
-                this.shell_placeholder_due = true;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
         cx.subscribe(&shell_input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let shell = input.read(cx).value().trim().to_string();
@@ -448,29 +342,33 @@ impl Workspace {
             let _ = weak.update(cx, |this, cx| {
                 this.save_window_geometry(window);
                 this.flush_session(cx);
-                this.install_on_quit();
+                this.install_on_quit(cx);
             });
             session::store::flush_scratch();
             true
         });
         // Cmd+Q / an app-level quit skips the window's close hook.
-        cx.on_app_quit(|this, _cx| {
-            this.install_on_quit();
+        cx.on_app_quit(|this, cx| {
+            this.install_on_quit(cx);
             async {}
         })
         .detach();
 
+        let settings_auto_update = settings.auto_update;
+        let root_focus = cx.focus_handle();
+        let terminal = Self::new_terminal(root_focus.clone(), cx);
         let mut this = Self {
+            connection: Self::make_connection(db.clone(), auto.clone(), cx),
             db,
-            cfg: auto.clone(),
-            conn: None,
             status: "Not connected".into(),
             tree,
             files,
+            picking_folder: false,
+            watch: None,
             sidebar: SidebarView::default(),
+            sidebar_menu: None,
             // Handy for the env connection, which has nowhere to save one.
             env_folder: std::env::var_os("SKIMROW_FOLDER").map(PathBuf::from),
-            unsaved: None,
             tabs: Vec::new(),
             active: None,
             next_tab_id: 1,
@@ -486,49 +384,35 @@ impl Workspace {
             window_title: "skimrow".into(),
             cell_input,
             cell_multi,
-            lsp_slot: lsp::new_slot(),
-            lsp_gen: 0,
             log: QueryLog::default(),
             modal: None,
             settings_page: SettingsPage::default(),
             settings_scroll: ScrollHandle::new(),
             settings_nav: cx.focus_handle().tab_stop(true),
             app_menu: MenuBar::default(),
-            cancel_dont_ask: false,
-            apply_dont_ask: false,
-            discard: None,
-            discard_dont_ask: false,
             modal_focus: ModalFocus::new(cx),
             palette_input,
-            terminal: None,
-            terminal_open: false,
-            terminal_gen: 0,
+            terminal,
             shell_input,
-            shell_choices: Vec::new(),
             pending_shell: None,
-            default_shell: None,
             shell_placeholder_due: false,
             settings,
-            passwords: HashMap::new(),
             conn_adding: false,
             form,
-            host_key: None,
-            connecting: None,
-            connect_gen: 0,
-            connect_error: None,
             wait_ticker: false,
             pending_geom: None,
             geom_flush: false,
             autoscroll: None,
             row_drag: None,
-            update: UpdateState::Idle,
-            update_ticker: false,
+            updater: Self::new_updater(settings_auto_update, cx),
             pending_grid_focus: false,
-            root_focus: cx.focus_handle(),
+            root_focus,
         };
         if let Some(cfg) = auto {
-            if let Some(pw) = &cfg.password {
-                this.passwords.insert(cfg.name.clone(), pw.clone());
+            if let Some(pw) = cfg.password.clone() {
+                let name = cfg.name.clone();
+                this.connection
+                    .update(cx, |c, _| c.passwords.insert(name, pw));
             }
             this.start_connect(cfg, cx);
         } else {
@@ -537,7 +421,7 @@ impl Workspace {
         }
         // Never under test: no network, no timers left running.
         #[cfg(not(test))]
-        this.start_update_checks(cx);
+        this.updater.update(cx, |u, cx| u.start_checks(cx));
         // Nor the file watcher: its events come from another thread, which the
         // test scheduler refuses (tests call `disk_changed` themselves).
         #[cfg(not(test))]
@@ -625,7 +509,7 @@ impl Workspace {
 
     /// Whether anything shows a loader with an elapsed counter.
     fn waiting(&self, cx: &App) -> bool {
-        self.connecting.is_some() || self.all_tabs(cx).any(|t| t.running)
+        self.connection.read(cx).connecting.is_some() || self.all_tabs(cx).any(|t| t.running)
     }
 
     /// Repaint once a second while `waiting` (see `wait_ticker`).
@@ -658,7 +542,7 @@ impl Workspace {
     // ---- selftest / palette / terminal -----------------------------------
 
     fn selftest(&mut self, cx: &mut Context<Self>) {
-        let Some(conn) = self.conn else { return };
+        let Some(conn) = self.conn(cx) else { return };
         let db = self.db.clone();
         let fut = async move {
             for sql in [
@@ -680,142 +564,6 @@ impl Workspace {
 
     fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.toggle_modal(Modal::Palette, cx);
-    }
-
-    fn run_command(&mut self, cmd: PaletteCmd, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
-        match cmd {
-            PaletteCmd::Run => self.run_active_tab(cx),
-            PaletteCmd::Explain => self.explain_active(false, cx),
-            PaletteCmd::ExplainAnalyze => self.explain_active(true, cx),
-            PaletteCmd::Format => self.format_active(window, cx),
-            PaletteCmd::Export => self.export_default(cx),
-            PaletteCmd::CopyTsv => self.copy_active_tsv(cx),
-            PaletteCmd::Cancel => self.cancel(cx),
-            PaletteCmd::Refresh => self.connect_or_refresh(cx),
-            PaletteCmd::Terminal => self.toggle_terminal(window, cx),
-            PaletteCmd::Connections => self.toggle_connections(cx),
-            PaletteCmd::Settings => self.toggle_settings(cx),
-            PaletteCmd::Shortcuts => self.toggle_shortcuts(cx),
-            PaletteCmd::FocusTree => self.focus_tree(window, cx),
-            PaletteCmd::FocusFiles => self.focus_files(window, cx),
-            PaletteCmd::OpenFolder => self.open_folder(cx),
-            PaletteCmd::SaveFile => self.save_active_file(window, cx),
-            PaletteCmd::FocusEditor => self.focus_editor(window, cx),
-            PaletteCmd::FocusGrid => self.focus_grid(window, cx),
-            PaletteCmd::NextTab => self.cycle_tab(true, window, cx),
-            PaletteCmd::PrevTab => self.cycle_tab(false, window, cx),
-            PaletteCmd::CloseTab => self.close_active_tab(window, cx),
-            PaletteCmd::ApplyEdits => self.apply_active(window, cx),
-            PaletteCmd::Undo => self.undo_active(false, cx),
-            PaletteCmd::Redo => self.undo_active(true, cx),
-            PaletteCmd::DuplicateRow => {
-                if let Some(id) = self.active_id(cx) {
-                    self.duplicate_row(id, cx)
-                }
-            }
-            PaletteCmd::QueryLog => self.toggle_query_log(cx),
-            PaletteCmd::Messages => self.toggle_messages(cx),
-            PaletteCmd::CheckUpdates => self.check_for_updates(true, cx),
-            PaletteCmd::RestartToUpdate => self.request_update_restart(window, cx),
-            PaletteCmd::Disconnect => self.disconnect(cx),
-            PaletteCmd::Quit => self.quit(window, cx),
-        }
-    }
-
-    /// Ctrl+` / the status-bar button: start a terminal, or show / hide the
-    /// running one (hidden, its shell keeps running).
-    pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(term) = &self.terminal else {
-            return self.open_terminal(window, cx);
-        };
-        self.terminal_open = !self.terminal_open;
-        let focus = term.view.read(cx).focus_handle().clone();
-        if self.terminal_open {
-            focus.focus(window, cx);
-        } else if focus.is_focused(window) {
-            // Its view unmounts: don't leave the keyboard on it.
-            self.root_focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Whether the terminal panel shows.
-    pub(super) fn terminal_shown(&self) -> bool {
-        self.terminal_open && self.terminal.is_some()
-    }
-
-    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let style = crate::terminal::TerminalStyle::from_theme(cx);
-        // The default shell as found at startup (`spawn` looks for it itself
-        // if that isn't done yet).
-        let command = match (self.settings.terminal_shell.trim(), &self.default_shell) {
-            ("", Some(default)) => default.clone(),
-            (shell, _) => shell.to_string(),
-        };
-        match crate::terminal::spawn(&command, style, cx) {
-            Ok((term, exited)) => {
-                self.terminal_gen += 1;
-                let gen = self.terminal_gen;
-                cx.spawn(async move |this, cx| {
-                    // Sent, or dropped with the watcher: the shell is gone
-                    // either way.
-                    let _ = exited.await;
-                    this.update(cx, |this, cx| this.terminal_exited(gen, cx))
-                        .ok();
-                })
-                .detach();
-                let ctrl_clipboard = self.settings.terminal_ctrl_clipboard;
-                term.view
-                    .update(cx, |view, cx| view.set_ctrl_clipboard(ctrl_clipboard, cx));
-                let focus = term.view.read(cx).focus_handle().clone();
-                focus.focus(window, cx);
-                self.status = format!("Terminal: {}", term.command);
-                self.terminal = Some(term);
-                self.terminal_open = true;
-            }
-            Err(e) => {
-                let shell = match command.as_str() {
-                    "" => crate::terminal::default_shell(),
-                    s => s.to_string(),
-                };
-                self.status = format!("Terminal failed to start {shell}: {e} (shell: Settings)");
-            }
-        }
-        cx.notify();
-    }
-
-    /// The shell of terminal `gen` exited (typed `exit`, or killed).
-    fn terminal_exited(&mut self, gen: u64, cx: &mut Context<Self>) {
-        if gen != self.terminal_gen || self.terminal.is_none() {
-            return;
-        }
-        self.terminal = None;
-        self.terminal_open = false;
-        self.status = "Terminal exited".into();
-        cx.notify();
-    }
-
-    /// The terminal panel's close button: end the shell.
-    pub(super) fn close_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(term) = self.terminal.take() {
-            if term.view.read(cx).focus_handle().is_focused(window) {
-                self.root_focus.focus(window, cx);
-            }
-        }
-        self.terminal_open = false;
-        self.status = "Terminal closed".into();
-        cx.notify();
-    }
-
-    /// Settings' shell field changed. Takes effect for the next terminal.
-    fn set_terminal_shell(&mut self, shell: String, cx: &mut Context<Self>) {
-        if self.settings.terminal_shell == shell {
-            return;
-        }
-        self.settings.terminal_shell = shell;
-        self.save_settings();
-        cx.notify();
     }
 
     /// Settings' Browse…: pick the shell's executable.
@@ -847,7 +595,7 @@ impl Workspace {
     /// which saves it, like typing would.
     pub(super) fn flush_pending_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.shell_placeholder_due) {
-            if let Some(default) = self.default_shell.clone() {
+            if let Some(default) = self.terminal.read(cx).default_shell().map(str::to_string) {
                 self.shell_input
                     .update(cx, |i, cx| i.set_placeholder(default, window, cx));
             }

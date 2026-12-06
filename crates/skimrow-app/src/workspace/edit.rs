@@ -780,20 +780,22 @@ impl Workspace {
         if !self.settings.confirm_apply {
             return self.apply_pending(tab_id, cx);
         }
-        self.apply_dont_ask = false;
-        self.modal = Some(Modal::ConfirmApply(tab_id));
+        self.modal = Some(Modal::ConfirmApply(Confirm::new(tab_id)));
         cx.notify();
     }
 
     /// The review dialog's Apply: run the changes, and stop asking if "Don't
     /// ask again" is ticked. (Cancel / Esc leave the setting alone, ticked or
     /// not — and the changes staged.)
-    pub(super) fn confirm_apply(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.apply_dont_ask) {
+    pub(super) fn confirm_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::ConfirmApply(ask)) = self.modal.take() else {
+            return;
+        };
+        if ask.dont_ask {
             self.set_confirm_apply(false, cx);
         }
-        self.close_modal(cx);
-        self.apply_pending(tab_id, cx);
+        cx.notify();
+        self.apply_pending(ask.tab, cx);
     }
 
     /// Execute a tab's staged edits in a single transaction, then reload it:
@@ -893,6 +895,24 @@ impl Workspace {
             this.status = status;
         });
         cx.notify();
+    }
+}
+
+impl Workspace {
+    /// `ctrl-s`: save a File tab with unsaved changes (or whose file was
+    /// deleted on disk); else apply the active
+    /// tab's staged changes, as its toolbar button does (after showing them,
+    /// unless that's turned off).
+    pub(super) fn apply_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab(cx) else {
+            return;
+        };
+        let id = tab.id;
+        if tab.file_needs_save() {
+            self.save_file(id, window, cx);
+        } else {
+            self.request_apply(id, cx);
+        }
     }
 }
 
@@ -1266,7 +1286,7 @@ mod tests {
 
                 // Apply goes ahead: the server fills the key in.
                 ws.request_apply(id, cx);
-                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
             })
             .unwrap();
     }
@@ -1284,7 +1304,7 @@ mod tests {
                 ws.set_cursor(id, 0, 1, cx);
 
                 ws.request_apply(id, cx);
-                assert_ne!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(!matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
                 assert!(ws.status.starts_with(r#"Fill "id""#), "{}", ws.status);
                 assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((3, 0)));
 
@@ -1304,7 +1324,7 @@ mod tests {
                     r#"INSERT INTO "public"."widget" ("id", "name") VALUES ('9', 'r1c1')"#
                 );
                 ws.request_apply(id, cx);
-                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
             })
             .unwrap();
     }
@@ -1752,17 +1772,17 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = staged_change(ws, window, cx);
                 ws.request_apply(id, cx);
-                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
-                assert!(!ws.apply_dont_ask, "the box starts unticked");
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
+                assert!(!ws.dont_ask_ticked(), "the box starts unticked");
 
-                ws.apply_dont_ask = true;
+                ws.set_dont_ask(true, cx);
                 ws.close_modal(cx);
                 assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
                 assert!(ws.settings.confirm_apply);
 
                 // Asking again starts with the box unticked again.
                 ws.request_apply(id, cx);
-                assert!(!ws.apply_dont_ask);
+                assert!(!ws.dont_ask_ticked());
             })
             .unwrap();
     }
@@ -1791,7 +1811,7 @@ mod tests {
                 ws.apply_active(window, cx);
                 assert_eq!(ws.tab(id, cx).unwrap().editing, None);
                 assert_eq!(ws.pending_statements(id, cx).len(), 1);
-                assert_eq!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
             })
             .unwrap();
     }
@@ -1806,9 +1826,9 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = staged_change(ws, window, cx);
                 ws.request_apply(id, cx);
-                ws.apply_dont_ask = true;
-                ws.confirm_apply(id, cx);
-                assert_eq!(ws.modal, None);
+                ws.set_dont_ask(true, cx);
+                ws.confirm_apply(cx);
+                assert!(ws.modal.is_none());
                 assert!(!ws.settings.confirm_apply);
                 assert_eq!(
                     ws.tab(id, cx).unwrap().edits.pending().len(),
@@ -1817,7 +1837,7 @@ mod tests {
                 );
 
                 ws.request_apply(id, cx);
-                assert_eq!(ws.modal, None, "no review once turned off");
+                assert!(ws.modal.is_none(), "no review once turned off");
             })
             .unwrap();
     }
@@ -1830,7 +1850,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 ws.request_apply(id, cx);
-                assert_ne!(ws.modal, Some(Modal::ConfirmApply(id)));
+                assert!(!matches!(&ws.modal, Some(Modal::ConfirmApply(a)) if a.tab == id));
             })
             .unwrap();
     }
@@ -1879,7 +1899,7 @@ mod tests {
     /// A tab with one staged change, ready to Apply over a connection.
     fn staged_tab(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> u64 {
         let id = seed_query_tab(ws, window, cx);
-        ws.conn = Some(1);
+        ws.connection.update(cx, |c, _| c.conn = Some(1));
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
         editable_tab(ws, id, vec!["id", "name"], cx);
         ws.tab_mut(id, cx).unwrap().last_sql = Some("SELECT * FROM widget".into());

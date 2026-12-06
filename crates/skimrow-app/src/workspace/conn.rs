@@ -4,64 +4,8 @@
 use super::*;
 use skimrow_config::secret::ssh_account;
 use skimrow_config::{SshAuthKind, SshEntry};
-use skimrow_db::{ConnectPhase, Connected, DbError, HostKey, SslMode};
-use std::net::SocketAddr;
-use std::time::{Duration, Instant};
-
-/// Where a connect is: what the sidebar's loader says once it's slow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConnPhase {
-    /// Reading the stored passwords (an OS prompt may be waiting).
-    Keychain,
-    /// Loading the OS trust store (the verifying SSL modes).
-    Certificates,
-    SshTunnel,
-    /// Reaching the database: TCP, TLS, login, init SQL.
-    Server,
-    /// Connected; the schema list isn't in yet.
-    Schemas,
-}
-
-impl From<ConnectPhase> for ConnPhase {
-    fn from(phase: ConnectPhase) -> Self {
-        match phase {
-            ConnectPhase::Certificates => ConnPhase::Certificates,
-            ConnectPhase::SshTunnel => ConnPhase::SshTunnel,
-            ConnectPhase::Server => ConnPhase::Server,
-        }
-    }
-}
-
-/// A connect in flight, from the click until its schema list is in: the
-/// sidebar's and the title bar's loader.
-pub(super) struct Connecting {
-    /// `Workspace::connect_gen` it was started under.
-    pub(super) gen: u64,
-    pub(super) name: String,
-    pub(super) phase: ConnPhase,
-    pub(super) since: Instant,
-    /// The connect itself; dropping it abandons the connect (the worker stops
-    /// dialing). `None` once connected.
-    task: Option<gpui::Task<()>>,
-}
-
-impl Connecting {
-    /// Connected already, only the schema list to come (nothing to cancel).
-    pub(super) fn connected(&self) -> bool {
-        self.phase == ConnPhase::Schemas
-    }
-
-    /// What the loader says (after `LABEL_AFTER`).
-    pub(super) fn label(&self) -> String {
-        match self.phase {
-            ConnPhase::Keychain => "Reading keychain".into(),
-            ConnPhase::Certificates => "Loading certificates".into(),
-            ConnPhase::SshTunnel => "Opening SSH tunnel".into(),
-            ConnPhase::Server => format!("Connecting to {}", self.name),
-            ConnPhase::Schemas => "Loading schemas".into(),
-        }
-    }
-}
+use skimrow_db::{DbError, HostKey};
+use std::time::Duration;
 
 /// The connect deadline Settings asks for (0 = none).
 pub(super) fn connect_timeout(settings: &Settings) -> Option<Duration> {
@@ -286,22 +230,6 @@ fn conn_id_for(connections: &[ConnectionEntry], name: &str) -> String {
         .unwrap_or_else(skimrow_config::new_conn_id)
 }
 
-/// The config `sqls` connects with: at the SSH tunnel's local end, when there
-/// is one. Its TLS can't be told the database's real name there, so
-/// verify-full checks the certificate chain only (verify-ca).
-fn lsp_config(cfg: &ConnectionConfig, local: Option<SocketAddr>) -> ConnectionConfig {
-    let mut cfg = cfg.clone();
-    if let Some(addr) = local {
-        cfg.host = addr.ip().to_string();
-        cfg.port = addr.port();
-        cfg.ssh = None;
-        if cfg.ssl_mode == SslMode::VerifyFull {
-            cfg.ssl_mode = SslMode::VerifyCa;
-        }
-    }
-    cfg
-}
-
 /// Record a host key the user trusted. Not under test: tests must never
 /// write the dev machine's config dir.
 fn record_host_key(file: &std::path::Path, key: &HostKey) -> Result<(), String> {
@@ -315,12 +243,17 @@ fn record_host_key(file: &std::path::Path, key: &HostKey) -> Result<(), String> 
 }
 
 impl Workspace {
+    /// A password given this session (`Connection::passwords`).
+    fn password(&self, account: &str, cx: &App) -> Option<String> {
+        self.connection.read(cx).passwords.get(account).cloned()
+    }
+
     // ---- connections -----------------------------------------------------
 
     pub(super) fn connect_or_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.conn.is_some() {
+        if self.conn(cx).is_some() {
             self.load_schemas(cx);
-        } else if let Some(cfg) = self.cfg.clone() {
+        } else if let Some(cfg) = self.conn_cfg(cx).cloned() {
             self.start_connect(cfg, cx);
         } else {
             self.modal = Some(Modal::Connections);
@@ -334,29 +267,6 @@ impl Workspace {
             // No saved connections → go straight to the add form.
             self.conn_adding = self.settings.connections.is_empty();
         }
-    }
-
-    /// Switch the theme live and persist it to settings.json.
-    pub(super) fn set_theme(
-        &mut self,
-        theme: skimrow_config::Theme,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.settings.theme == theme {
-            return;
-        }
-        self.settings.theme = theme;
-        let mode = match theme {
-            skimrow_config::Theme::Light => gpui_component::ThemeMode::Light,
-            skimrow_config::Theme::Dark => gpui_component::ThemeMode::Dark,
-        };
-        super::colors::change_theme(mode, cx);
-        if let Some(term) = &self.terminal {
-            term.restyle(crate::terminal::TerminalStyle::from_theme(cx), cx);
-        }
-        self.save_settings();
-        cx.notify();
     }
 
     /// `key` is what the new connection's session files are keyed by (see
@@ -393,13 +303,11 @@ impl Workspace {
         self.pending_restore = false;
         self.last_saved = None;
         self.conn_key = key;
-        if let Some(old) = self.conn.take() {
-            self.db.disconnect(old);
-        }
-        self.tree.reset(cx);
+        self.connection.update(cx, |c, _| c.close());
+        self.tree.update(cx, |t, cx| t.reset(cx));
+        self.sidebar_menu = None;
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
-        self.cfg = Some(cfg.clone());
         if self.is_modal(Modal::Connections) {
             self.modal = None;
         }
@@ -411,7 +319,7 @@ impl Workspace {
     /// asked about first). What it was on stays in `cfg` / `conn_key`, so
     /// Reconnect (and the sidebar's button) can come back to it.
     pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
-        if self.conn.is_none() && self.connecting.is_none() {
+        if !self.connection.read(cx).busy() {
             return;
         }
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
@@ -427,20 +335,14 @@ impl Workspace {
         self.session_ready = false;
         self.pending_restore = false;
         self.last_saved = None;
-        // A connect still under way is abandoned (a late result is closed).
-        self.connecting = None;
-        self.connect_gen += 1;
-        self.connect_error = None;
-        if let Some(old) = self.conn.take() {
-            self.db.disconnect(old);
-        }
-        // sqls has a connection of its own.
-        *self.lsp_slot.borrow_mut() = None;
-        self.lsp_gen += 1;
-        self.tree.reset(cx);
+        // A connect still under way is abandoned (a late result is closed),
+        // and sqls stops (it has a connection of its own).
+        self.connection.update(cx, |c, cx| c.disconnect(cx));
+        self.tree.update(cx, |t, cx| t.reset(cx));
+        self.sidebar_menu = None;
         let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
-        self.status = match &self.cfg {
+        self.status = match self.conn_cfg(cx) {
             Some(cfg) => format!("Disconnected from {}", cfg.name),
             None => "Disconnected".into(),
         };
@@ -490,8 +392,9 @@ impl Workspace {
         // lookup can block (and pop a system prompt); doing it on this UI-thread
         // click handler freezes the render loop (the app "hangs" on select).
         // `start_connect` resolves the stored password off the UI thread.
-        let pw = self.passwords.get(&entry.name).cloned();
-        let ssh_secret = self.passwords.get(&ssh_account(&entry.name)).cloned();
+        let passwords = &self.connection.read(cx).passwords;
+        let pw = passwords.get(&entry.name).cloned();
+        let ssh_secret = passwords.get(&ssh_account(&entry.name)).cloned();
         match entry_to_config(&entry, pw, ssh_secret) {
             Ok(cfg) => {
                 let key = (!entry.id.is_empty()).then(|| entry.id.clone());
@@ -570,7 +473,7 @@ impl Workspace {
         };
 
         let live = self
-            .conn
+            .conn(cx)
             .filter(|_| self.conn_key.as_deref() == Some(old.id.as_str()));
         let target = |e: &ConnectionEntry| {
             (
@@ -590,8 +493,8 @@ impl Workspace {
                     self.store_entry(Some(&old.name), &entry, pw.clone(), ssh_secret.clone(), cx);
                 let mut cfg = entry_config(
                     &entry,
-                    pw.or_else(|| self.passwords.get(&entry.name).cloned()),
-                    ssh_secret.or_else(|| self.passwords.get(&ssh_account(&entry.name)).cloned()),
+                    pw.or_else(|| self.password(&entry.name, cx)),
+                    ssh_secret.or_else(|| self.password(&ssh_account(&entry.name), cx)),
                 );
                 cfg.setup = setup;
                 let key = Some(entry.id.clone());
@@ -731,11 +634,7 @@ impl Workspace {
                 .find(|c| &c.id == id)
                 .map(|c| c.name.clone())
         });
-        let cached = |account: Option<String>| {
-            account
-                .as_ref()
-                .and_then(|a| self.passwords.get(a).cloned())
-        };
+        let cached = |account: Option<String>| account.as_ref().and_then(|a| self.password(a, cx));
         let pw = form.password.clone().or_else(|| cached(saved_name.clone()));
         let wants_ssh_secret = form
             .entry
@@ -804,12 +703,15 @@ impl Workspace {
             moving.detach();
         }
         if self.conn_key.as_deref() == Some(entry.id.as_str()) {
-            if let Some(cfg) = &mut self.cfg {
-                cfg.name = entry.name.clone();
-                if let Some(setup) = setup {
-                    cfg.setup = setup;
+            let name = entry.name.clone();
+            self.connection.update(cx, |c, _| {
+                if let Some(cfg) = &mut c.cfg {
+                    cfg.name = name;
+                    if let Some(setup) = setup {
+                        cfg.setup = setup;
+                    }
                 }
-            }
+            });
         }
         self.conn_adding = false;
     }
@@ -853,18 +755,20 @@ impl Workspace {
         let old = old.as_deref().map(accounts);
         let typed = [pw, ssh_secret];
         // The session cache follows the same moves.
-        for i in 0..2 {
-            let cached = match &typed[i] {
-                Some(secret) => Some(secret.clone()),
-                None => old.as_ref().and_then(|old| self.passwords.remove(&old[i])),
-            };
-            if let Some(secret) = cached {
-                self.passwords.insert(new[i].clone(), secret);
+        self.connection.update(cx, |c, _| {
+            for i in 0..2 {
+                let cached = match &typed[i] {
+                    Some(secret) => Some(secret.clone()),
+                    None => old.as_ref().and_then(|old| c.passwords.remove(&old[i])),
+                };
+                if let Some(secret) = cached {
+                    c.passwords.insert(new[i].clone(), secret);
+                }
             }
-        }
-        if dropped_ssh {
-            self.passwords.remove(&new[1]);
-        }
+            if dropped_ssh {
+                c.passwords.remove(&new[1]);
+            }
+        });
         let renamed = old.is_some();
         let task = cx.background_spawn(async move {
             use skimrow_config::secret::{delete_password, get_password, set_password};
@@ -903,159 +807,14 @@ impl Workspace {
         }
     }
 
-    /// Connect with `cfg` — abandoning a connect still in flight (the latest
-    /// one asked for wins). Stored passwords are read first, off the UI
-    /// thread; the sidebar shows the loader (`Connecting`) until the schema
-    /// list is in, or the error with Retry.
-    pub(super) fn start_connect(&mut self, mut cfg: ConnectionConfig, cx: &mut Context<Self>) {
-        self.connect_gen += 1;
-        let gen = self.connect_gen;
-        self.connect_error = None;
-        cfg.connect_timeout = connect_timeout(&self.settings);
-        self.status = format!("Connecting to {}…", cfg.name);
-        let db = self.db.clone();
-        let key = self.conn_key.clone();
-        // Resolve stored passwords off the UI thread: a macOS Keychain read can
-        // block (and pop a system prompt), which would freeze the render loop and
-        // make the app appear to hang. `background_spawn` runs it on a worker
-        // thread; the connect future awaits the result.
-        let pw_task = cfg.password.is_none().then(|| {
-            let name = cfg.name.clone();
-            cx.background_spawn(async move { skimrow_config::secret::get_password(&name) })
-        });
-        let ssh_task = cfg
-            .ssh
-            .as_ref()
-            .filter(|ssh| ssh.wants_secret() && ssh.secret.is_none())
-            .map(|_| {
-                let account = ssh_account(&cfg.name);
-                cx.background_spawn(async move { skimrow_config::secret::get_password(&account) })
-            });
-        let phase = if pw_task.is_some() || ssh_task.is_some() {
-            ConnPhase::Keychain
-        } else {
-            ConnPhase::Server
-        };
-        let name = cfg.name.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let mut cfg = cfg;
-            if let Some(task) = pw_task {
-                cfg.password = task.await;
-            }
-            if let (Some(task), Some(ssh)) = (ssh_task, &mut cfg.ssh) {
-                ssh.secret = task.await;
-            }
-            let (mut phases, opening) = db.open_watched(cfg.clone());
-            // The phases, while it opens; dropped (stopped) with this task.
-            let weak = this.clone();
-            let _phases = cx.spawn(async move |cx| {
-                while let Some(phase) = phases.recv().await {
-                    weak.update(cx, |this, cx| this.set_connect_phase(gen, phase.into(), cx))
-                        .ok();
-                }
-            });
-            let result = opening.await;
-            // Kept, with the resolved passwords: it configures the completion
-            // server, or is connected again once a new SSH host key is trusted.
-            this.update(cx, |this, cx| {
-                this.connect_done(gen, key, result, cfg, cx);
-                cx.notify();
-            })
-            .ok();
-        });
-        // Replacing a connect in flight drops (abandons) it.
-        self.connecting = Some(Connecting {
-            gen,
-            name,
-            phase,
-            since: Instant::now(),
-            task: Some(task),
-        });
-        cx.notify();
-    }
-
-    fn set_connect_phase(&mut self, gen: u64, phase: ConnPhase, cx: &mut Context<Self>) {
-        if let Some(c) = self.connecting.as_mut().filter(|c| c.gen == gen) {
-            c.phase = phase;
-            cx.notify();
-        }
-    }
-
-    /// A connect is over. One that was abandoned or replaced meanwhile is
-    /// closed again, never applied.
-    fn connect_done(
-        &mut self,
-        gen: u64,
-        key: Option<String>,
-        result: Result<Connected, DbError>,
-        cfg: ConnectionConfig,
-        cx: &mut Context<Self>,
-    ) {
-        if gen != self.connect_gen {
-            if let Ok(stale) = result {
-                self.db.disconnect(stale.id);
-            }
-            return;
-        }
-        // This runs inside that task: let it finish rather than dropping it.
-        if let Some(task) = self.connecting.as_mut().and_then(|c| c.task.take()) {
-            task.detach();
-        }
-        match result {
-            Ok(connected) => {
-                let conn = connected.id;
-                log(format!("connected (conn={conn})"));
-                self.conn = Some(conn);
-                self.db.set_pool_size(conn, self.settings.pool_size);
-                // Not if the user has moved on to another connection meanwhile.
-                self.pending_restore = !self.session_ready && self.conn_key == key;
-                self.status = "Connected. Loading schemas…".into();
-                if let Some(c) = &mut self.connecting {
-                    c.phase = ConnPhase::Schemas;
-                }
-                self.start_lsp(&lsp_config(&cfg, connected.local), cx);
-                self.load_schemas(cx);
-            }
-            Err(e) => {
-                log(format!("connect failed: {e}"));
-                self.connecting = None;
-                self.status = format!("Connection failed: {e}");
-                self.connect_error = Some(match &e {
-                    // Already says what failed.
-                    DbError::Connect(why) => why.clone(),
-                    e => e.to_string(),
-                });
-                // Ask whether to trust it — unless the user has moved on.
-                if let DbError::UnknownHostKey(host_key) = e {
-                    if self.conn.is_none() && self.conn_key == key {
-                        self.host_key = Some((host_key, cfg));
-                        self.modal = Some(Modal::TrustHostKey);
-                    }
-                }
-            }
-        }
-    }
-
-    /// The connecting loader's Cancel: abandon the connect (the worker stops
-    /// dialing) and say so where it was.
-    pub(super) fn cancel_connect(&mut self, cx: &mut Context<Self>) {
-        if self.connecting.as_ref().is_none_or(|c| c.connected()) {
-            return;
-        }
-        self.connecting = None;
-        self.connect_gen += 1;
-        self.connect_error = Some("Cancelled".into());
-        self.status = "Connect cancelled".into();
-        cx.notify();
-    }
-
     /// The host-key dialog's "Trust": record the SSH server's key in skimrow's
     /// known_hosts file, then connect again.
     pub(super) fn trust_host_key(&mut self, cx: &mut Context<Self>) {
-        let Some((host_key, cfg)) = self.host_key.take() else {
+        let Some(Modal::TrustHostKey(ask)) = self.modal.take() else {
             return;
         };
-        self.close_modal(cx);
+        let TrustHostKey { key: host_key, cfg } = *ask;
+        cx.notify();
         let Some(file) = skimrow_config::known_hosts_path() else {
             self.status = "No config directory to record the host key in".into();
             return;
@@ -1063,7 +822,9 @@ impl Workspace {
         let key = self.conn_key.clone();
         let fut = cx.background_spawn(async move { record_host_key(&file, &host_key) });
         self.spawn_db(cx, fut, move |this, written, cx| match written {
-            Ok(()) if this.conn.is_none() && this.conn_key == key => this.start_connect(cfg, cx),
+            Ok(()) if this.conn(cx).is_none() && this.conn_key == key => {
+                this.start_connect(cfg, cx)
+            }
             Ok(()) => {}
             Err(e) => this.status = format!("Couldn't record the host key: {e}"),
         });
@@ -1130,40 +891,15 @@ impl Workspace {
                 .update(cx, |i, cx| i.set_value(path, window, cx));
         }
     }
-
-    /// (Re)start the bundled `sqls` server for the just-connected database, so
-    /// SQL editors get schema-aware completion. Best-effort: if `sqls` isn't
-    /// bundled/installed we log and carry on with no completion. Finding it
-    /// (a PATH scan) and spawning it happen off the UI thread; a server started
-    /// for a connection that has been replaced meanwhile is dropped (killed).
-    pub(super) fn start_lsp(&mut self, cfg: &ConnectionConfig, cx: &mut Context<Self>) {
-        // Drop any previous server (kills the process) before starting a new one.
-        *self.lsp_slot.borrow_mut() = None;
-        self.lsp_gen += 1;
-        let gen = self.lsp_gen;
-        let cfg = cfg.clone();
-        let spawned = cx.background_spawn(async move {
-            let Some(exe) = lsp::sqls_path() else {
-                return Err("sqls not found; SQL completion disabled".to_string());
-            };
-            lsp::LspHandle::spawn(&exe, &cfg).map_err(|e| format!("sqls spawn failed: {e}"))
-        });
-        self.spawn_db(cx, spawned, move |this, spawned, _| match spawned {
-            Ok(h) if this.lsp_gen == gen => {
-                *this.lsp_slot.borrow_mut() = Some(h);
-                log("sqls started");
-            }
-            Ok(_) => {}
-            Err(e) => log(e),
-        });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::connection::ConnPhase;
     use crate::workspace::test_support::*;
     use gpui::TestAppContext;
+    use skimrow_db::ConnectPhase;
 
     #[test]
     fn param_lines_drop_blanks() {
@@ -1215,7 +951,7 @@ mod tests {
                     "status: {}",
                     ws.status
                 );
-                assert!(ws.cfg.is_none());
+                assert!(ws.conn_cfg(cx).is_none());
             })
             .unwrap();
     }
@@ -1279,7 +1015,9 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.settings.connections = vec![saved("id-a", "a")];
-                ws.passwords.insert(ssh_account("a"), "s3cret".into());
+                ws.connection.update(cx, |c, _| {
+                    c.passwords.insert(ssh_account("a"), "s3cret".into())
+                });
                 ws.show_edit_form(0, window, cx);
                 assert!(!ws.form.ssh, "no SSH on a connection without it");
 
@@ -1308,8 +1046,19 @@ mod tests {
                     }
                 );
                 // The renamed connection's SSH secret is cached under its new name.
-                assert_eq!(ws.passwords.get(&ssh_account("a2")).unwrap(), "s3cret");
-                assert!(!ws.passwords.contains_key(&ssh_account("a")));
+                assert_eq!(
+                    ws.connection
+                        .read(cx)
+                        .passwords
+                        .get(&ssh_account("a2"))
+                        .unwrap(),
+                    "s3cret"
+                );
+                assert!(!ws
+                    .connection
+                    .read(cx)
+                    .passwords
+                    .contains_key(&ssh_account("a")));
 
                 // Reopened: the fields come back, the secret doesn't.
                 ws.show_edit_form(0, window, cx);
@@ -1334,20 +1083,6 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-    }
-
-    #[test]
-    fn sqls_connects_at_the_tunnel() {
-        let mut cfg = ConnectionConfig::new("n", "db.internal", "d", "u");
-        cfg.ssl_mode = SslMode::VerifyFull;
-        assert_eq!(lsp_config(&cfg, None).host, "db.internal");
-        let local = lsp_config(&cfg, Some("127.0.0.1:40001".parse().unwrap()));
-        assert_eq!((local.host.as_str(), local.port), ("127.0.0.1", 40001));
-        // No host name to check the certificate against there.
-        assert_eq!(local.ssl_mode, SslMode::VerifyCa);
-        cfg.ssl_mode = SslMode::Require;
-        let local = lsp_config(&cfg, Some("127.0.0.1:40001".parse().unwrap()));
-        assert_eq!(local.ssl_mode, SslMode::Require);
     }
 
     /// A first connect to an SSH server asks whether to trust its key;
@@ -1384,11 +1119,11 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _w, cx| {
-                assert!(ws.is_modal(Modal::TrustHostKey));
-                assert_eq!(ws.host_key.as_ref().map(|(k, _)| k), Some(&key));
+                assert!(matches!(ws.modal, Some(Modal::TrustHostKey(_))));
+                assert!(matches!(&ws.modal, Some(Modal::TrustHostKey(a)) if a.key == key));
                 assert!(ws.status.contains("not a known host"), "{}", ws.status);
                 ws.trust_host_key(cx);
-                assert!(ws.modal.is_none() && ws.host_key.is_none());
+                assert!(ws.modal.is_none());
             })
             .unwrap();
         // Recorded (a no-op under test), then connecting again.
@@ -1402,7 +1137,9 @@ mod tests {
         unserved.fail_all(DbError::UnknownHostKey(key));
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _cx| assert!(ws.is_modal(Modal::TrustHostKey)))
+            .update(cx, |ws, _w, _cx| {
+                assert!(matches!(ws.modal, Some(Modal::TrustHostKey(_))))
+            })
             .unwrap();
     }
 
@@ -1420,8 +1157,8 @@ mod tests {
     fn no_connection_opens_add_form(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
-            .update(cx, |ws, _w, _cx| {
-                assert!(ws.conn.is_none());
+            .update(cx, |ws, _w, cx| {
+                assert!(ws.conn(cx).is_none());
                 assert!(ws.is_modal(Modal::Connections));
                 // No saved connections → straight to the add form.
                 assert!(ws.conn_adding);
@@ -1455,7 +1192,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _w, cx| {
-                assert!(ws.conn.is_none());
+                assert!(ws.conn(cx).is_none());
                 assert!(
                     ws.status.starts_with("Connection failed"),
                     "status: {}",
@@ -1565,7 +1302,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 assert_eq!(ws.form.test, Some(Ok("PostgreSQL 16.4".into())));
                 // Nothing was saved or connected by testing.
-                assert!(ws.settings.connections.is_empty() && ws.conn.is_none());
+                assert!(ws.settings.connections.is_empty() && ws.conn(cx).is_none());
                 // Reopening the form forgets it, and drops a late answer.
                 ws.test_connection(cx);
                 ws.show_add_form(window, cx);
@@ -1583,7 +1320,8 @@ mod tests {
     /// A saved connection whose password is already known (no keychain read).
     fn connect_with_cached_password(ws: &mut Workspace, idx: usize, cx: &mut Context<Workspace>) {
         let name = ws.settings.connections[idx].name.clone();
-        ws.passwords.insert(name, "pw".into());
+        ws.connection
+            .update(cx, |c, _| c.passwords.insert(name, "pw".into()));
         ws.connect_saved(idx, cx);
     }
 
@@ -1596,7 +1334,7 @@ mod tests {
             .update(cx, |ws, _w, cx| {
                 ws.settings.connections.push(saved("id-a", "a"));
                 connect_with_cached_password(ws, 0, cx);
-                let connecting = ws.connecting.as_ref().expect("connecting");
+                let connecting = ws.connecting(cx).expect("connecting");
                 assert_eq!(connecting.phase, ConnPhase::Server);
                 assert_eq!(connecting.label(), "Connecting to a");
                 assert!(!connecting.connected());
@@ -1608,19 +1346,19 @@ mod tests {
         window
             .update(cx, |ws, _w, cx| {
                 assert_eq!(
-                    ws.connecting.as_ref().map(|c| c.phase),
+                    ws.connecting(cx).map(|c| c.phase),
                     Some(ConnPhase::SshTunnel)
                 );
                 ws.cancel_connect(cx);
-                assert!(ws.connecting.is_none());
-                assert_eq!(ws.connect_error.as_deref(), Some("Cancelled"));
+                assert!(ws.connecting(cx).is_none());
+                assert_eq!(ws.connection.read(cx).error.as_deref(), Some("Cancelled"));
             })
             .unwrap();
         // The abandoned connect is answered anyway: nobody's listening.
         assert_eq!(unserved.accept_connects(7), 1);
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _| assert_eq!(ws.conn, None))
+            .update(cx, |ws, _w, cx| assert_eq!(ws.conn(cx), None))
             .unwrap();
     }
 
@@ -1645,11 +1383,11 @@ mod tests {
         assert_eq!(unserved.accept_connects(1), 2);
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _| {
-                assert_eq!(ws.conn, Some(2));
-                assert_eq!(ws.cfg.as_ref().map(|c| c.name.as_str()), Some("b"));
+            .update(cx, |ws, _w, cx| {
+                assert_eq!(ws.conn(cx), Some(2));
+                assert_eq!(ws.conn_cfg(cx).map(|c| c.name.as_str()), Some("b"));
                 // Connected; the sidebar loader stays for the schema list.
-                let connecting = ws.connecting.as_ref().expect("loading schemas");
+                let connecting = ws.connecting(cx).expect("loading schemas");
                 assert!(connecting.connected());
                 assert_eq!(connecting.label(), "Loading schemas");
             })
@@ -1672,14 +1410,14 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _w, cx| {
-                assert!(ws.connecting.is_none());
+                assert!(ws.connecting(cx).is_none());
                 assert_eq!(
-                    ws.connect_error.as_deref(),
+                    ws.connection.read(cx).error.as_deref(),
                     Some("connection timed out after 30s")
                 );
                 // Retry connects again, the error gone meanwhile.
                 ws.connect_or_refresh(cx);
-                assert!(ws.connecting.is_some() && ws.connect_error.is_none());
+                assert!(ws.connecting(cx).is_some() && ws.connection.read(cx).error.is_none());
             })
             .unwrap();
     }
@@ -1700,19 +1438,19 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                assert_eq!(ws.conn, Some(1));
+                assert_eq!(ws.conn(cx), Some(1));
                 ws.open_query_tab(window, cx);
                 ws.disconnect(cx);
-                assert_eq!(ws.conn, None);
-                assert!(ws.connecting.is_none() && ws.connect_error.is_none());
+                assert_eq!(ws.conn(cx), None);
+                assert!(ws.connecting(cx).is_none() && ws.connection.read(cx).error.is_none());
                 assert!(ws.tabs.is_empty());
                 assert_eq!(ws.status, "Disconnected from a");
                 // What it was on stays, for Reconnect.
                 assert_eq!(ws.conn_key.as_deref(), Some("id-a"));
-                assert_eq!(ws.cfg.as_ref().map(|c| c.name.as_str()), Some("a"));
+                assert_eq!(ws.conn_cfg(cx).map(|c| c.name.as_str()), Some("a"));
                 ws.connect_or_refresh(cx);
                 assert_eq!(
-                    ws.connecting.as_ref().map(|c| c.label()),
+                    ws.connecting(cx).map(|c| c.label()),
                     Some("Connecting to a".into())
                 );
             })
@@ -1728,14 +1466,14 @@ mod tests {
                 ws.settings.connections.push(saved("id-a", "a"));
                 connect_with_cached_password(ws, 0, cx);
                 ws.disconnect(cx);
-                assert!(ws.connecting.is_none());
+                assert!(ws.connecting(cx).is_none());
             })
             .unwrap();
         cx.run_until_parked();
         unserved.accept_connects(1);
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _| assert_eq!(ws.conn, None))
+            .update(cx, |ws, _w, cx| assert_eq!(ws.conn(cx), None))
             .unwrap();
     }
 
@@ -1767,19 +1505,21 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _w, cx| {
-                assert!(ws.connecting.is_none());
-                assert!(!ws.tree.schemas_loading);
-                assert!(ws.tree.failed.contains_key("db"));
+                assert!(ws.connecting(cx).is_none());
+                let tree = ws.tree.read(cx);
+                assert!(!tree.schemas_loading);
+                assert!(tree.failed.contains_key("db"));
                 let fail = SharedString::from("fail\u{1}db");
                 assert!(matches!(
-                    ws.tree.meta.get(&fail),
+                    tree.meta.get(&fail),
                     Some(NodeMeta::Failed {
                         retry: tree::TreeLoad::Schemas,
                         ..
                     })
                 ));
                 ws.retry_tree_load(tree::TreeLoad::Schemas, cx);
-                assert!(ws.tree.schemas_loading && ws.tree.failed.is_empty());
+                let tree = ws.tree.read(cx);
+                assert!(tree.schemas_loading && tree.failed.is_empty());
             })
             .unwrap();
         cx.run_until_parked();

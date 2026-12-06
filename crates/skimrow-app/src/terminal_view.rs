@@ -1120,7 +1120,7 @@ mod tests {
     fn ctrl_c_copies_a_selection_else_interrupts(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
-            crate::workspace::bind_nav_keys(cx);
+            crate::workspace::bind_keys(cx);
         });
         let sink = Sink::default();
         let input = sink.clone();

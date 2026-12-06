@@ -17,27 +17,67 @@ pub(super) const TITLEBAR_H: Pixels = px(34.);
 /// Upper bound on tab stops walked looking for one inside the dialog.
 const MAX_TAB_STEPS: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The dialog showing, with what it asks about: a question's data lives in
+/// its dialog, and goes when the dialog does (Esc, the backdrop, an answer).
 pub(super) enum Modal {
     Connections,
     Settings,
     Shortcuts,
     Palette,
     /// "Cancel the running query?" — a click on a tab's loader asks it.
-    ConfirmCancel(u64),
+    ConfirmCancel(Confirm),
     /// A tab's staged changes as statements, to review before they run.
-    ConfirmApply(u64),
-    /// "Trust this SSH server?" — its host key is new (`Workspace::host_key`).
-    TrustHostKey,
+    ConfirmApply(Confirm),
+    /// "Trust this SSH server?" — its host key is new.
+    TrustHostKey(Box<TrustHostKey>),
     /// "Restart to update?" — restarting would lose staged edits, an open
     /// transaction or a running query (`Workspace::unsaved_work`).
     ConfirmRestart,
     /// "Save changes to …?" — before a step drops File tabs with unsaved
-    /// changes (`Workspace::unsaved` holds the tabs and the step).
-    ConfirmUnsaved,
-    /// "Discard 3 staged changes?" — before an action drops a tab's staged
-    /// changes (`Workspace::discard` holds the tabs and the action).
-    ConfirmDiscard,
+    /// changes: the tabs and the step.
+    ConfirmUnsaved(files::Unsaved),
+    /// "Discard 3 staged changes?" — before an action drops tabs' staged
+    /// changes: the tabs and the action.
+    ConfirmDiscard(discard::DiscardAsk),
+}
+
+/// A yes / no question about one tab, with a "Don't ask again" box (taken
+/// on yes only).
+pub(super) struct Confirm {
+    pub(super) tab: u64,
+    pub(super) dont_ask: bool,
+}
+
+impl Confirm {
+    pub(super) fn new(tab: u64) -> Self {
+        Self {
+            tab,
+            dont_ask: false,
+        }
+    }
+}
+
+/// An SSH server's new host key, and the config to connect with once it is
+/// trusted.
+pub(super) struct TrustHostKey {
+    pub(super) key: skimrow_db::HostKey,
+    pub(super) cfg: ConnectionConfig,
+}
+
+impl Modal {
+    /// Its "Don't ask again" box, if it has one.
+    pub(super) fn dont_ask(&mut self) -> Option<&mut bool> {
+        match self {
+            Modal::ConfirmCancel(c) | Modal::ConfirmApply(c) => Some(&mut c.dont_ask),
+            Modal::ConfirmDiscard(ask) => Some(&mut ask.dont_ask),
+            _ => None,
+        }
+    }
+
+    /// The same dialog (whatever it asks about).
+    fn same(&self, other: &Modal) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 /// Dialog focus bookkeeping (see the module docs).
@@ -62,14 +102,27 @@ impl Workspace {
         self.modal.is_some()
     }
 
+    /// Whether dialog `m` is up (a question's data aside).
     pub(super) fn is_modal(&self, m: Modal) -> bool {
-        self.modal == Some(m)
+        self.shows(&m)
     }
 
     /// Show `m` in place of whatever dialog is up, or close it if it already is.
     pub(super) fn toggle_modal(&mut self, m: Modal, cx: &mut Context<Self>) {
-        self.modal = (self.modal != Some(m)).then_some(m);
+        self.modal = (!self.shows(&m)).then_some(m);
         cx.notify();
+    }
+
+    fn shows(&self, m: &Modal) -> bool {
+        self.modal.as_ref().is_some_and(|open| open.same(m))
+    }
+
+    /// Tick / untick the open dialog's "Don't ask again" box.
+    pub(super) fn set_dont_ask(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(dont_ask) = self.modal.as_mut().and_then(Modal::dont_ask) {
+            *dont_ask = on;
+            cx.notify();
+        }
     }
 
     pub(super) fn close_modal(&mut self, cx: &mut Context<Self>) {
@@ -198,6 +251,17 @@ impl Workspace {
                     .shadow_lg()
                     .overflow_hidden(),
             )
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    /// Whether the open dialog's "Don't ask again" box is ticked.
+    pub(super) fn dont_ask_ticked(&mut self) -> bool {
+        self.modal
+            .as_mut()
+            .and_then(Modal::dont_ask)
+            .is_some_and(|on| *on)
     }
 }
 
