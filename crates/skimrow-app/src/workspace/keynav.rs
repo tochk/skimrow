@@ -101,6 +101,8 @@ actions!(
         FocusNextField,
         FocusPrevField,
         AcceptCompletion,
+        PalettePrev,
+        PaletteNext,
     ]
 );
 
@@ -287,6 +289,9 @@ fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("g g", TreeFirst, FILES_VIM),
         KeyBinding::new("shift-g", TreeLast, FILES_VIM),
         KeyBinding::new("down", FilterToTree, Some("TreeFilter")),
+        // The command palette's list, from its input.
+        KeyBinding::new("up", PalettePrev, Some("Palette")),
+        KeyBinding::new("down", PaletteNext, Some("Palette")),
         // Grid rows: Delete stages the selected rows' removal (the − button).
         KeyBinding::new("delete", GridRemoveRows, GRID),
         // The toolbar's buttons (their tooltips show these). No context:
@@ -427,6 +432,14 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         &[
             ("Keyboard shortcuts", Keys::Bound(&[&ToggleShortcuts], None)),
             ("Command palette", Keys::Bound(&[&TogglePalette], None)),
+            (
+                "Command palette: previous / next command",
+                Keys::Bound(&[&PalettePrev, &PaletteNext], Some("Palette")),
+            ),
+            (
+                "Command palette: run the highlighted one",
+                Keys::Text("Enter"),
+            ),
             ("Settings", Keys::Bound(&[&ToggleSettings], None)),
             ("Connections", Keys::Bound(&[&ToggleConnections], None)),
             ("Terminal", Keys::Bound(&[&ToggleTerminal], None)),
@@ -837,35 +850,39 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Give the grid focus on the next render — for the paths that end a cell
-    /// edit without a `&mut Window` at hand (the input's own events). The input
-    /// unmounts with the edit, and focus would otherwise fall off the grid.
-    ///
-    /// Also: a grid isn't drawn while EXPLAIN's plan is up, nor (Query /
-    /// Scratch tabs) once a run returned no rows — focus left on it would
-    /// reach nothing (no key would work), so it goes to the editor (a Table
-    /// tab's WHERE box).
-    pub(super) fn flush_pending_focus(&mut self, window: &mut Window, cx: &mut App) {
-        let pending = std::mem::take(&mut self.pending_grid_focus);
-        let Some(tab) = self.active_tab(cx) else {
-            return;
-        };
-        let grid = tab.grid_focus.clone();
-        // Messages or a query plan (F7 from the grid) in its place: a focus
-        // left on the undrawn grid reaches no key handler at all.
-        if tab.plan.is_some() || !tab.shows_grid() {
-            let lost = grid.is_focused(window)
-                // Focusing an input needs the window's `Root` (absent in
-                // headless tests).
-                && window.root::<gpui_component::Root>().flatten().is_some();
-            if lost {
-                let input = tab.main_input().read(cx).focus_handle(cx);
-                input.focus(window, cx);
+    /// Put the keyboard on the active tab's grid right after this update —
+    /// for the paths that end a cell edit without a `&mut Window` at hand
+    /// (the input's own events): the input unmounts with the edit, and focus
+    /// would otherwise fall off the grid.
+    pub(super) fn focus_grid_soon(&self, cx: &mut Context<Self>) {
+        self.with_window(cx, |this, window, cx| {
+            let Some(tab) = this.active_tab(cx) else {
+                return;
+            };
+            if tab.plan.is_none() && tab.shows_grid() {
+                tab.grid_focus.clone().focus(window, cx);
             }
-            return;
-        }
-        if pending {
-            grid.focus(window, cx);
+        });
+    }
+
+    /// The focused element dropped out of the drawn frame (gpui's focus-lost
+    /// event): its pane closed or was replaced, or a dialog handed focus back
+    /// to something that's gone (a disconnect took the tree's filter box).
+    /// With focus on nothing drawn, keys would reach no handler at all. A
+    /// grid that gave way to messages or EXPLAIN's plan hands the keyboard to
+    /// its tab's editor (a Table tab's WHERE box); anything else, to the
+    /// workspace.
+    pub(super) fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self
+            .active_tab(cx)
+            .filter(|t| t.grid_focus.is_focused(window))
+            .map(|t| t.main_input().read(cx).focus_handle(cx))
+            // Focusing an input needs the window's `Root` (absent in headless
+            // tests).
+            .filter(|_| window.root::<gpui_component::Root>().flatten().is_some());
+        match input {
+            Some(input) => input.focus(window, cx),
+            None => self.root_focus.focus(window, cx),
         }
     }
 
@@ -973,7 +990,9 @@ impl Workspace {
         let was_editing = self.active_tab(cx).is_some_and(|t| t.editing.is_some());
         // `set_cursor` stages the edit in progress.
         self.move_cursor(if forward { Motion::Next } else { Motion::Prev }, cx);
-        self.pending_grid_focus |= was_editing;
+        if was_editing {
+            self.focus_grid_soon(cx);
+        }
     }
 
     /// Tab with a completion menu open (SQL editor, WHERE, ORDER BY) takes the
@@ -1151,7 +1170,7 @@ impl Workspace {
         }
         self.commit_cell_edit(cx);
         self.move_cursor(Motion::Down, cx);
-        self.pending_grid_focus = true;
+        self.focus_grid_soon(cx);
     }
 
     /// Esc on a cell edit: discard it — or stage it, when the user asked for
@@ -1165,7 +1184,7 @@ impl Workspace {
         } else {
             self.cancel_cell_edit(cx);
         }
-        self.pending_grid_focus = true;
+        self.focus_grid_soon(cx);
     }
 
     // ---- schema tree -------------------------------------------------------
@@ -1811,11 +1830,42 @@ mod tests {
             .unwrap();
     }
 
+    /// Focus left on something no longer drawn (the schema tree, once the
+    /// connection closes) goes back to the workspace: keys would otherwise
+    /// reach no handler at all.
+    #[gpui::test]
+    fn focus_on_something_gone_returns_to_the_workspace(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.close_modal(cx);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
+                ws.tree.read(cx).focus.clone().focus(window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |ws, window, cx| {
+                assert!(ws.tree.read(cx).focus.is_focused(window));
+                ws.disconnect_now(cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |ws, window, _| {
+                assert!(ws.root_focus.is_focused(window))
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn enter_stages_and_steps_down(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
+                // The startup dialog would keep the keyboard.
+                ws.close_modal(cx);
                 let id = seed_grid(ws, window, cx);
                 ws.set_cursor(id, 0, 1, cx);
                 ws.grid_edit(window, cx);
@@ -1828,7 +1878,14 @@ mod tests {
                 assert_eq!(tab.editing, None);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(tab.cursor, Some((1, 1)));
-                assert!(ws.pending_grid_focus);
+            })
+            .unwrap();
+        // The keyboard lands back on the grid once the update is over.
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, window, cx| {
+                let tab = ws.active_tab(cx).unwrap();
+                assert!(tab.grid_focus.is_focused(window));
             })
             .unwrap();
     }

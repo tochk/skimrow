@@ -74,7 +74,15 @@ impl Workspace {
     pub(super) fn add_tab(&mut self, tab: Tab, cx: &mut Context<Self>) -> Entity<Tab> {
         let ws = cx.weak_entity();
         let entity = cx.new(|_| Tab { ws, ..tab });
-        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.observe(&entity, |this, _, cx| {
+            // Its run ended, its changes went, its file was saved: a
+            // question about them has nothing left to ask.
+            this.drop_stale_dialog(cx);
+            // A run started: its loader counts the seconds.
+            this.tick_wait_labels(cx);
+            cx.notify();
+        })
+        .detach();
         let table = entity.read(cx).table.clone();
         let (weak, cell_input) = (entity.downgrade(), self.cell_input.clone());
         table.update(cx, |ts, _| ts.delegate_mut().attach(weak, cell_input));
@@ -104,6 +112,8 @@ impl Workspace {
             }
             _ => {}
         }
+        // A restored Table tab reads its rows the first time it shows.
+        self.load_restored_tab(cx);
         self.focus_editor(window, cx);
         self.mark_session_dirty(cx);
         cx.notify();
@@ -321,6 +331,9 @@ impl Workspace {
             Some(id) => self.all_tabs(cx).position(|t| t.id == id),
             None => self.tabs.len().checked_sub(1),
         };
+        self.load_restored_tab(cx);
+        // A question about these tabs has nothing left to ask.
+        self.drop_stale_dialog(cx);
         // A closed file's directory may not need watching any more.
         self.sync_watches(cx);
         self.mark_session_dirty(cx);

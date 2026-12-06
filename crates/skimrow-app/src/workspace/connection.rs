@@ -370,15 +370,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<Connection> {
         let connection = cx.new(|_| Connection::new(db, cfg));
-        cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+        cx.observe(&connection, |this, _, cx| {
+            // A connect shows a loader with a counter.
+            this.tick_wait_labels(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
             match event {
                 ConnectionEvent::Status(message) => this.status = message.clone(),
                 ConnectionEvent::Connected { conn, cfg, key } => {
                     this.db.set_pool_size(*conn, this.settings.pool_size);
-                    // Not if the user has moved on to another connection
-                    // meanwhile.
-                    this.pending_restore = !this.session_ready && this.conn_key == *key;
+                    // Reopen its saved tabs — not if the user has moved on to
+                    // another connection meanwhile.
+                    let key = key.clone();
+                    this.with_window(cx, move |this, window, cx| {
+                        if this.conn(cx).is_some() && this.conn_key == key {
+                            this.restore_session(window, cx);
+                        }
+                    });
                     let (conn, dbname) = (*conn, cfg.dbname.clone());
                     this.tree.update(cx, |t, _| t.connected(conn, dbname));
                     this.load_schemas(cx);
@@ -386,10 +396,13 @@ impl Workspace {
                 // Ask whether to trust it — unless the user has moved on.
                 ConnectionEvent::UnknownHostKey { host_key, cfg, key } => {
                     if this.conn(cx).is_none() && this.conn_key == *key {
-                        this.modal = Some(Modal::TrustHostKey(Box::new(TrustHostKey {
-                            key: host_key.clone(),
-                            cfg: cfg.clone(),
-                        })));
+                        this.show_modal(
+                            Modal::TrustHostKey(Box::new(TrustHostKey {
+                                key: host_key.clone(),
+                                cfg: cfg.clone(),
+                            })),
+                            cx,
+                        );
                     }
                 }
             }

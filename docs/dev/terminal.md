@@ -37,13 +37,13 @@ The bottom-panel terminal (`terminal.rs`, `terminal_view.rs`). Part of the agent
     resolves PATH itself and starts in HOME / USERPROFILE. Settings row: input (placeholder
     = the default), ▾ of `shell_choices()` (/etc/shells; pwsh/powershell/cmd/wsl/Git Bash on
     Windows; the first = default and picking it EMPTIES the field), Browse (folder icon,
-    `prompt_for_paths`). Picks land in `pending_shell` → `render` sets the input (needs the
-    window) → its Change saves. Applies to the next terminal started. `default_shell()` /
+    `prompt_for_paths`). A pick goes straight into the input
+    (`set_shell_field`; Browse's async result via `spawn_in`) → its Change saves. Applies to the next terminal started. `default_shell()` /
     `shell_choices()` scan PATH (`is_file` per dir — a dead mapped drive / UNC entry stalls
     each check on Windows), so `TerminalPanel::new` runs them on `background_spawn`; the
     results land in its `default_shell` / `shell_choices` (`TerminalEvent::ShellsFound`), and
-    the workspace's `flush_pending_shell` sets the placeholder
-    (`InputState::set_placeholder`). `TerminalPanel::start` passes the found default.
+    the workspace sets the placeholder (`InputState::set_placeholder`, through
+    `with_window`). `TerminalPanel::start` passes the found default.
   - **Exit**: a thread `child.wait()`s and resolves a oneshot → `TerminalPanel::exited(gen)`
     drops it (its `gen` ignores a replaced one). Needed because on Windows ConPTY's output
     pipe does NOT hit EOF when the shell exits (only when the console is closed), so the

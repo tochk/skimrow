@@ -72,7 +72,7 @@ impl Workspace {
 
     /// The dialog on `page`, open or not (skimrow → About).
     pub(super) fn show_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
-        self.modal = Some(Modal::Settings);
+        self.show_modal(Modal::Settings, cx);
         self.set_settings_page(page, cx);
     }
 
@@ -524,13 +524,10 @@ impl Workspace {
                     menu = menu.item(
                         PopupMenuItem::new(label)
                             .checked(current == value)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let value = value.clone();
-                                w.update(cx, |this, cx| {
-                                    this.pending_shell = Some(value);
-                                    cx.notify();
-                                })
-                                .ok();
+                                w.update(cx, |this, cx| this.set_shell_field(value, window, cx))
+                                    .ok();
                             }),
                     );
                 }
@@ -540,7 +537,9 @@ impl Workspace {
             .small()
             .icon(Icon::empty().path("icons/folder-open.svg"))
             .tooltip("Browse for the shell's program")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.browse_terminal_shell(cx)));
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.browse_terminal_shell(window, cx)
+            }));
         v_flex()
             .px_3()
             .py_2()

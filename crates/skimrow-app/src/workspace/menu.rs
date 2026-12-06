@@ -595,6 +595,50 @@ impl Workspace {
         out
     }
 
+    /// The palette's commands that match what's typed in it.
+    pub(super) fn palette_matches(&self, cx: &App) -> Vec<(SharedString, Item)> {
+        let query = self.palette_input.read(cx).value().to_lowercase();
+        self.palette_commands(cx)
+            .into_iter()
+            .filter(|(label, _)| query.is_empty() || label.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    /// Highlight the palette's `ix`th match (kept within the list), scrolled
+    /// into view.
+    pub(super) fn palette_select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let n = self.palette_matches(cx).len();
+        let Some(Modal::Palette { selected }) = &mut self.modal else {
+            return;
+        };
+        *selected = ix.min(n.saturating_sub(1));
+        self.palette_scroll.scroll_to_item(*selected);
+        cx.notify();
+    }
+
+    /// Up / Down in the palette: the previous / next match.
+    pub(super) fn palette_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(Modal::Palette { selected }) = self.modal else {
+            return;
+        };
+        let to = if down {
+            selected + 1
+        } else {
+            selected.saturating_sub(1)
+        };
+        self.palette_select(to, cx);
+    }
+
+    /// Enter in the palette: run the highlighted match.
+    pub(super) fn run_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Palette { selected }) = self.modal else {
+            return;
+        };
+        if let Some((_, item)) = self.palette_matches(cx).into_iter().nth(selected) {
+            self.run_palette_command(item.action, window, cx);
+        }
+    }
+
     /// Run a palette command: close the palette, then dispatch its action as
     /// a key or a menu would (its handler checks that no dialog is up). From
     /// the workspace's own focus target, whatever has the keyboard: a click
@@ -827,7 +871,7 @@ impl Workspace {
 
     /// Connection → New Connection…: the connections dialog's add form.
     fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = Some(Modal::Connections);
+        self.show_modal(Modal::Connections, cx);
         self.show_add_form(window, cx);
     }
 
@@ -836,7 +880,7 @@ impl Workspace {
         let Some(idx) = self.current_entry() else {
             return;
         };
-        self.modal = Some(Modal::Connections);
+        self.show_modal(Modal::Connections, cx);
         self.show_edit_form(idx, window, cx);
     }
 
@@ -1358,13 +1402,60 @@ mod tests {
                 ws.open_query_tab(window, cx);
                 assert!(labels(ws, cx).contains(&"Query › Run".to_string()));
 
-                ws.toggle_palette(cx);
+                ws.toggle_palette(window, cx);
                 let (_, log) = ws
                     .palette_commands(cx)
                     .into_iter()
                     .find(|(label, _)| label.as_ref() == "View › Query Log")
                     .unwrap();
                 ws.run_palette_command(log.action, window, cx);
+                assert!(!ws.modal_open());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |ws, _, _| {
+                assert_eq!(
+                    ws.settings.show_query_log,
+                    !Settings::default().show_query_log
+                )
+            })
+            .unwrap();
+    }
+
+    /// The palette opens empty (not with what was typed last time), Up /
+    /// Down move its highlight within the list, typing puts it back on the
+    /// first match, and Enter runs the highlighted command.
+    #[gpui::test]
+    fn the_palette_works_from_the_keyboard(cx: &mut TestAppContext) {
+        let (window, mut cx) = drawn(cx);
+        window
+            .update(&mut cx, |ws, window, cx| {
+                ws.palette_input
+                    .update(cx, |i, cx| i.set_value("typed before", window, cx));
+                ws.toggle_palette(window, cx);
+                assert_eq!(ws.palette_input.read(cx).value().as_ref(), "");
+                assert!(matches!(ws.modal, Some(Modal::Palette { selected: 0 })));
+                ws.palette_step(true, cx);
+                ws.palette_step(true, cx);
+                ws.palette_step(false, cx);
+                assert!(matches!(ws.modal, Some(Modal::Palette { selected: 1 })));
+                let n = ws.palette_matches(cx).len();
+                for _ in 0..n + 3 {
+                    ws.palette_step(true, cx);
+                }
+                assert!(matches!(ws.modal, Some(Modal::Palette { selected }) if selected == n - 1));
+                ws.palette_input
+                    .update(cx, |i, cx| i.replace_all("query log", window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |ws, window, cx| {
+                assert!(matches!(ws.modal, Some(Modal::Palette { selected: 0 })));
+                assert_eq!(ws.palette_matches(cx)[0].0.as_ref(), "View › Query Log");
+                ws.palette_step(false, cx);
+                ws.run_palette_selected(window, cx);
                 assert!(!ws.modal_open());
             })
             .unwrap();

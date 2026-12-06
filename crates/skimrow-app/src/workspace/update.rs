@@ -480,7 +480,12 @@ impl Workspace {
     /// The updater, its entity made and wired up (from `new`).
     pub(super) fn new_updater(auto: bool, cx: &mut Context<Self>) -> Entity<Updater> {
         let updater = cx.new(|_| Updater::new(auto));
-        cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+        cx.observe(&updater, |this, _, cx| {
+            // Nothing left to restart into (installing, or it failed).
+            this.drop_stale_dialog(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&updater, |this, _, event: &UpdaterEvent, cx| match event {
             UpdaterEvent::Status(message) => {
                 this.status = message.clone();
@@ -511,29 +516,20 @@ impl Workspace {
         self.updater.update(cx, |u, cx| u.check(manual, cx));
     }
 
-    /// What a restart would throw away, one line per tab.
-    pub(super) fn unsaved_work(&self, cx: &App) -> Vec<String> {
+    /// What a restart would cut short that the closing questions don't ask
+    /// about (staged changes and unsaved files come first): an open
+    /// transaction, a running query, changes being applied. One line per tab.
+    pub(super) fn restart_interrupts(&self, cx: &App) -> Vec<String> {
         self.all_tabs(cx)
             .filter_map(|t| {
                 let mut what = Vec::new();
-                if t.file_dirty() {
-                    what.push("unsaved file changes".to_string());
-                }
-                if t.editing.is_some() {
-                    what.push("a cell being edited".to_string());
-                }
-                match t.edits.pending().len() {
-                    0 => {}
-                    1 => what.push("1 staged change".into()),
-                    n => what.push(format!("{n} staged changes")),
-                }
                 if t.in_transaction {
-                    what.push("an open transaction".into());
+                    what.push("an open transaction");
                 }
                 if t.applying.is_some() {
-                    what.push("changes being applied".into());
+                    what.push("changes being applied");
                 } else if t.running {
-                    what.push("a running query".into());
+                    what.push("a running query");
                 }
                 (!what.is_empty()).then(|| format!("“{}”: {}", t.title, what.join(", ")))
             })
@@ -541,16 +537,26 @@ impl Workspace {
     }
 
     /// The title-bar button (and skimrow → Restart to Update): install and
-    /// relaunch — after asking, when that would lose work.
+    /// relaunch. A closing step like Quit: staged changes and unsaved files
+    /// are asked about first (`ask_before_closing`), then what is still
+    /// running (`restart_now`).
     pub(super) fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.update_state(cx), UpdateState::Ready { .. }) {
             self.status = "No update is downloaded yet".into();
             cx.notify();
             return;
         }
-        if !self.unsaved_work(cx).is_empty() {
-            self.modal = Some(Modal::ConfirmRestart);
-            cx.notify();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
+        if !self.ask_before_closing(&all, files::AfterUnsaved::Restart, cx) {
+            self.restart_now(window, cx);
+        }
+    }
+
+    /// Past the staged-changes and unsaved-files questions: ask about an open
+    /// transaction or a running query (a restart ends them), else restart.
+    pub(super) fn restart_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_interrupts(cx).is_empty() {
+            self.show_modal(Modal::ConfirmRestart, cx);
             return;
         }
         self.install_and_restart(window, cx);
@@ -754,13 +760,50 @@ mod tests {
                     staged: staged("1.2.3"),
                 };
                 set_state(ws, ready, cx);
-                let lost = ws.unsaved_work(cx);
+                let lost = ws.restart_interrupts(cx);
                 assert_eq!(lost.len(), 1);
                 assert!(lost[0].contains("open transaction"), "{lost:?}");
                 ws.request_update_restart(window, cx);
                 assert!(ws.is_modal(Modal::ConfirmRestart));
                 // Nothing was installed or restarted: still ready.
                 assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
+            })
+            .unwrap();
+    }
+
+    /// Restarting is a closing step like Quit: staged changes get the same
+    /// question ("Discard and restart"), and once that's answered the
+    /// restart goes on — no second dialog listing them again.
+    #[gpui::test]
+    fn restart_asks_about_staged_changes_like_quit(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.close_modal(cx);
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 2, cx);
+                editable_tab(ws, id, vec!["id", "name"], cx);
+                ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
+                let ready = UpdateState::Ready {
+                    release: release("1.2.3"),
+                    staged: staged("1.2.3"),
+                };
+                set_state(ws, ready, cx);
+                assert!(ws.restart_interrupts(cx).is_empty(), "staged ≠ interrupted");
+
+                ws.request_update_restart(window, cx);
+                match &ws.modal {
+                    Some(Modal::ConfirmDiscard(ask)) => {
+                        assert_eq!(ask.then.button(), "Discard and restart")
+                    }
+                    _ => panic!("expected the discard question"),
+                }
+                assert!(matches!(ws.update_state(cx), UpdateState::Ready { .. }));
+
+                ws.confirm_discard(window, cx);
+                assert!(!ws.is_modal(Modal::ConfirmRestart));
+                // On to the install (which can't find one under test).
+                assert!(matches!(ws.update_state(cx), UpdateState::Failed { .. }));
             })
             .unwrap();
     }

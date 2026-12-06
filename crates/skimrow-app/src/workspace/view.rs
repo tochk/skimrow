@@ -1403,7 +1403,7 @@ impl Workspace {
             .release()
             .map(|r| r.version.to_string())
             .unwrap_or_default();
-        let lost = self.unsaved_work(cx);
+        let lost = self.restart_interrupts(cx);
         let body =
             v_flex()
                 .p_4()
@@ -1422,15 +1422,15 @@ impl Workspace {
                     ),
                 )
                 .child(div().text_xs().text_color(c.fg_dim).child(
-                    "Restarting discards staged changes and unsaved file edits, and rolls \
-                 back open transactions. Otherwise the update installs when you quit.",
+                    "Restarting rolls back open transactions and stops running queries. \
+                     Otherwise the update installs when you quit.",
                 ))
                 .child(
                     h_flex()
                         .pt_1()
                         .gap_2()
                         .justify_end()
-                        .child(Button::new("restart-later").label("Not now").on_click(
+                        .child(Button::new("restart-cancel").label("Cancel").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
                         ))
                         .child(
@@ -1531,14 +1531,24 @@ impl Workspace {
                 let mut list = v_flex().px_3().py_1().gap(px(2.));
                 for (action, key) in keys.iter().copied() {
                     let key = shown_keys(key, window);
+                    // A long row wraps its description; the keys stay on one
+                    // line, whole.
                     list = list.child(
                         h_flex()
                             .py(px(2.))
                             .gap_3()
                             .justify_between()
-                            .child(div().text_sm().text_color(c.fg).child(action))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_sm()
+                                    .text_color(c.fg)
+                                    .child(action),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("shortcut-keys: {action}"))
                                     .flex_none()
                                     .px_1p5()
                                     .rounded_md()
@@ -1568,6 +1578,7 @@ impl Workspace {
                 .child(
                     h_flex()
                         .id("shortcuts-body")
+                        .debug_selector(|| "shortcuts-body".into())
                         .flex_1()
                         .min_h(px(0.))
                         .items_start()
@@ -1597,19 +1608,21 @@ impl Workspace {
         )
     }
 
-    fn render_palette(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette(
+        &self,
+        selected: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = palette(cx);
-        let query = self.palette_input.read(cx).value().to_lowercase();
         let mut list = v_flex()
             .id("palette-commands")
             .p_1()
             .gap(px(1.))
             .max_h(window.viewport_size().height - px(200.))
-            .overflow_y_scroll();
-        for (label, item) in self.palette_commands(cx) {
-            if !query.is_empty() && !label.to_lowercase().contains(&query) {
-                continue;
-            }
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll);
+        for (ix, (label, item)) in self.palette_matches(cx).into_iter().enumerate() {
             let keys = menu::key_hint(
                 item.hint.as_deref().unwrap_or(item.action.as_ref()),
                 item.keys_in,
@@ -1623,10 +1636,12 @@ impl Workspace {
                     .py_2()
                     .gap_3()
                     .justify_between()
+                    .rounded_sm()
                     .cursor_pointer()
                     .text_sm()
                     .text_color(c.fg)
-                    .hover(|s| s.bg(c.hover))
+                    .when(ix == selected, |row| row.bg(c.active))
+                    .when(ix != selected, |row| row.hover(|s| s.bg(c.hover)))
                     .child(label)
                     .children(keys)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1644,6 +1659,17 @@ impl Workspace {
                         .p_2()
                         .border_b_1()
                         .border_color(c.border)
+                        // Up / Down move the highlight: the single-line input
+                        // doesn't use them, so they reach this context.
+                        .key_context("Palette")
+                        .on_action(
+                            cx.listener(|this, _: &PalettePrev, _, cx| {
+                                this.palette_step(false, cx)
+                            }),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &PaletteNext, _, cx| this.palette_step(true, cx)),
+                        )
                         .child(Input::new(&self.palette_input)),
                 )
                 .child(list),
@@ -1904,52 +1930,6 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        // The taskbar / alt-tab can't see our client-area title bar, so mirror
-        // the connection label into the real window title. `render` is hot and
-        // connections change from windowless contexts, so diff it here rather
-        // than threading a `&mut Window` into `conn.rs`.
-        let title = window_title(
-            self.conn_cfg(cx)
-                .as_ref()
-                .filter(|_| self.conn(cx).is_some())
-                .map(|cfg| cfg.name.as_str()),
-        );
-        if title != self.window_title {
-            window.set_window_title(&title);
-            self.window_title = title;
-        }
-        // Remember size/position for the next launch (debounced; see the fn).
-        self.track_window_geometry(window, cx);
-        // A table requested from a windowless context (e.g. the selftest) opens
-        // here, where the window is available.
-        if let Some((schema, table)) = self.pending_open.take() {
-            self.open_table_tab(schema, table, window, cx);
-        }
-        // Just connected: reopen this connection's saved tabs.
-        if std::mem::take(&mut self.pending_restore) {
-            self.restore_session(window, cx);
-        }
-        self.load_restored_tab(cx);
-        // The Files view follows the connection's folder.
-        if self.sidebar == SidebarView::Files {
-            self.sync_file_root(cx);
-        }
-        self.flush_pending_shell(window, cx);
-        self.tick_wait_labels(cx);
-        self.flush_pending_key(window, cx);
-        // Filter cleared from a window-less context (connection switch).
-        let clear = self
-            .tree
-            .update(cx, |t, _| std::mem::take(&mut t.pending_clear_filter));
-        if clear {
-            let input = self.tree.read(cx).filter_input.clone();
-            input.update(cx, |i, cx| i.replace_all("", window, cx));
-        }
-        self.flush_pending_focus(window, cx);
-        // A dialog came up over an open menu (a key, or the menu's own item).
-        if self.modal_open() && self.app_menu.open_menu().is_some() {
-            self.close_app_menu(window, cx);
-        }
         self.sync_modal_focus(window, cx);
         self.sync_native_menus(cx);
         if window.focused(cx).is_none() {
@@ -2057,7 +2037,9 @@ impl Render for Workspace {
                     this.focus_scratch_tab(window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &TogglePalette, _, cx| this.toggle_palette(cx)))
+            .on_action(
+                cx.listener(|this, _: &TogglePalette, window, cx| this.toggle_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ClosePalette, window, cx| {
                 // An open completion menu takes Esc first (see the fn).
                 let escape = Box::new(gpui_component::input::Escape);
@@ -2174,35 +2156,16 @@ impl Render for Workspace {
                 .with_priority(1),
             );
         }
-        // A question whose subject went meanwhile is closed: the query it
-        // asks about finished, the changes or unsaved files it asks about are
-        // gone (applied, undone, saved, the tab closed), nothing is left to
-        // restart into.
-        let stale = match &self.modal {
-            Some(Modal::ConfirmCancel(ask)) => !self.tab(ask.tab, cx).is_some_and(|t| t.running),
-            Some(Modal::ConfirmApply(ask)) => {
-                self.tab(ask.tab, cx).is_none_or(|t| !t.edits.has_changes())
-            }
-            Some(Modal::ConfirmUnsaved(ask)) => self.dirty_files(&ask.tabs, cx).is_empty(),
-            Some(Modal::ConfirmDiscard(ask)) => ask
-                .tabs
-                .iter()
-                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
-            Some(Modal::ConfirmRestart) => {
-                !matches!(self.update_state(cx), UpdateState::Ready { .. })
-            }
-            _ => false,
-        };
-        if stale {
-            self.modal = None;
-        }
         let dialog = match &self.modal {
             Some(Modal::Connections) => {
                 Some(self.render_conn_manager(window, cx).into_any_element())
             }
             Some(Modal::Settings) => Some(self.render_settings(window, cx).into_any_element()),
             Some(Modal::Shortcuts) => Some(self.render_shortcuts(window, cx).into_any_element()),
-            Some(Modal::Palette) => Some(self.render_palette(window, cx).into_any_element()),
+            Some(Modal::Palette { selected }) => Some(
+                self.render_palette(*selected, window, cx)
+                    .into_any_element(),
+            ),
             Some(Modal::ConfirmCancel(ask)) => {
                 Some(self.render_confirm_cancel(ask, cx).into_any_element())
             }
@@ -3090,6 +3053,34 @@ mod layout_tests {
                     .input_bounds()
             })
             .unwrap()
+    }
+
+    /// Every row of the shortcut sheet keeps its keys inside the sheet — a
+    /// long description wraps instead of pushing them out (one did, its keys
+    /// cut off at the edge).
+    #[gpui::test]
+    fn shortcut_keys_stay_inside_the_sheet(cx: &mut TestAppContext) {
+        let handle = new_workspace(cx);
+        cx.update(bind_keys);
+        let cx = &mut VisualTestContext::from_window(handle.into(), cx);
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        handle
+            .update(cx, |ws, _, cx| ws.show_modal(Modal::Shortcuts, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let sheet = laid_out(cx, "shortcuts-body");
+        for (_, rows) in SHORTCUTS {
+            for (what, _) in rows.iter() {
+                let keys = cx
+                    .debug_bounds(Box::leak(format!("shortcut-keys: {what}").into_boxed_str()))
+                    .unwrap_or_else(|| panic!("{what}: not drawn"));
+                // The sheet scrolls down, never sideways.
+                assert!(
+                    keys.right() <= sheet.right() + px(1.),
+                    "{what}: {keys:?} past {sheet:?}"
+                );
+            }
+        }
     }
 
     /// A Query tab is the editor over the results, half each, filling the whole

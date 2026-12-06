@@ -36,12 +36,21 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     it only sees unclaimed keys); it reads `keystroke.key_char`. Off under vim.
   - **Focus after an edit ends**: the inline input unmounts with the edit and focus
     would fall off the grid. The paths without a `&mut Window` (the input's own
-    events) set `pending_grid_focus`, consumed in `render`. A Blur commit must NOT
-    set it — clicking into the WHERE box would bounce focus back to the grid.
+    events) call `focus_grid_soon` (it focuses the grid through `with_window`, right
+    after the update). A Blur commit must NOT — clicking into the WHERE box would
+    bounce focus back to the grid.
+  - **Command palette keys**: Up / Down move its highlight (`PalettePrev` / `PaletteNext`,
+    bound on the `"Palette"` context around its input — the single-line input doesn't use
+    them), Enter runs the highlighted command (the input's `PressEnter`), typing puts the
+    highlight back on the first match. It opens empty each time.
   - **`root_focus` fallback**: gpui dispatches keys along the focus path. With
     nothing focused (no tab open, last tab closed) no binding reached our handlers
     and the keyboard was dead; `render` focuses `root_focus` when `window.focused`
-    is `None`. That handle is tracked by a ZERO-SIZE child of the root, NOT the root
+    is `None`. Focus on an element that stops being DRAWN is just as dead (gpui
+    dispatches from the window root): gpui's focus-lost event (`cx.on_focus_lost`,
+    → `keynav.rs::focus_lost`) moves it — a grid's to its tab's editor / WHERE box,
+    anything else to `root_focus`. That's what a closing dialog handing focus back to
+    the tree's filter box after a Disconnect used to hit. That handle is tracked by a ZERO-SIZE child of the root, NOT the root
     div: a `track_focus` element claims every mouse-down inside it (focus +
     `prevent_default`), and gpui's Windows `handle_nc_mouse_down_msg` treats a
     default-prevented press as handled — it returns before arming

@@ -275,10 +275,20 @@ impl Workspace {
     ) -> Entity<TerminalPanel> {
         let terminal = cx.new(|cx| TerminalPanel::new(fallback, cx));
         cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
+        cx.subscribe(&terminal, |this, terminal, event: &TerminalEvent, cx| {
             match event {
                 TerminalEvent::Status(message) => this.status = message.clone(),
-                TerminalEvent::ShellsFound => this.shell_placeholder_due = true,
+                // Settings' shell field names the default it runs.
+                TerminalEvent::ShellsFound => {
+                    let Some(default) = terminal.read(cx).default_shell().map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let input = this.shell_input.clone();
+                    this.with_window(cx, move |_, window, cx| {
+                        input.update(cx, |i, cx| i.set_placeholder(default, window, cx));
+                    });
+                }
             }
             cx.notify();
         })

@@ -294,14 +294,34 @@ impl FileTree {
     /// The keyboard came to the tree: something selected (the first row,
     /// once listed).
     pub(super) fn select_something(&mut self, cx: &mut Context<Self>) {
-        if self.state.read(cx).selected_index().is_some() {
+        let selected = self.state.read(cx).selected_index();
+        if selected.is_some_and(|ix| self.is_row(ix)) {
             return;
         }
-        if self.items.is_empty() {
-            self.select_first = true;
-        } else {
-            self.step(TreeMove::First, cx);
+        // Not a "loading…" stand-in: it goes when the listing lands, and the
+        // keys would be left on nothing.
+        match self.first_row() {
+            Some(ix) => self.select(ix, cx),
+            None => self.select_first = true,
         }
+    }
+
+    /// Whether row `ix` stands for something the keys can act on: a
+    /// directory, a file, a failed listing (Enter retries it) — not the
+    /// "loading…" / "empty" stand-ins.
+    fn is_row(&self, ix: usize) -> bool {
+        let nodes = flatten(&self.items);
+        nodes.get(ix).is_some_and(|node| {
+            matches!(
+                self.meta.get(&node.id),
+                Some(FileMeta::Dir(_) | FileMeta::File(_) | FileMeta::Failed { .. })
+            )
+        })
+    }
+
+    /// The first row the keys can act on (see `is_row`).
+    fn first_row(&self) -> Option<usize> {
+        (0..flatten(&self.items).len()).find(|&ix| self.is_row(ix))
     }
 
     /// Read `dir`'s listing off the UI thread (one at a time per directory).
@@ -357,9 +377,11 @@ impl FileTree {
         };
         cx.emit(FilesEvent::Shown);
         let mut sel_ix = sel_id.and_then(|id| tree::flat_index_of(&self.items, &id));
-        if self.select_first && !self.items.is_empty() {
-            self.select_first = false;
-            sel_ix = sel_ix.or(Some(0));
+        if self.select_first {
+            if let Some(first) = self.first_row() {
+                self.select_first = false;
+                sel_ix = sel_ix.filter(|&ix| self.is_row(ix)).or(Some(first));
+            }
         }
         self.state.update(cx, |ts, cx| {
             ts.set_items(items, cx);
@@ -701,6 +723,8 @@ pub(super) enum AfterUnsaved {
     Disconnect,
     /// Close the window and end the app.
     Quit,
+    /// Install the downloaded update and relaunch.
+    Restart,
 }
 
 /// The question the unsaved-changes dialog asks: about these File tabs,
@@ -830,8 +854,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The connection or its folder may have changed: the Files view, when it
+    /// shows, follows (it catches up when it's shown next otherwise).
+    pub(super) fn follow_conn_folder(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar == SidebarView::Files {
+            self.sync_file_root(cx);
+        }
+    }
+
     /// Point the tree at the current connection's folder; nothing to do when
-    /// it already is (cheap — `render` calls it while Files shows).
+    /// it already is.
     pub(super) fn sync_file_root(&mut self, cx: &mut Context<Self>) {
         let want = self.conn_folder();
         if !self.files.update(cx, |f, cx| f.set_root(want, cx)) {
@@ -1452,7 +1484,7 @@ impl Workspace {
         if tabs.is_empty() {
             return false;
         }
-        self.modal = Some(Modal::ConfirmUnsaved(Unsaved { tabs, then }));
+        self.show_modal(Modal::ConfirmUnsaved(Unsaved { tabs, then }), cx);
         cx.notify();
         true
     }
@@ -1490,6 +1522,7 @@ impl Workspace {
             AfterUnsaved::CloseWindow => self.close_window_now(window, cx),
             AfterUnsaved::Disconnect => self.disconnect_now(cx),
             AfterUnsaved::Quit => self.quit_now(window, cx),
+            AfterUnsaved::Restart => self.restart_now(window, cx),
         }
     }
 
@@ -2030,6 +2063,36 @@ mod tests {
                 assert_eq!(tab.editor().unwrap().read(cx).value().as_ref(), "select 1;");
                 // Its row is the selected one.
                 assert_eq!(ws.files.read(cx).sel, Some(path_id(&root.join("only.sql"))));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ctrl+Shift+B before the folder is listed: the keyboard lands on the
+    /// first entry once it is — not on the "loading…" row, which goes, which
+    /// left nothing selected and the arrows dead.
+    #[gpui::test]
+    fn the_keyboard_waits_for_the_listing(cx: &mut TestAppContext) {
+        let root = temp("first-open");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.sql"), "select 1;").unwrap();
+        let window = env_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.env_folder = Some(root.clone());
+                ws.focus_files(window, cx);
+                let files = ws.files.read(cx);
+                assert!(files.loading(), "listed off the UI thread");
+                assert!(files.state.read(cx).selected_index().is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.files.read(cx).sel, Some(path_id(&root.join("sub"))));
+                // So the arrows work at once.
+                ws.tree_expand(true, cx);
+                assert!(ws.files.read(cx).expanded.contains(&root.join("sub")));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);

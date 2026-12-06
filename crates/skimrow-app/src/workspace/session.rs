@@ -334,7 +334,8 @@ impl Workspace {
     }
 
     /// Run a restored Table tab's query the first time it becomes the active
-    /// tab (called from `render`, so every way of switching tabs is covered).
+    /// tab (called wherever the active tab changes: `activate_tab`,
+    /// `remove_tabs`).
     pub(super) fn load_restored_tab(&mut self, cx: &mut Context<Self>) {
         if self.conn(cx).is_none() {
             return;
@@ -438,6 +439,41 @@ mod tests {
                 assert_eq!(ws.active_tab(cx).unwrap().title, "Query 3");
             })
             .unwrap();
+    }
+
+    /// Connected, the connection's saved tabs reopen right away (no frame
+    /// drawn in between), and the active Table tab reads its rows.
+    #[gpui::test]
+    fn connecting_reopens_the_saved_tabs(cx: &mut TestAppContext) {
+        let (window, mut unserved) = unserved_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.close_modal(cx);
+                seed_session(ws, "conn-r", window, cx);
+                let saved = ws.snapshot_session(cx);
+                store::save_tabs("conn-r", &saved);
+                let all: Vec<u64> = ws.all_tabs(cx).map(|t| t.id).collect();
+                ws.remove_tabs(&all, cx);
+                ws.session_ready = false;
+                let cfg = ConnectionConfig::new("r", "127.0.0.1", "d", "u");
+                ws.switch_connection(cfg, Some("conn-r".into()), cx);
+                assert!(ws.tabs.is_empty());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unserved.accept_connects(1), 1);
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tabs.len(), 3);
+                let tab = ws.active_tab(cx).unwrap();
+                assert!(tab.is_table());
+                assert!(!tab.browse().unwrap().needs_load, "its rows were asked for");
+                assert!(tab.running);
+            })
+            .unwrap();
+        // The schema list and the Table tab's rows.
+        assert_eq!(unserved.pending_jobs(), 2);
     }
 
     #[gpui::test]

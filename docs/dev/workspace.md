@@ -23,8 +23,19 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
   subject is in its variant — `ConfirmCancel(Confirm { tab, dont_ask })`, `ConfirmApply(…)`,
   `TrustHostKey(TrustHostKey { key, cfg })`, `ConfirmUnsaved(Unsaved)`,
   `ConfirmDiscard(DiscardAsk)`. The answer takes it out (`self.modal.take()`); Esc / the
-  backdrop drop it with the dialog. `render` still closes a question whose subject went
-  meanwhile (the run ended, the changes were applied, the file saved).
+  backdrop drop it with the dialog. A question whose subject went meanwhile (the run
+  ended, the changes were applied, the file saved, the update failed) closes when that
+  happens: `drop_stale_dialog`, from the tabs' and the updater's observers and
+  `remove_tabs`. Dialogs open through `show_modal` (which also closes an open ☰ menu).
+- **What `render` does — and doesn't.** It draws; it doesn't repair state. Paths with no
+  `&mut Window` (an async result, a part's event) get one from `with_window` (`mod.rs`:
+  the step runs right after the current update) instead of setting a flag for the next
+  frame; the window title follows the connection (`observe_in`), the geometry the
+  window's bounds (`observe_window_bounds`). Focus on something no longer
+  drawn moves on gpui's focus-lost event (`focus_lost`). What's left in `render` depends
+  on what is drawn: the open dialog's focus trap, `root_focus` when nothing has the
+  keyboard, the active tab's chip scrolled into view (needs the last layout), and the
+  native menu bar sent when its digest changed.
 
 - **Application menu** (`workspace/menu.rs`, the user's ask: Zed's menu, nothing removed from the
   toolbar / sidebar / status bar): skimrow · File · Edit · View · Connection · Query · Data · Help.
@@ -198,8 +209,8 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     no-questions removal = `remove_tabs`), `switch_connection` (→ `switch_connection_now`
     once answered), `on_window_should_close` (returns false while asking) and the Linux
     title-bar × (`request_close_window` → `close_window_now`, which does what the close
-    hooks did, then `remove_window`). Not covered: macOS Cmd+Q (`on_app_quit` can't veto)
-    and Restart to update (its dialog lists "unsaved file changes" via `unsaved_work`).
+    hooks did, then `remove_window`). Restart to update is one too (`AfterUnsaved::Restart`).
+    Not covered: macOS Cmd+Q (`on_app_quit` can't veto).
   - **Watcher** (`FsWatch`, `notify` 8 — the version gpui-component already pulls in): the
     directories the tree SHOWS (`open_dirs`) + each open file's directory, NON-recursively
     (`sync_watches`, called when listings land, on collapse, tab open / close / restore).
@@ -249,11 +260,12 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     saved set with an empty one. `switch_connection` flushes the old connection
     FIRST, then clears the flag, then closes the tabs. Same reason the checkbox
     turned on mid-session doesn't start saving: restore never ran for this connect.
-  - Restore needs `&mut Window`: a successful connect sets `pending_restore`,
-    `render` consumes it. It replaces any tabs opened while not connected (no merge)
+  - Restore needs `&mut Window`: `ConnectionEvent::Connected` runs it through
+    `with_window` (if the user hasn't moved on meanwhile). It replaces any tabs opened while not connected (no merge)
     and is skipped under `SKIMROW_SELFTEST`.
   - **Restored tabs don't query on connect.** A Table tab is built with
-    `TableBrowse.needs_load`; `render` → `load_restored_tab` runs it when it is the ACTIVE tab
+    `TableBrowse.needs_load`; `load_restored_tab` (from `activate_tab` / `remove_tabs`, wherever the active tab
+    changes) runs it when it is the ACTIVE tab
     (render, not `activate_tab`, because `close_tab` & co. move `active` directly).
     A Query tab gets its text back and is never auto-run (it may be a `DELETE`).
   - Saves: `mark_session_dirty` (tab open/close/activate + `InputEvent::Change` on
