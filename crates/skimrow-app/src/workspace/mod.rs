@@ -51,6 +51,7 @@ mod session;
 mod settings;
 mod staged;
 mod tab;
+mod tab_view;
 mod tabs;
 mod tree;
 mod undo;

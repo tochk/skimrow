@@ -72,7 +72,8 @@ impl Workspace {
     /// Put `tab` last in the strip, as an entity the workspace observes (a
     /// change to it redraws the window), and tell its grid which tab it draws.
     pub(super) fn add_tab(&mut self, tab: Tab, cx: &mut Context<Self>) -> Entity<Tab> {
-        let entity = cx.new(|_| tab);
+        let ws = cx.weak_entity();
+        let entity = cx.new(|_| Tab { ws, ..tab });
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         let table = entity.read(cx).table.clone();
         let (weak, cell_input) = (entity.downgrade(), self.cell_input.clone());
