@@ -54,7 +54,8 @@ crates/
                  export.rs  CSV/JSON/INSERTs/COPY/TSV export
                  update.rs  updater state machine (check, download, restart)
                  view.rs    all render_* + impl Render
-                 grid.rs    Tab/TabKind + ResultDelegate (the grid widget's delegate)
+                 tab.rs     Tab: what each kind of tab owns, and how it is built
+                 grid.rs    ResultDelegate: the grid widget's delegate (draws a tab's rows)
                  colors.rs / util.rs   palette / pure SQL+config helpers
                  test_support.rs       shared #[cfg(test)] fixtures
                Child modules see Workspace's private fields (defined in the

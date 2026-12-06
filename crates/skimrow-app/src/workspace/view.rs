@@ -1229,7 +1229,7 @@ impl Workspace {
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     if let Some(tab) = this.tab_mut(tab_id) {
-                        tab.editor_split = grid::EDITOR_SPLIT;
+                        tab.editor_split = tab::EDITOR_SPLIT;
                     }
                     cx.notify();
                 }
@@ -1727,10 +1727,10 @@ impl Workspace {
         let err = tab.run_error.as_ref()?;
         let tab_id = tab.id;
         let spot = err.at.map(|at| match at {
-            grid::ErrorAt::Editor { line, col } => {
+            tab::ErrorAt::Editor { line, col } => {
                 format!("Line {}, column {}", line + 1, col + 1)
             }
-            grid::ErrorAt::Clause { clause, col } => {
+            tab::ErrorAt::Clause { clause, col } => {
                 format!("{}, column {}", clause.keyword(), col + 1)
             }
         });
@@ -2060,7 +2060,7 @@ impl Workspace {
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     if let Some(tab) = this.tab_mut(tab_id) {
-                        tab.value_split = grid::VALUE_SPLIT;
+                        tab.value_split = tab::VALUE_SPLIT;
                     }
                     cx.notify();
                 }
@@ -4309,7 +4309,7 @@ fn file_tree_row(
             ))
             .child(div().truncate().child(item.label.clone())),
         Some(files::FileMeta::File(path)) => {
-            let icon = if grid::is_sql_path(path) {
+            let icon = if tab::is_sql_path(path) {
                 "icons/file-code.svg"
             } else {
                 "icons/file.svg"
@@ -4443,7 +4443,7 @@ pub(super) fn file_menu(
                 })
                 .ok();
             }));
-            if grid::is_sql_path(path) {
+            if tab::is_sql_path(path) {
                 let (p, w) = (path.clone(), weak.clone());
                 menu = menu.item(
                     PopupMenuItem::new("Run file").on_click(move |_, window, cx| {
@@ -4611,7 +4611,7 @@ mod layout_tests {
                 assert!(near(pane.bottom(), split.bottom()), "pane short: {at}");
                 let room = split.size.height - tabs::SPLIT_HANDLE_H;
                 assert!(
-                    near(above.size.height, room * grid::VALUE_SPLIT),
+                    near(above.size.height, room * tab::VALUE_SPLIT),
                     "wrong share above: {at}"
                 );
                 // Only the header and the input's own padding are left out.
@@ -4646,7 +4646,7 @@ mod layout_tests {
         // An UPDATE ran: its message, no grid.
         handle
             .update(cx, |ws, _, cx| {
-                ws.tab_mut(id).unwrap().messages = vec![grid::RunMessage {
+                ws.tab_mut(id).unwrap().messages = vec![tab::RunMessage {
                     tag: "UPDATE".into(),
                     rows: Some(3),
                     elapsed: std::time::Duration::from_millis(4),
@@ -4681,7 +4681,7 @@ mod layout_tests {
             .update(cx, |ws, _, cx| {
                 ws.tab_mut(id).unwrap().running = false;
                 seed_rows(ws, id, vec!["a"], 3, cx);
-                ws.tab_mut(id).unwrap().messages = vec![grid::RunMessage {
+                ws.tab_mut(id).unwrap().messages = vec![tab::RunMessage {
                     tag: "DELETE".into(),
                     rows: Some(1),
                     elapsed: std::time::Duration::from_millis(1),

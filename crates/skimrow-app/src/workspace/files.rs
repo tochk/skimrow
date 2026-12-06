@@ -369,7 +369,7 @@ pub(super) fn read_text(path: &Path, max_mb: u64) -> Result<FileText, ReadError>
     let raw =
         String::from_utf8(bytes).map_err(|_| ReadError::Other("not a UTF-8 text file".into()))?;
     let mut file = FileText::decode(&raw);
-    file.stat = Some(grid::FileStat::of(&meta));
+    file.stat = Some(tab::FileStat::of(&meta));
     Ok(file)
 }
 
@@ -406,7 +406,7 @@ pub(super) struct FileText {
     pub(super) crlf: bool,
     pub(super) bom: bool,
     /// The file as read (none for text not read from a file).
-    pub(super) stat: Option<grid::FileStat>,
+    pub(super) stat: Option<tab::FileStat>,
 }
 
 impl FileText {
@@ -452,7 +452,7 @@ pub(super) fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
 
 /// One write of `save_files`: the tab, its file, the text written, and the
 /// file's stat after it (or why it failed).
-type Written = (u64, PathBuf, String, Result<Option<grid::FileStat>, String>);
+type Written = (u64, PathBuf, String, Result<Option<tab::FileStat>, String>);
 
 /// What to do once the unsaved files a step would drop are saved or let go.
 #[derive(Clone)]
@@ -1021,11 +1021,7 @@ impl Workspace {
                     // What it is on disk now: the watcher's echo of this write
                     // then finds nothing new.
                     let res = std::fs::write(&path, bytes)
-                        .map(|()| {
-                            std::fs::metadata(&path)
-                                .ok()
-                                .map(|m| grid::FileStat::of(&m))
-                        })
+                        .map(|()| std::fs::metadata(&path).ok().map(|m| tab::FileStat::of(&m)))
                         .map_err(|e| e.to_string());
                     (id, path, text, res)
                 })
@@ -1232,7 +1228,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let checks: Vec<(u64, PathBuf, Option<grid::FileStat>)> = ids
+        let checks: Vec<(u64, PathBuf, Option<tab::FileStat>)> = ids
             .into_iter()
             .filter_map(|id| {
                 let tab = self.tab(id)?;
@@ -1253,9 +1249,7 @@ impl Workspace {
                 .into_iter()
                 .filter_map(|(id, path, stat)| {
                     if !force {
-                        let now = std::fs::metadata(&path)
-                            .ok()
-                            .map(|m| grid::FileStat::of(&m));
+                        let now = std::fs::metadata(&path).ok().map(|m| tab::FileStat::of(&m));
                         if now.is_some() && now == stat {
                             return None;
                         }

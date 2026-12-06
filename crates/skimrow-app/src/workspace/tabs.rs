@@ -449,7 +449,7 @@ const SPLIT_MIN_PANE: Pixels = px(60.);
 pub(super) fn editor_split_at(y: Pixels, height: Pixels) -> f32 {
     let room = height - SPLIT_HANDLE_H;
     if room < SPLIT_MIN_PANE * 2. {
-        return grid::EDITOR_SPLIT;
+        return tab::EDITOR_SPLIT;
     }
     let editor = (y - SPLIT_HANDLE_H / 2.).clamp(SPLIT_MIN_PANE, room - SPLIT_MIN_PANE);
     editor / room
@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(editor_split_at(px(0.), h), 0.1);
         assert_eq!(editor_split_at(px(9999.), h), 0.9);
         // …and with no room for both, it's an even split.
-        assert_eq!(editor_split_at(px(30.), px(100.)), grid::EDITOR_SPLIT);
+        assert_eq!(editor_split_at(px(30.), px(100.)), tab::EDITOR_SPLIT);
     }
 
     /// With the ORDER BY box empty, rows come in primary-key order (so an

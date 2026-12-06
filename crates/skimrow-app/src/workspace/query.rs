@@ -5,8 +5,8 @@ use super::staged::StagedEdits;
 use super::*;
 use gpui_component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_component::RopeExt as _;
-use grid::TabSession;
 use skimrow_db::{DbError, Session};
+use tab::TabSession;
 
 const LOG_CAP: usize = 500;
 
@@ -102,7 +102,7 @@ async fn drain_query(mut rx: skimrow_db::QueryStream) -> QueryOutcome {
 
 /// The messages for the statements of `sql` that returned no rows, from what
 /// each reported (`done`, one per statement the server ran).
-fn run_messages(sql: &str, done: &[Finished]) -> Vec<grid::RunMessage> {
+fn run_messages(sql: &str, done: &[Finished]) -> Vec<tab::RunMessage> {
     // Named by their own text when the split lines up with what the server
     // ran (a body it splits differently, `BEGIN ATOMIC … END`, wouldn't).
     let stmts = util::statements(sql);
@@ -122,7 +122,7 @@ fn run_messages(sql: &str, done: &[Finished]) -> Vec<grid::RunMessage> {
                 .unwrap_or_else(|| "Statement".into());
             // `CREATE TABLE … AS` counts its rows too, under another tag.
             let rows = (util::counts_rows(&tag) || d.affected > 0).then_some(d.affected);
-            grid::RunMessage {
+            tab::RunMessage {
                 tag,
                 rows,
                 elapsed: d.elapsed,
@@ -343,7 +343,7 @@ impl Workspace {
             tab.plan_analyze = analyze;
             tab.clause_error = None;
             let editor = tab.editor.clone();
-            grid::clear_marks(&editor, cx);
+            tab::clear_marks(&editor, cx);
             match out.error {
                 Some(e) => {
                     // Back to the grid, under the error banner.
@@ -491,7 +491,7 @@ impl Workspace {
                         None => "Couldn't count the rows".into(),
                     };
                     if let (Some(e), Some(tab)) = (error, this.tab_mut(tab_id)) {
-                        tab.run_error = Some(grid::RunError::new(&e));
+                        tab.run_error = Some(tab::RunError::new(&e));
                     }
                 }
             }
@@ -649,7 +649,7 @@ impl Workspace {
             tab.clause_error = None;
             tab.messages.clear();
             let editor = tab.editor.clone();
-            grid::clear_marks(&editor, cx);
+            tab::clear_marks(&editor, cx);
             let QueryOutcome {
                 headers,
                 mut rows,
@@ -857,7 +857,7 @@ impl Workspace {
     ) {
         let at = self.mark_failure(tab_id, sql, shift, err, cx);
         if let Some(tab) = self.tab_mut(tab_id) {
-            let mut error = grid::RunError::new(err);
+            let mut error = tab::RunError::new(err);
             error.at = at;
             tab.run_error = Some(error);
         }
@@ -874,7 +874,7 @@ impl Workspace {
         shift: u32,
         err: &DbError,
         cx: &mut Context<Self>,
-    ) -> Option<grid::ErrorAt> {
+    ) -> Option<tab::ErrorAt> {
         let DbError::Postgres {
             message,
             position: Some(pos),
@@ -891,7 +891,7 @@ impl Workspace {
         if matches!(tab.kind, TabKind::Table { .. }) {
             let (clause, col) = self.clause_spot(tab_id, sql, pos, cx)?;
             self.tab_mut(tab_id)?.clause_error = Some(clause);
-            return Some(grid::ErrorAt::Clause { clause, col });
+            return Some(tab::ErrorAt::Clause { clause, col });
         }
         // Only a statement run from the editor maps back onto its text (not a
         // re-sort's wrapper, say).
@@ -918,7 +918,7 @@ impl Workspace {
             }
             let range = rope.offset_to_position(start + span.start)
                 ..rope.offset_to_position(start + span.end);
-            let at = grid::ErrorAt::Editor {
+            let at = tab::ErrorAt::Editor {
                 line: range.start.line,
                 col: range.start.character,
             };
@@ -963,8 +963,8 @@ impl Workspace {
             return;
         };
         let (input, line, col) = match at {
-            grid::ErrorAt::Editor { line, col } => (tab.editor.clone(), line, col),
-            grid::ErrorAt::Clause { clause, col } => (tab.clause_input(clause).clone(), 0, col),
+            tab::ErrorAt::Editor { line, col } => (tab.editor.clone(), line, col),
+            tab::ErrorAt::Clause { clause, col } => (tab.clause_input(clause).clone(), 0, col),
         };
         input.update(cx, |state, cx| {
             state.set_cursor_position(gpui_component::input::Position::new(line, col), window, cx)
@@ -1637,7 +1637,7 @@ mod tests {
 
                 // The run's text no longer where it was: nothing is marked.
                 ws.tab_mut(id).unwrap().editor_run = Some((stmt.into(), 3));
-                grid::clear_marks(&editor, cx);
+                tab::clear_marks(&editor, cx);
                 ws.mark_failure(id, stmt, 0, &pg_error(8), cx);
                 assert_eq!(editor.read(cx).diagnostics().map(|d| d.len()), Some(0));
 
@@ -1672,19 +1672,19 @@ mod tests {
                 assert_eq!(err.message, "column \"nme\" does not exist");
                 assert_eq!(err.code.as_deref(), Some("42703"));
                 assert_eq!(err.hint.as_deref(), Some("Perhaps you meant \"name\"."));
-                assert_eq!(err.at, Some(grid::ErrorAt::Editor { line: 1, col: 7 }));
+                assert_eq!(err.at, Some(tab::ErrorAt::Editor { line: 1, col: 7 }));
                 ws.go_to_error(id, window, cx);
                 assert_eq!(editor.read(cx).cursor(), 10 + 7);
 
                 // EXPLAIN's prefix isn't in the editor: the same error, counted
                 // from the prefix, marks the same token.
-                grid::clear_marks(&editor, cx);
+                tab::clear_marks(&editor, cx);
                 let shift = "EXPLAIN ".len() as u32;
                 ws.fail_run(id, stmt, shift, &pg_error(8 + shift), cx);
                 assert_eq!(editor.read(cx).diagnostics().map(|d| d.len()), Some(1));
                 assert_eq!(
                     ws.tab(id).unwrap().run_error.as_ref().unwrap().at,
-                    Some(grid::ErrorAt::Editor { line: 1, col: 7 })
+                    Some(tab::ErrorAt::Editor { line: 1, col: 7 })
                 );
                 // …and one inside the prefix has no spot (but still shows).
                 ws.fail_run(id, stmt, shift, &pg_error(3), cx);
@@ -1742,7 +1742,7 @@ mod tests {
                 assert_eq!(ws.tab(id).unwrap().clause_error, Some(Clause::OrderBy));
                 assert_eq!(
                     ws.tab(id).unwrap().run_error.as_ref().unwrap().at,
-                    Some(grid::ErrorAt::Clause {
+                    Some(tab::ErrorAt::Clause {
                         clause: Clause::OrderBy,
                         col: 1
                     })
