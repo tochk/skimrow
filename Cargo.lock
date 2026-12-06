@@ -7102,7 +7102,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skimrow-app"
-version = "0.12.0"
+version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7125,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "skimrow-config"
-version = "0.12.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -7137,7 +7137,7 @@ dependencies = [
 
 [[package]]
 name = "skimrow-db"
-version = "0.12.0"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "russh",
@@ -7154,14 +7154,14 @@ dependencies = [
 
 [[package]]
 name = "skimrow-sql"
-version = "0.12.0"
+version = "1.0.0"
 dependencies = [
  "sqlformat",
 ]
 
 [[package]]
 name = "skimrow-update"
-version = "0.12.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rustls-native-certs",
