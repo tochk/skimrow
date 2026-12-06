@@ -564,8 +564,9 @@ mod tests {
         assert!(tab.can_undo() && tab.can_redo());
     }
 
-    /// A reload (Refresh, Run, a sort, a page) forgets the history: the rows
-    /// it describes are gone, the staged changes with them.
+    /// A reload (Refresh, Run, a sort, a page) forgets the history, once its
+    /// question is answered: the rows it describes are gone, the staged
+    /// changes with them.
     #[gpui::test]
     fn a_reload_forgets_the_history(cx: &mut TestAppContext) {
         let (window, _unserved) = unserved_workspace(cx);
@@ -576,6 +577,8 @@ mod tests {
                 both_ways(ws, id, cx);
                 ws.tab_mut(id).unwrap().base_sql = Some("SELECT * FROM widget".into());
                 ws.reload_data(id, cx);
+                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                ws.confirm_discard(window, cx);
                 let tab = ws.tab(id).unwrap();
                 assert!(tab.edits.pending().is_empty());
                 assert!(!tab.can_undo() && !tab.can_redo());

@@ -1493,6 +1493,72 @@ impl Workspace {
         self.modal_layer(v_flex().mt(px(120.)).w(px(460.)).child(body), cx)
     }
 
+    /// "Discard 3 staged changes?" — before an action drops them
+    /// (`discard.rs`).
+    fn render_confirm_discard(
+        &self,
+        ask: &discard::DiscardAsk,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = palette(cx);
+        let tabs: Vec<&Tab> = ask.tabs.iter().filter_map(|&id| self.tab(id)).collect();
+        let closing = matches!(ask.then, discard::AfterDiscard::Close(_));
+        let question = match tabs.as_slice() {
+            [tab] => format!("Discard {}?", discard::unapplied_label(tab)),
+            _ => format!("Discard the staged changes in {} tabs?", tabs.len()),
+        };
+        let detail = match (closing, tabs.as_slice()) {
+            (true, [tab]) => format!("Closing “{}” drops them — nothing is applied.", tab.title),
+            (true, _) => "Closing the tabs drops them — nothing is applied.".to_string(),
+            (false, _) => {
+                "This reads the rows again from the database — the changes aren't applied."
+                    .to_string()
+            }
+        };
+        let confirm = ask.then.button();
+        let body =
+            v_flex()
+                .p_4()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.fg)
+                        .child(question),
+                )
+                .child(div().text_xs().text_color(c.fg_dim).child(detail))
+                .child(
+                    h_flex()
+                        .pt_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div().flex_1().child(
+                                Checkbox::new("discard-dont-ask")
+                                    .label("Don't ask again")
+                                    .checked(self.discard_dont_ask)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.discard_dont_ask = *on;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(Button::new("discard-cancel").label("Cancel").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.close_modal(cx)),
+                        ))
+                        .child(
+                            Button::new("discard-confirm")
+                                .label(confirm)
+                                .danger()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_discard(window, cx)
+                                })),
+                        ),
+                );
+        self.modal_layer(v_flex().mt(px(120.)).w(px(460.)).child(body), cx)
+    }
+
     /// "Trust this SSH server?" — its host key isn't in any known_hosts file
     /// yet, as `ssh` asks on a first connect.
     fn render_trust_host_key(
@@ -1893,8 +1959,8 @@ impl Workspace {
 
     /// A Table tab's pager: `« ‹ 501–1000 of 12000 › »`. A page is LIMIT rows,
     /// so without a LIMIT there's nothing to page; it also holds still while a
-    /// query runs and over staged edits (turning the page re-reads the rows,
-    /// which would drop them). There's more to see while a page comes back full
+    /// query runs (over staged edits a page turn asks first: it re-reads the
+    /// rows, which drops them). There's more to see while a page comes back full
     /// — or, once the total is known, until it's reached. The total comes from
     /// the `count(*)` that "last page" runs (not one per load: it can be slow on
     /// a big table).
@@ -3532,6 +3598,18 @@ impl Render for Workspace {
             self.modal = None;
             self.unsaved = None;
         }
+        // The staged changes it asks about are gone (applied, undone, the tab
+        // closed): nothing left to ask. It lives only as long as its dialog.
+        if self.modal != Some(Modal::ConfirmDiscard) {
+            self.discard = None;
+        } else if self.discard.as_ref().is_none_or(|d| {
+            d.tabs
+                .iter()
+                .all(|&id| self.tab(id).is_none_or(|t| !t.edits.has_unapplied()))
+        }) {
+            self.modal = None;
+            self.discard = None;
+        }
         // Nothing to restart into any more (installing, or it failed).
         if self.modal == Some(Modal::ConfirmRestart)
             && !matches!(self.update, UpdateState::Ready { .. })
@@ -3553,6 +3631,10 @@ impl Render for Workspace {
             }
             Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
             Some(Modal::ConfirmUnsaved) => Some(self.render_confirm_unsaved(cx).into_any_element()),
+            Some(Modal::ConfirmDiscard) => self
+                .discard
+                .as_ref()
+                .map(|ask| self.render_confirm_discard(ask, cx).into_any_element()),
             Some(Modal::TrustHostKey) => self
                 .host_key
                 .as_ref()

@@ -36,6 +36,7 @@ use std::time::Instant;
 mod autoscroll;
 pub(crate) mod colors;
 mod conn;
+mod discard;
 mod edit;
 mod export;
 mod files;
@@ -247,6 +248,10 @@ pub struct Workspace {
     cancel_dont_ask: bool,
     /// The apply-changes dialog's "Don't ask again" box.
     apply_dont_ask: bool,
+    /// The question before an action drops staged changes, while its dialog
+    /// is up (see `discard.rs`), and its "Don't ask again" box.
+    discard: Option<discard::DiscardAsk>,
+    discard_dont_ask: bool,
     modal_focus: ModalFocus,
     palette_input: Entity<InputState>,
 
@@ -490,6 +495,8 @@ impl Workspace {
             app_menu: MenuBar::default(),
             cancel_dont_ask: false,
             apply_dont_ask: false,
+            discard: None,
+            discard_dont_ask: false,
             modal_focus: ModalFocus::new(cx),
             palette_input,
             terminal: None,

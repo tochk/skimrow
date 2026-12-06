@@ -1,0 +1,281 @@
+//! The question before an action drops a tab's staged changes: Refresh, Run,
+//! a filter, a header sort and the pager read the rows again, and closing a
+//! tab forgets them. Asked unless Settings says not to (`confirm_discard_edits`;
+//! the dialog's "Don't ask again" turns it off). Confirmed, the changes go and
+//! the action runs — finding nothing left to ask about.
+
+use super::*;
+
+/// What the question stands in the way of.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AfterDiscard {
+    Refresh(u64),
+    Run(u64),
+    /// A Table tab's WHERE / ORDER BY / LIMIT, applied.
+    Filter(u64),
+    /// A header click: sort by this result column.
+    Sort(u64, usize),
+    Page(u64, PageMove),
+    /// Close these tabs (the unsaved-files question may follow).
+    Close(Vec<u64>),
+}
+
+impl AfterDiscard {
+    /// The dialog's button: "Discard and refresh".
+    pub(super) fn button(&self) -> &'static str {
+        match self {
+            AfterDiscard::Refresh(_) => "Discard and refresh",
+            AfterDiscard::Run(_) | AfterDiscard::Filter(_) => "Discard and run",
+            AfterDiscard::Sort(..) => "Discard and sort",
+            AfterDiscard::Page(..) => "Discard and change page",
+            AfterDiscard::Close(_) => "Discard and close",
+        }
+    }
+}
+
+/// The question while its dialog is up.
+pub(super) struct DiscardAsk {
+    /// The tabs whose staged changes would go.
+    pub(super) tabs: Vec<u64>,
+    pub(super) then: AfterDiscard,
+}
+
+/// What a tab would lose: "3 staged changes and the new row".
+pub(super) fn unapplied_label(tab: &Tab) -> String {
+    let n = tab.edits.pending().len();
+    let changes = match n {
+        1 => "1 staged change".to_string(),
+        n => format!("{n} staged changes"),
+    };
+    match (n, tab.edits.new_row().is_some()) {
+        (0, _) => "the new row".into(),
+        (_, true) => format!("{changes} and the new row"),
+        (_, false) => changes,
+    }
+}
+
+impl Workspace {
+    /// Ask before `then` drops the staged changes (or unsaved new row) of the
+    /// tabs `ids` — unless none of them has any, or Settings says not to.
+    /// True = asked: the dialog does `then` once confirmed.
+    pub(super) fn ask_discard(
+        &mut self,
+        ids: &[u64],
+        then: AfterDiscard,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // A cell still being typed into is a change too.
+        if self.active_id().is_some_and(|id| ids.contains(&id)) {
+            self.commit_cell_edit(cx);
+        }
+        if !self.settings.confirm_discard_edits {
+            return false;
+        }
+        let tabs: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.tab(id).is_some_and(|t| t.edits.has_unapplied()))
+            .collect();
+        if tabs.is_empty() {
+            return false;
+        }
+        self.discard_dont_ask = false;
+        self.discard = Some(DiscardAsk { tabs, then });
+        self.modal = Some(Modal::ConfirmDiscard);
+        cx.notify();
+        true
+    }
+
+    /// The dialog's Discard: the changes go, then the action runs — and
+    /// "Don't ask again" turns the question off. (Cancel / Esc leave the
+    /// setting alone, and the changes staged.)
+    pub(super) fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.discard_dont_ask) {
+            self.set_confirm_discard(false, cx);
+        }
+        self.close_modal(cx);
+        let Some(DiscardAsk { tabs, then }) = self.discard.take() else {
+            return;
+        };
+        if let AfterDiscard::Close(ids) = then {
+            // Closing forgets them with the tab; a file among them with
+            // unsaved changes is still asked about (which can keep it open,
+            // its staged changes too).
+            if !self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx) {
+                self.remove_tabs(&ids, cx);
+                if let Some(idx) = self.active {
+                    self.activate_tab(idx, window, cx);
+                }
+            }
+            return;
+        }
+        for id in tabs {
+            self.drop_staged(id, cx);
+        }
+        match then {
+            AfterDiscard::Refresh(id) => self.reload_data(id, cx),
+            AfterDiscard::Run(id) => {
+                if self.active_id() == Some(id) {
+                    self.run_active_tab(cx);
+                }
+            }
+            AfterDiscard::Filter(id) => self.apply_where(id, cx),
+            AfterDiscard::Sort(id, col) => self.toggle_sort(id, col, window, cx),
+            AfterDiscard::Page(id, to) => self.go_page(id, to, cx),
+            AfterDiscard::Close(_) => {}
+        }
+    }
+
+    /// Settings → ask before an action drops staged changes.
+    pub(super) fn set_confirm_discard(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.confirm_discard_edits = on;
+        self.save_settings();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::test_support::*;
+    use gpui::TestAppContext;
+
+    /// A connected Query tab over `widget(id, name)` with one staged change.
+    fn staged_query_tab(
+        ws: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> u64 {
+        ws.conn = Some(1);
+        let id = seed_query_tab(ws, window, cx);
+        seed_rows(ws, id, vec!["id", "name"], 2, cx);
+        editable_tab(ws, id, vec!["id", "name"]);
+        ws.tab_mut(id).unwrap().base_sql = Some("SELECT * FROM widget".into());
+        ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
+        id
+    }
+
+    fn asking(ws: &Workspace) -> bool {
+        ws.is_modal(Modal::ConfirmDiscard)
+    }
+
+    #[gpui::test]
+    fn refresh_asks_cancel_keeps_discard_reloads(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = staged_query_tab(ws, window, cx);
+                ws.reload_data(id, cx);
+                assert!(asking(ws));
+                assert!(!ws.tab(id).unwrap().running, "nothing ran yet");
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+
+                ws.close_modal(cx); // Cancel / Esc
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert!(ws.settings.confirm_discard_edits);
+
+                ws.reload_data(id, cx);
+                assert!(asking(ws));
+                ws.confirm_discard(window, cx);
+                let tab = ws.tab(id).unwrap();
+                assert!(!tab.edits.has_unapplied());
+                assert!(!tab.edits.rows.is_changed(0, 1));
+                assert!(tab.running, "reloading");
+                assert!(!asking(ws));
+            })
+            .unwrap();
+    }
+
+    /// "Don't ask again" counts only with Discard, and turns the question off
+    /// for good (a Settings checkbox): the next action just drops them.
+    #[gpui::test]
+    fn dont_ask_again_turns_the_question_off(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = staged_query_tab(ws, window, cx);
+                ws.run_active_tab(cx);
+                assert!(asking(ws));
+                ws.discard_dont_ask = true;
+                ws.confirm_discard(window, cx);
+                assert!(!ws.settings.confirm_discard_edits);
+
+                ws.cancel(cx);
+                ws.set_cell_value(id, 1, 1, CellValue::Text("y".into()), cx);
+                ws.reload_data(id, cx);
+                assert!(!asking(ws));
+                assert!(!ws.tab(id).unwrap().edits.has_unapplied());
+            })
+            .unwrap();
+    }
+
+    /// A header sort asks too, then sorts — re-reading the rows.
+    #[gpui::test]
+    fn sort_asks_then_sorts(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = staged_query_tab(ws, window, cx);
+                ws.toggle_sort(id, 1, window, cx);
+                assert!(asking(ws));
+                assert_eq!(ws.tab(id).unwrap().sort_state, None);
+                ws.confirm_discard(window, cx);
+                let tab = ws.tab(id).unwrap();
+                assert_eq!(tab.sort_state, Some((1, false)));
+                assert!(!tab.edits.has_unapplied());
+                assert!(tab.running);
+            })
+            .unwrap();
+    }
+
+    /// Closing a tab with staged changes asks; Cancel keeps it (and them).
+    #[gpui::test]
+    fn closing_a_tab_asks(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = staged_query_tab(ws, window, cx);
+                ws.close_tab(id, cx);
+                assert!(asking(ws));
+                assert!(ws.tab(id).is_some());
+                ws.close_modal(cx);
+                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+
+                ws.close_all_tabs(cx);
+                assert!(asking(ws));
+                ws.confirm_discard(window, cx);
+                assert!(ws.tabs.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// An unsaved new row counts too; a tab with nothing staged closes
+    /// without a question.
+    #[gpui::test]
+    fn the_new_row_counts_and_nothing_staged_asks_nothing(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = seed_query_tab(ws, window, cx);
+                seed_rows(ws, id, vec!["id", "name"], 1, cx);
+                editable_tab(ws, id, vec!["id", "name"]);
+                ws.add_row(id, cx);
+                assert_eq!(unapplied_label(ws.tab(id).unwrap()), "the new row");
+                ws.close_tab(id, cx);
+                assert!(asking(ws));
+                ws.close_modal(cx);
+
+                let plain = seed_query_tab(ws, window, cx);
+                ws.close_tab(plain, cx);
+                assert!(!asking(ws));
+                assert!(ws.tab(plain).is_none());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(AfterDiscard::Refresh(1).button(), "Discard and refresh");
+        assert_eq!(AfterDiscard::Close(vec![]).button(), "Discard and close");
+    }
+}

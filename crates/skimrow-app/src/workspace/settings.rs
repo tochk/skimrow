@@ -243,6 +243,9 @@ impl Workspace {
         let confirm_apply = Checkbox::new("confirm-apply")
             .checked(self.settings.confirm_apply)
             .on_click(cx.listener(|this, on: &bool, _, cx| this.set_confirm_apply(*on, cx)));
+        let confirm_discard = Checkbox::new("confirm-discard")
+            .checked(self.settings.confirm_discard_edits)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_confirm_discard(*on, cx)));
         let confirm_cancel = Checkbox::new("confirm-cancel")
             .checked(self.settings.confirm_query_cancel)
             .on_click(cx.listener(|this, on: &bool, _, cx| this.set_confirm_query_cancel(*on, cx)));
@@ -270,6 +273,11 @@ impl Workspace {
             .child(setting_row(
                 "Show statements before applying changes",
                 confirm_apply,
+                c,
+            ))
+            .child(setting_row(
+                "Ask before Refresh, Run, a sort, the pager or closing a tab drop staged changes",
+                confirm_discard,
                 c,
             ))
             .child(setting_row(

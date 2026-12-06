@@ -284,6 +284,12 @@ impl StagedEdits {
         !self.pending.is_empty()
     }
 
+    /// Whether anything would be lost with the rows: staged changes, or an
+    /// unsaved new row.
+    pub(crate) fn has_unapplied(&self) -> bool {
+        self.has_changes() || self.new_row
+    }
+
     /// Whether loaded row `row` is staged for deletion.
     pub(crate) fn is_deleted(&self, row: usize) -> bool {
         self.deleted.contains(&row)

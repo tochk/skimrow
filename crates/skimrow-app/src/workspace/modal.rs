@@ -35,6 +35,9 @@ pub(super) enum Modal {
     /// "Save changes to …?" — before a step drops File tabs with unsaved
     /// changes (`Workspace::unsaved` holds the tabs and the step).
     ConfirmUnsaved,
+    /// "Discard 3 staged changes?" — before an action drops a tab's staged
+    /// changes (`Workspace::discard` holds the tabs and the action).
+    ConfirmDiscard,
 }
 
 /// Dialog focus bookkeeping (see the module docs).

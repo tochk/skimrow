@@ -230,10 +230,13 @@ impl Workspace {
         self.close_tabs(all, cx);
     }
 
-    /// Close these tabs — after asking, when files among them have unsaved
-    /// changes (the dialog then closes them, or not).
+    /// Close these tabs — after asking, when some of them have staged
+    /// changes (`discard.rs`) or are files with unsaved changes (the dialog
+    /// then closes them, or not).
     fn close_tabs(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
-        if ids.is_empty() || self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
+        if ids.is_empty()
+            || self.ask_discard(&ids, discard::AfterDiscard::Close(ids.clone()), cx)
+            || self.ask_unsaved(&ids, files::AfterUnsaved::CloseTabs(ids.clone()), cx)
         {
             return;
         }
@@ -411,7 +414,9 @@ impl Workspace {
     /// page. A hand-typed ORDER BY replaces whatever a header click had set, so
     /// the header arrows are cleared.
     pub(super) fn apply_where(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if self.refuse_if_running(tab_id, cx) {
+        if self.refuse_if_running(tab_id, cx)
+            || self.ask_discard(&[tab_id], discard::AfterDiscard::Filter(tab_id), cx)
+        {
             return;
         }
         if !matches!(
@@ -456,12 +461,12 @@ pub(super) fn page_size(limit: &str) -> Option<usize> {
 }
 
 /// Whether the pager can go back / forward from here. It holds still while
-/// running and over staged edits (a page turn re-reads the rows, which would
-/// drop them), and without a LIMIT (no pages).
+/// running, and without a LIMIT (no pages). Over staged edits a page turn
+/// asks first (it re-reads the rows, which drops them: `discard.rs`).
 pub(super) fn page_moves(tab: &Tab, cx: &App) -> (bool, bool) {
     let size = page_size(&tab.limit_input.read(cx).value());
     let loaded = tab.edits.rows.loaded_len();
-    let idle = size.is_some() && !tab.running && !tab.edits.has_changes();
+    let idle = size.is_some() && !tab.running;
     let back = idle && tab.page > 0;
     let more = idle
         && match tab.total_rows {
@@ -740,7 +745,8 @@ mod tests {
     }
 
     /// The pager keys move only where its buttons would: not back from the
-    /// first page, not past the counted end, never over staged edits.
+    /// first page, not past the counted end. Over staged edits a page turn
+    /// asks first (it drops them).
     #[gpui::test]
     fn pager_keys_follow_the_buttons(cx: &mut TestAppContext) {
         let window = new_workspace(cx);
@@ -764,7 +770,7 @@ mod tests {
                 ws.page_key(PageMove::Prev, cx);
                 assert_eq!(page(ws), 0);
 
-                // Over staged edits it holds still.
+                // Over staged edits it asks; confirmed, the page turns.
                 ws.tab_mut(id)
                     .unwrap()
                     .edits
@@ -772,8 +778,13 @@ mod tests {
                         pk: vec![("id".into(), CellValue::Text("1".into()))],
                     }]);
                 ws.page_key(PageMove::Next, cx);
+                assert!(ws.is_modal(Modal::ConfirmDiscard));
                 assert_eq!(page(ws), 0);
-                ws.tab_mut(id).unwrap().edits.take_pending();
+                ws.confirm_discard(window, cx);
+                assert_eq!(page(ws), 1);
+                assert!(!ws.tab(id).unwrap().edits.has_changes());
+                ws.page_key(PageMove::Prev, cx);
+                assert_eq!(page(ws), 0);
 
                 // Counted, and these are the last rows: no further.
                 let tab = ws.tab_mut(id).unwrap();

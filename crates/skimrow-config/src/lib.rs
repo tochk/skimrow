@@ -106,6 +106,10 @@ pub struct Settings {
     pub export_format: ExportFormat,
     /// Applying staged edits first shows their statements for review.
     pub confirm_apply: bool,
+    /// Ask before an action drops a tab's staged edits: Refresh, Run, a
+    /// filter, a header sort and the pager read the rows again, closing the
+    /// tab forgets them.
+    pub confirm_discard_edits: bool,
     /// The embedded terminal's shell: a command line (program, then any
     /// arguments; quote a path with spaces). Empty = the platform default.
     pub terminal_shell: String,
@@ -150,6 +154,7 @@ impl Default for Settings {
             show_messages: true,
             export_format: ExportFormat::default(),
             confirm_apply: true,
+            confirm_discard_edits: true,
             terminal_shell: String::new(),
             terminal_ctrl_clipboard: true,
             auto_update: true,
@@ -588,6 +593,7 @@ mod tests {
             show_messages: true,
             export_format: ExportFormat::Inserts,
             confirm_apply: false,
+            confirm_discard_edits: false,
             terminal_shell: r#""C:\Program Files\Git\bin\bash.exe" -l"#.into(),
             terminal_ctrl_clipboard: false,
             auto_update: false,
@@ -621,6 +627,7 @@ mod tests {
         assert!(!back.confirm_query_cancel);
         assert_eq!(back.export_format, ExportFormat::Inserts);
         assert!(!back.confirm_apply);
+        assert!(!back.confirm_discard_edits);
         assert_eq!(
             back.terminal_shell,
             r#""C:\Program Files\Git\bin\bash.exe" -l"#
@@ -670,9 +677,11 @@ mod tests {
         // Both bottom panels showing; cancelling from the loader asks first.
         assert!(s.show_query_log && s.show_messages);
         assert!(s.confirm_query_cancel);
-        // Export goes to CSV; Apply shows the statements first.
+        // Export goes to CSV; Apply shows the statements first; dropping
+        // staged edits asks first.
         assert_eq!(s.export_format, ExportFormat::Csv);
         assert!(s.confirm_apply);
+        assert!(s.confirm_discard_edits);
         // The terminal runs the platform's default shell.
         assert!(s.terminal_shell.is_empty());
         // Updates are looked for unless turned off.
