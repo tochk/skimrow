@@ -78,7 +78,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   user SQL or the `now() <> statement_timestamp()` check.
 
 - **Slow networks / connecting** (`connection.rs`: the `Connection` entity, `start`,
-  `Connecting`; `view.rs::connecting_body`). A connect is `Connection.connecting:
+  `Connecting`; `sidebar_view.rs::connecting_body`). A connect is `Connection.connecting:
   Some(Connecting { gen, name, phase, since, task })` from the click until the first schema list lands: the sidebar body shows a
   spinner + Cancel, after 5s the PHASE + counter (`ConnPhase::{Keychain, Certificates,
   SshTunnel, Server, Schemas}` — the worker reports the middle three through

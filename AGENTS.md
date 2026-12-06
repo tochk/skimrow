@@ -72,8 +72,13 @@ crates/
                  settings.rs the Settings dialog (`SettingsPage`) + every setter
                             (`change_settings`)
                  export.rs  CSV/JSON/INSERTs/COPY/TSV export
-                 view.rs    the window: title bar, sidebar, tab strip, status bar,
-                            dialogs, impl Render for Workspace
+                 view.rs    impl Render for Workspace (the layout), the center
+                            pane, the key handlers, shared view helpers
+                            (`tool_button`, `spinner`, `fill` / `weighted`, …)
+                 chrome.rs  title bar, tab strip, status bar
+                 sidebar_view.rs the sidebar: header, schema / file tree rows, menus
+                 dialogs.rs the questions' dialogs, shortcut sheet, palette
+                 conn_view.rs the connections dialog (list + form)
                  colors.rs / util.rs   palette / pure SQL+config helpers
                  test_support.rs       shared #[cfg(test)] fixtures
                Child modules see Workspace's private fields (defined in the

@@ -70,7 +70,7 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
   - **Keyboard context menu** (Shift+F10): `ContextMenuExt` only opens on a right
     click, so we build a `PopupMenu` ourselves (`open_tree_menu`), render it
     `deferred(anchored())` from the root, and anchor it to the selected row's
-    bounds, captured by a `canvas` in `schema_tree_row`. `view.rs::node_menu` builds
+    bounds, captured by a `canvas` in `schema_tree_row`. `sidebar_view.rs::node_menu` builds
     the items for both menus.
   - **A binding with NO context outranks every context binding** (cost a round):
     gpui gives a context-less binding the DEEPEST depth (`keymap.rs::binding_enabled`

@@ -41,7 +41,7 @@ use crate::{
     EditTarget, QueryEvent, RowEdit,
 };
 use skimrow_sql::{may_begin, may_change_session};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -380,7 +380,7 @@ impl ConnState {
 pub struct Unserved {
     rx: mpsc::UnboundedReceiver<Command>,
     /// Requests looked at but kept waiting for a later answer, in order.
-    held: VecDeque<Command>,
+    held: std::collections::VecDeque<Command>,
 }
 
 #[cfg(feature = "test-support")]
@@ -581,7 +581,7 @@ impl DbHandle {
             DbHandle { tx },
             Unserved {
                 rx,
-                held: VecDeque::new(),
+                held: std::collections::VecDeque::new(),
             },
         )
     }

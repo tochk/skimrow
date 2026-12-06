@@ -76,7 +76,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
 
 - **Tab bar = Zed's** (`render_tab_strip`, the user's ask — the old chips "looked cheap"):
   bar + inactive chips in `c.header`, the active chip in `c.center` with NO rule under it
-  (runs on into the toolbar), 1px rules between chips via `view.rs::tab_edges` (Zed's
+  (runs on into the toolbar), 1px rules between chips via `chrome.rs::tab_edges` (Zed's
   `ui::Tab` position logic: left edge before the active chip, right edge after it, both on
   it, 1px padding for each missing edge), bar's bottom rule = an absolute overlay UNDER the
   chips. The × shows on hover only (`group_hover` → `visible`); otherwise that slot holds a
@@ -95,7 +95,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
   `strip_revealed`), from chip + strip bounds of the same finished layout, and only on a
   change — scrolling the strip by hand isn't undone.
 
-- **Status bar + collapsible bottom panels** (`view.rs::render_status_bar`, Zed-style): ghost
+- **Status bar + collapsible bottom panels** (`chrome.rs::render_status_bar`, Zed-style): ghost
   icon toggles (`.selected` + a `theme.blue` icon while open) for QUERY LOG / MESSAGES, persisted as
   `Settings.show_query_log` / `show_messages` (also in the palette), and TERMINAL (not
   persisted — starting a shell at launch unasked would be a side effect). With Messages hidden the
@@ -119,7 +119,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
   database root → schemas → relations → COLUMNS/INDEXES/CONSTRAINTS groups → leaves, plus
   per-schema SEQUENCES/FUNCTIONS groups. Model stays `workspace/mod.rs` `SchemaNode`/`RelNode`
   (lazy `relations`/`detail` via `DbHandle::{relations,relation_detail,schema_objects}`);
-  render is `view.rs::render_sidebar` + the `schema_tree_row` free fn (returns a `ListItem`).
+  render is `sidebar_view.rs::render_sidebar` + the `schema_tree_row` free fn (returns a `ListItem`).
   Key mechanics (source-verified against gpui-component `tree.rs` at 0.5.1):
   - **Expansion source of truth = `SchemaTree.expanded`** (`HashSet<SharedString>` of node
     ids, `'\u{1}'`-joined: `db`, `sch␁s`, `rel␁s␁t`, `cols␁s␁t`, `col␁s␁t␁c`, `load␁<parent>`…).
