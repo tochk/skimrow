@@ -66,7 +66,7 @@ use keynav::*;
 pub(crate) use keynav::{ctrl_and_cmd, primary};
 pub use menu::bind_menu_keys;
 use menu::MenuBar;
-use modal::{Modal, ModalFocus};
+use modal::{Confirm, Modal, ModalFocus, TrustHostKey};
 use query::QueryLog;
 use settings::SettingsPage;
 use tab::{Busy, Clause, Loader, PageMove, Tab, TabKind};
@@ -189,9 +189,6 @@ pub struct Workspace {
     sidebar: SidebarView,
     /// The env connection's folder (it has no saved entry to keep one in).
     env_folder: Option<PathBuf>,
-    /// The unsaved-changes question while its dialog is up: which File tabs,
-    /// and what to do once they're saved or let go.
-    unsaved: Option<files::Unsaved>,
 
     /// Open center tabs and the index of the active one (None = welcome pane).
     tabs: Vec<Entity<Tab>>,
@@ -245,14 +242,6 @@ pub struct Workspace {
     settings_nav: gpui::FocusHandle,
     /// The application menu (see `menu.rs`).
     app_menu: MenuBar,
-    /// The cancel confirmation's "Don't ask again" box (taken on confirm only).
-    cancel_dont_ask: bool,
-    /// The apply-changes dialog's "Don't ask again" box.
-    apply_dont_ask: bool,
-    /// The question before an action drops staged changes, while its dialog
-    /// is up (see `discard.rs`), and its "Don't ask again" box.
-    discard: Option<discard::DiscardAsk>,
-    discard_dont_ask: bool,
     modal_focus: ModalFocus,
     palette_input: Entity<InputState>,
 
@@ -281,9 +270,6 @@ pub struct Workspace {
     /// Whether the connection manager is showing the add form.
     conn_adding: bool,
     form: ConnForm,
-    /// An SSH server's new host key the trust dialog asks about, and the
-    /// config to connect with once it is trusted.
-    host_key: Option<(skimrow_db::HostKey, ConnectionConfig)>,
     /// The connect in flight (sidebar + title bar loader), until its schema
     /// list is in. Dropping it abandons the connect.
     connecting: Option<conn::Connecting>,
@@ -470,7 +456,6 @@ impl Workspace {
             sidebar: SidebarView::default(),
             // Handy for the env connection, which has nowhere to save one.
             env_folder: std::env::var_os("SKIMROW_FOLDER").map(PathBuf::from),
-            unsaved: None,
             tabs: Vec::new(),
             active: None,
             next_tab_id: 1,
@@ -494,10 +479,6 @@ impl Workspace {
             settings_scroll: ScrollHandle::new(),
             settings_nav: cx.focus_handle().tab_stop(true),
             app_menu: MenuBar::default(),
-            cancel_dont_ask: false,
-            apply_dont_ask: false,
-            discard: None,
-            discard_dont_ask: false,
             modal_focus: ModalFocus::new(cx),
             palette_input,
             terminal: None,
@@ -512,7 +493,6 @@ impl Workspace {
             passwords: HashMap::new(),
             conn_adding: false,
             form,
-            host_key: None,
             connecting: None,
             connect_gen: 0,
             connect_error: None,
@@ -805,16 +785,6 @@ impl Workspace {
         }
         self.terminal_open = false;
         self.status = "Terminal closed".into();
-        cx.notify();
-    }
-
-    /// Settings' shell field changed. Takes effect for the next terminal.
-    fn set_terminal_shell(&mut self, shell: String, cx: &mut Context<Self>) {
-        if self.settings.terminal_shell == shell {
-            return;
-        }
-        self.settings.terminal_shell = shell;
-        self.save_settings();
         cx.notify();
     }
 

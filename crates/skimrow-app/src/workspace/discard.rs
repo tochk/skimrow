@@ -75,6 +75,8 @@ pub(super) struct DiscardAsk {
     /// The tabs whose staged changes would go.
     pub(super) tabs: Vec<u64>,
     pub(super) then: AfterDiscard,
+    /// The dialog's "Don't ask again" box (taken on Discard only).
+    pub(super) dont_ask: bool,
 }
 
 /// What a tab would lose: "3 staged changes and the new row".
@@ -116,9 +118,11 @@ impl Workspace {
         if tabs.is_empty() {
             return false;
         }
-        self.discard_dont_ask = false;
-        self.discard = Some(DiscardAsk { tabs, then });
-        self.modal = Some(Modal::ConfirmDiscard);
+        self.modal = Some(Modal::ConfirmDiscard(DiscardAsk {
+            tabs,
+            then,
+            dont_ask: false,
+        }));
         cx.notify();
         true
     }
@@ -127,13 +131,18 @@ impl Workspace {
     /// "Don't ask again" turns the question off. (Cancel / Esc leave the
     /// setting alone, and the changes staged.)
     pub(super) fn confirm_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.discard_dont_ask) {
-            self.set_confirm_discard(false, cx);
-        }
-        self.close_modal(cx);
-        let Some(DiscardAsk { tabs, then }) = self.discard.take() else {
+        let Some(Modal::ConfirmDiscard(DiscardAsk {
+            tabs,
+            then,
+            dont_ask,
+        })) = self.modal.take()
+        else {
             return;
         };
+        if dont_ask {
+            self.set_confirm_discard(false, cx);
+        }
+        cx.notify();
         if let AfterDiscard::Close { ids, then } = then {
             // Closing forgets them with the tabs; a file among them with
             // unsaved changes is still asked about (which can keep it open,
@@ -159,13 +168,6 @@ impl Workspace {
             AfterDiscard::Close { .. } => {}
         }
     }
-
-    /// Settings → ask before an action drops staged changes.
-    pub(super) fn set_confirm_discard(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.confirm_discard_edits = on;
-        self.save_settings();
-        cx.notify();
-    }
 }
 
 #[cfg(test)]
@@ -173,6 +175,14 @@ mod tests {
     use super::*;
     use crate::workspace::test_support::*;
     use gpui::TestAppContext;
+
+    /// The open discard question's button.
+    fn discard_button(ws: &Workspace) -> &'static str {
+        match &ws.modal {
+            Some(Modal::ConfirmDiscard(ask)) => ask.then.button(),
+            _ => panic!("no discard question"),
+        }
+    }
 
     /// A connected Query tab over `widget(id, name)` with one staged change.
     fn staged_query_tab(
@@ -190,7 +200,7 @@ mod tests {
     }
 
     fn asking(ws: &Workspace) -> bool {
-        ws.is_modal(Modal::ConfirmDiscard)
+        matches!(ws.modal, Some(Modal::ConfirmDiscard(_)))
     }
 
     #[gpui::test]
@@ -230,7 +240,7 @@ mod tests {
                 let id = staged_query_tab(ws, window, cx);
                 ws.run_active_tab(cx);
                 assert!(asking(ws));
-                ws.discard_dont_ask = true;
+                ws.set_dont_ask(true, cx);
                 ws.confirm_discard(window, cx);
                 assert!(!ws.settings.confirm_discard_edits);
 
@@ -317,19 +327,13 @@ mod tests {
                 staged_query_tab(ws, window, cx);
                 assert!(!ws.request_close_window(cx), "the window stays, asking");
                 assert!(asking(ws));
-                assert_eq!(
-                    ws.discard.as_ref().unwrap().then.button(),
-                    "Discard and close"
-                );
+                assert_eq!(discard_button(ws), "Discard and close");
                 ws.close_modal(cx);
 
                 let other = skimrow_db::ConnectionConfig::new("other", "h", "d", "u");
                 ws.switch_connection(other, None, cx);
                 assert!(asking(ws));
-                assert_eq!(
-                    ws.discard.as_ref().unwrap().then.button(),
-                    "Discard and switch"
-                );
+                assert_eq!(discard_button(ws), "Discard and switch");
                 ws.close_modal(cx);
                 assert_eq!(ws.conn, Some(1), "Cancel stays connected");
 

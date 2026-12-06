@@ -644,6 +644,33 @@ impl TableSql {
     }
 }
 
+impl Workspace {
+    pub(super) fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        let Some(active) = self.active.filter(|_| n > 1) else {
+            return;
+        };
+        let next = if forward {
+            (active + 1) % n
+        } else {
+            (active + n - 1) % n
+        };
+        self.activate_tab(next, window, cx);
+    }
+
+    pub(super) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_id(cx) else {
+            return;
+        };
+        self.cancel_cell_edit(cx);
+        self.close_tab(id, cx);
+        // Land the keyboard in the tab that took its place.
+        if let Some(idx) = self.active {
+            self.activate_tab(idx, window, cx);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,7 +929,7 @@ mod tests {
                         pk: vec![("id".into(), CellValue::Text("1".into()))],
                     }]);
                 ws.page_key(PageMove::Next, cx);
-                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmDiscard(_))));
                 assert_eq!(page(ws, cx), 0);
                 ws.confirm_discard(window, cx);
                 assert_eq!(page(ws, cx), 1);

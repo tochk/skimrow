@@ -724,6 +724,143 @@ fn setting_row(label: &'static str, control: impl IntoElement, c: Colors) -> gpu
         .child(div().flex_none().child(control))
 }
 
+/// Every setting is changed here: in memory, then on disk (`save_settings`).
+impl Workspace {
+    /// Change the settings with `f`, write them, redraw.
+    pub(super) fn change_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Settings),
+    ) {
+        f(&mut self.settings);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub(super) fn set_esc_saves(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.esc_saves_edit = on);
+    }
+
+    pub(super) fn set_vim_navigation(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.vim_navigation = on);
+    }
+
+    pub(super) fn set_terminal_ctrl_clipboard(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(term) = &self.terminal {
+            term.view
+                .update(cx, |view, cx| view.set_ctrl_clipboard(on, cx));
+        }
+        self.change_settings(cx, |s| s.terminal_ctrl_clipboard = on);
+    }
+
+    pub(super) fn set_restore_tabs(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.restore_tabs = on);
+    }
+
+    /// Connections per database (the pool size), kept within
+    /// `1..=POOL_SIZE_MAX`; takes effect on the live connection at once.
+    pub(super) fn set_pool_size(&mut self, size: usize, cx: &mut Context<Self>) {
+        let size = size.clamp(1, skimrow_config::POOL_SIZE_MAX);
+        if size == self.settings.pool_size {
+            return;
+        }
+        if let Some(conn) = self.conn {
+            self.db.set_pool_size(conn, size);
+        }
+        self.change_settings(cx, |s| s.pool_size = size);
+    }
+
+    /// Settings → the connect timeout (0 = none), from the next connect on.
+    pub(super) fn set_connect_timeout(&mut self, secs: u64, cx: &mut Context<Self>) {
+        let secs = secs.min(skimrow_config::CONNECT_TIMEOUT_MAX);
+        if secs == self.settings.connect_timeout_secs {
+            return;
+        }
+        self.change_settings(cx, |s| s.connect_timeout_secs = secs);
+    }
+
+    /// Settings → largest file the Files view opens (MB), kept within
+    /// `1..=FILE_SIZE_MAX_MB`. Applies to the next file read.
+    pub(super) fn set_max_file_mb(&mut self, mb: u64, cx: &mut Context<Self>) {
+        let mb = mb.clamp(1, skimrow_config::FILE_SIZE_MAX_MB);
+        if mb == self.settings.max_file_mb {
+            return;
+        }
+        self.change_settings(cx, |s| s.max_file_mb = mb);
+    }
+
+    /// Settings → most rows a query run from an editor loads (0 = all).
+    /// Applies from the next run.
+    pub(super) fn set_max_result_rows(&mut self, rows: u64, cx: &mut Context<Self>) {
+        if rows == self.settings.max_result_rows {
+            return;
+        }
+        self.change_settings(cx, |s| s.max_result_rows = rows);
+    }
+
+    /// Settings → ask before cancelling a query from its loader.
+    pub(super) fn set_confirm_query_cancel(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.confirm_query_cancel = on);
+    }
+
+    /// Settings → applying staged edits shows their statements first.
+    pub(super) fn set_confirm_apply(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.confirm_apply = on);
+    }
+
+    /// Settings → the format the toolbar's Export button saves.
+    pub(super) fn set_export_format(
+        &mut self,
+        fmt: skimrow_config::ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_settings(cx, |s| s.export_format = fmt);
+    }
+
+    /// Status bar: show / hide the query log (bottom left).
+    pub(super) fn toggle_query_log(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.show_query_log = !s.show_query_log);
+    }
+
+    /// Status bar: show / hide the messages (bottom right).
+    pub(super) fn toggle_messages(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.show_messages = !s.show_messages);
+    }
+
+    /// Settings → ask before an action drops staged changes.
+    pub(super) fn set_confirm_discard(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.change_settings(cx, |s| s.confirm_discard_edits = on);
+    }
+
+    /// Settings' shell field changed. Takes effect for the next terminal.
+    pub(super) fn set_terminal_shell(&mut self, shell: String, cx: &mut Context<Self>) {
+        if self.settings.terminal_shell != shell {
+            self.change_settings(cx, |s| s.terminal_shell = shell);
+        }
+    }
+
+    /// Switch the theme live and persist it to settings.json.
+    pub(super) fn set_theme(
+        &mut self,
+        theme: skimrow_config::Theme,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.theme == theme {
+            return;
+        }
+        let mode = match theme {
+            skimrow_config::Theme::Light => gpui_component::ThemeMode::Light,
+            skimrow_config::Theme::Dark => gpui_component::ThemeMode::Dark,
+        };
+        super::colors::change_theme(mode, cx);
+        if let Some(term) = &self.terminal {
+            term.restyle(crate::terminal::TerminalStyle::from_theme(cx), cx);
+        }
+        self.change_settings(cx, |s| s.theme = theme);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

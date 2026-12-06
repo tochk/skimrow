@@ -1433,8 +1433,9 @@ impl Workspace {
     }
 
     /// "Cancel the running query?" — asked by a click on a tab's loader.
-    fn render_confirm_cancel(&self, tab_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_confirm_cancel(&self, ask: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
+        let tab_id = ask.tab;
         let title = self
             .tab(tab_id, cx)
             .map(|t| t.title.clone())
@@ -1476,10 +1477,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("cancel-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.cancel_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.cancel_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1490,8 +1490,8 @@ impl Workspace {
                             Button::new("confirm-cancel")
                                 .label(confirm)
                                 .danger()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.confirm_cancel(tab_id, cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_cancel(cx)
                                 })),
                         ),
                 );
@@ -1537,10 +1537,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("discard-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.discard_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.discard_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1632,11 +1631,12 @@ impl Workspace {
     /// (one transaction; its BEGIN / COMMIT aren't shown), for review first.
     fn render_confirm_apply(
         &self,
-        tab_id: u64,
+        ask: &Confirm,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = palette(cx);
+        let tab_id = ask.tab;
         let mono = cx.theme().mono_font_family.clone();
         let stmts = self.pending_statements(tab_id, cx);
         let n = stmts.len();
@@ -1696,10 +1696,9 @@ impl Workspace {
                             div().flex_1().child(
                                 Checkbox::new("apply-dont-ask")
                                     .label("Don't ask again")
-                                    .checked(self.apply_dont_ask)
+                                    .checked(ask.dont_ask)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        this.apply_dont_ask = *on;
-                                        cx.notify();
+                                        this.set_dont_ask(*on, cx)
                                     })),
                             ),
                         )
@@ -1710,8 +1709,8 @@ impl Workspace {
                             Button::new("apply-confirm")
                                 .label("Apply")
                                 .primary()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.confirm_apply(tab_id, cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_apply(cx)
                                 })),
                         ),
                 );
@@ -2861,12 +2860,15 @@ impl Workspace {
 
     /// "Save changes to …?" before a step drops File tabs with unsaved
     /// changes (closing them, switching connections, closing the window).
-    fn render_confirm_unsaved(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_confirm_unsaved(
+        &self,
+        ask: &files::Unsaved,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = palette(cx);
-        let names: Vec<String> = self
-            .unsaved
+        let names: Vec<String> = ask
+            .tabs
             .iter()
-            .flat_map(|u| &u.tabs)
             .filter_map(|&id| self.tab(id, cx))
             .map(|t| {
                 t.file_path()
@@ -2874,12 +2876,10 @@ impl Workspace {
                     .unwrap_or_else(|| t.title.clone())
             })
             .collect();
-        let title = match self.unsaved.iter().flat_map(|u| &u.tabs).count() {
+        let title = match ask.tabs.len() {
             1 => format!(
                 "Save changes to {}?",
-                self.unsaved
-                    .as_ref()
-                    .and_then(|u| self.tab(u.tabs[0], cx))
+                self.tab(ask.tabs[0], cx)
                     .map(|t| t.title.clone())
                     .unwrap_or_default()
             ),
@@ -3571,75 +3571,50 @@ impl Render for Workspace {
                 .with_priority(1),
             );
         }
-        // The query it asks about finished meanwhile: nothing left to cancel.
-        if let Some(Modal::ConfirmCancel(id)) = self.modal {
-            if !self.tab(id, cx).is_some_and(|t| t.running) {
-                self.modal = None;
+        // A question whose subject went meanwhile is closed: the query it
+        // asks about finished, the changes or unsaved files it asks about are
+        // gone (applied, undone, saved, the tab closed), nothing is left to
+        // restart into.
+        let stale = match &self.modal {
+            Some(Modal::ConfirmCancel(ask)) => !self.tab(ask.tab, cx).is_some_and(|t| t.running),
+            Some(Modal::ConfirmApply(ask)) => {
+                self.tab(ask.tab, cx).is_none_or(|t| !t.edits.has_changes())
             }
-        }
-        // The host-key question is only good while its dialog is up.
-        if self.modal != Some(Modal::TrustHostKey) {
-            self.host_key = None;
-        }
-        // Its changes are gone (tab closed, reloaded): nothing to apply.
-        if let Some(Modal::ConfirmApply(id)) = self.modal {
-            if self.tab(id, cx).is_none_or(|t| !t.edits.has_changes()) {
-                self.modal = None;
-            }
-        }
-        // The unsaved-changes question lives only as long as its dialog (Esc /
-        // the backdrop = Cancel), and goes once none of its files is changed.
-        if self.modal != Some(Modal::ConfirmUnsaved) {
-            self.unsaved = None;
-        } else if self
-            .unsaved
-            .as_ref()
-            .is_none_or(|u| self.dirty_files(&u.tabs, cx).is_empty())
-        {
-            self.modal = None;
-            self.unsaved = None;
-        }
-        // The staged changes it asks about are gone (applied, undone, the tab
-        // closed): nothing left to ask. It lives only as long as its dialog.
-        if self.modal != Some(Modal::ConfirmDiscard) {
-            self.discard = None;
-        } else if self.discard.as_ref().is_none_or(|d| {
-            d.tabs
+            Some(Modal::ConfirmUnsaved(ask)) => self.dirty_files(&ask.tabs, cx).is_empty(),
+            Some(Modal::ConfirmDiscard(ask)) => ask
+                .tabs
                 .iter()
-                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied()))
-        }) {
-            self.modal = None;
-            self.discard = None;
-        }
-        // Nothing to restart into any more (installing, or it failed).
-        if self.modal == Some(Modal::ConfirmRestart)
-            && !matches!(self.update, UpdateState::Ready { .. })
-        {
+                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
+            Some(Modal::ConfirmRestart) => !matches!(self.update, UpdateState::Ready { .. }),
+            _ => false,
+        };
+        if stale {
             self.modal = None;
         }
-        let dialog = match self.modal {
+        let dialog = match &self.modal {
             Some(Modal::Connections) => {
                 Some(self.render_conn_manager(window, cx).into_any_element())
             }
             Some(Modal::Settings) => Some(self.render_settings(window, cx).into_any_element()),
             Some(Modal::Shortcuts) => Some(self.render_shortcuts(window, cx).into_any_element()),
             Some(Modal::Palette) => Some(self.render_palette(cx).into_any_element()),
-            Some(Modal::ConfirmCancel(id)) => {
-                Some(self.render_confirm_cancel(id, cx).into_any_element())
+            Some(Modal::ConfirmCancel(ask)) => {
+                Some(self.render_confirm_cancel(ask, cx).into_any_element())
             }
-            Some(Modal::ConfirmApply(id)) => {
-                Some(self.render_confirm_apply(id, window, cx).into_any_element())
-            }
+            Some(Modal::ConfirmApply(ask)) => Some(
+                self.render_confirm_apply(ask, window, cx)
+                    .into_any_element(),
+            ),
             Some(Modal::ConfirmRestart) => Some(self.render_confirm_restart(cx).into_any_element()),
-            Some(Modal::ConfirmUnsaved) => Some(self.render_confirm_unsaved(cx).into_any_element()),
-            Some(Modal::ConfirmDiscard) => self
-                .discard
-                .as_ref()
-                .map(|ask| self.render_confirm_discard(ask, cx).into_any_element()),
-            Some(Modal::TrustHostKey) => self
-                .host_key
-                .as_ref()
-                .map(|(key, _)| self.render_trust_host_key(key, cx).into_any_element()),
+            Some(Modal::ConfirmUnsaved(ask)) => {
+                Some(self.render_confirm_unsaved(ask, cx).into_any_element())
+            }
+            Some(Modal::ConfirmDiscard(ask)) => {
+                Some(self.render_confirm_discard(ask, cx).into_any_element())
+            }
+            Some(Modal::TrustHostKey(ask)) => {
+                Some(self.render_trust_host_key(&ask.key, cx).into_any_element())
+            }
             None => None,
         };
         root.children(dialog)

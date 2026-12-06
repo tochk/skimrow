@@ -804,20 +804,22 @@ impl Workspace {
         if !self.settings.confirm_query_cancel {
             return self.cancel_tab(tab_id, cx);
         }
-        self.cancel_dont_ask = false;
-        self.modal = Some(Modal::ConfirmCancel(tab_id));
+        self.modal = Some(Modal::ConfirmCancel(Confirm::new(tab_id)));
         cx.notify();
     }
 
     /// The confirmation's "Cancel query": stop the query, close the dialog,
     /// and stop asking if "Don't ask again" is ticked. ("Keep running" / Esc
     /// leave the setting alone, ticked or not.)
-    pub(super) fn confirm_cancel(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.cancel_dont_ask) {
+    pub(super) fn confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(Modal::ConfirmCancel(ask)) = self.modal.take() else {
+            return;
+        };
+        if ask.dont_ask {
             self.set_confirm_query_cancel(false, cx);
         }
-        self.close_modal(cx);
-        self.cancel_tab(tab_id, cx);
+        cx.notify();
+        self.cancel_tab(ask.tab, cx);
     }
 
     /// Stop `tab_id`'s run (see `cancel`).
@@ -1186,7 +1188,7 @@ mod tests {
                 ws.add_row(id, cx);
                 assert!(ws.tab(id, cx).unwrap().can_undo());
                 ws.toggle_sort(id, 1, window, cx);
-                assert!(ws.is_modal(Modal::ConfirmDiscard));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmDiscard(_))));
                 ws.confirm_discard(window, cx);
                 let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.sort_state, Some((1, false)));
@@ -1641,11 +1643,11 @@ mod tests {
                 // A click on the loader asks first; keeping it running
                 // changes nothing, confirming stops it.
                 ws.ask_cancel(id, cx);
-                assert!(ws.is_modal(Modal::ConfirmCancel(id)));
+                assert!(matches!(&ws.modal, Some(Modal::ConfirmCancel(a)) if a.tab == id));
                 ws.close_modal(cx);
                 assert!(ws.tab(id, cx).unwrap().running);
                 ws.ask_cancel(id, cx);
-                ws.confirm_cancel(id, cx);
+                ws.confirm_cancel(cx);
                 assert!(!ws.modal_open());
                 assert!(
                     ws.settings.confirm_query_cancel,
@@ -1671,15 +1673,15 @@ mod tests {
                 ws.begin_run(id, Busy::Running, cx).unwrap();
 
                 ws.ask_cancel(id, cx);
-                ws.cancel_dont_ask = true;
+                ws.set_dont_ask(true, cx);
                 ws.close_modal(cx); // Keep running
                 assert!(ws.settings.confirm_query_cancel);
                 assert!(ws.tab(id, cx).unwrap().running);
 
                 ws.ask_cancel(id, cx);
-                assert!(!ws.cancel_dont_ask, "the box starts unticked each time");
-                ws.cancel_dont_ask = true;
-                ws.confirm_cancel(id, cx);
+                assert!(!ws.dont_ask_ticked(), "the box starts unticked each time");
+                ws.set_dont_ask(true, cx);
+                ws.confirm_cancel(cx);
                 assert!(!ws.settings.confirm_query_cancel);
 
                 ws.begin_run(id, Busy::Running, cx).unwrap();

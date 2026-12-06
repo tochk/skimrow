@@ -336,29 +336,6 @@ impl Workspace {
         }
     }
 
-    /// Switch the theme live and persist it to settings.json.
-    pub(super) fn set_theme(
-        &mut self,
-        theme: skimrow_config::Theme,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.settings.theme == theme {
-            return;
-        }
-        self.settings.theme = theme;
-        let mode = match theme {
-            skimrow_config::Theme::Light => gpui_component::ThemeMode::Light,
-            skimrow_config::Theme::Dark => gpui_component::ThemeMode::Dark,
-        };
-        super::colors::change_theme(mode, cx);
-        if let Some(term) = &self.terminal {
-            term.restyle(crate::terminal::TerminalStyle::from_theme(cx), cx);
-        }
-        self.save_settings();
-        cx.notify();
-    }
-
     /// `key` is what the new connection's session files are keyed by (see
     /// `Workspace::conn_key`). Every tab closes, so unsaved file changes are
     /// asked about first.
@@ -1026,10 +1003,12 @@ impl Workspace {
                     e => e.to_string(),
                 });
                 // Ask whether to trust it — unless the user has moved on.
-                if let DbError::UnknownHostKey(host_key) = e {
+                if let DbError::UnknownHostKey(key_seen) = e {
                     if self.conn.is_none() && self.conn_key == key {
-                        self.host_key = Some((host_key, cfg));
-                        self.modal = Some(Modal::TrustHostKey);
+                        self.modal = Some(Modal::TrustHostKey(Box::new(TrustHostKey {
+                            key: key_seen,
+                            cfg,
+                        })));
                     }
                 }
             }
@@ -1052,10 +1031,11 @@ impl Workspace {
     /// The host-key dialog's "Trust": record the SSH server's key in skimrow's
     /// known_hosts file, then connect again.
     pub(super) fn trust_host_key(&mut self, cx: &mut Context<Self>) {
-        let Some((host_key, cfg)) = self.host_key.take() else {
+        let Some(Modal::TrustHostKey(ask)) = self.modal.take() else {
             return;
         };
-        self.close_modal(cx);
+        let TrustHostKey { key: host_key, cfg } = *ask;
+        cx.notify();
         let Some(file) = skimrow_config::known_hosts_path() else {
             self.status = "No config directory to record the host key in".into();
             return;
@@ -1384,11 +1364,11 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _w, cx| {
-                assert!(ws.is_modal(Modal::TrustHostKey));
-                assert_eq!(ws.host_key.as_ref().map(|(k, _)| k), Some(&key));
+                assert!(matches!(ws.modal, Some(Modal::TrustHostKey(_))));
+                assert!(matches!(&ws.modal, Some(Modal::TrustHostKey(a)) if a.key == key));
                 assert!(ws.status.contains("not a known host"), "{}", ws.status);
                 ws.trust_host_key(cx);
-                assert!(ws.modal.is_none() && ws.host_key.is_none());
+                assert!(ws.modal.is_none());
             })
             .unwrap();
         // Recorded (a no-op under test), then connecting again.
@@ -1402,7 +1382,9 @@ mod tests {
         unserved.fail_all(DbError::UnknownHostKey(key));
         cx.run_until_parked();
         window
-            .update(cx, |ws, _w, _cx| assert!(ws.is_modal(Modal::TrustHostKey)))
+            .update(cx, |ws, _w, _cx| {
+                assert!(matches!(ws.modal, Some(Modal::TrustHostKey(_))))
+            })
             .unwrap();
     }
 

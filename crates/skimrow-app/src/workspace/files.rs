@@ -1403,16 +1403,14 @@ impl Workspace {
         if tabs.is_empty() {
             return false;
         }
-        self.unsaved = Some(Unsaved { tabs, then });
-        self.modal = Some(Modal::ConfirmUnsaved);
+        self.modal = Some(Modal::ConfirmUnsaved(Unsaved { tabs, then }));
         cx.notify();
         true
     }
 
     /// The dialog's Save: write them, then go on.
     pub(super) fn unsaved_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
-        let Some(Unsaved { tabs, then }) = self.unsaved.take() else {
+        let Some(Modal::ConfirmUnsaved(Unsaved { tabs, then })) = self.modal.take() else {
             return;
         };
         self.save_files(tabs, Some(then), window, cx);
@@ -1420,8 +1418,7 @@ impl Workspace {
 
     /// The dialog's Don't save: go on, dropping the changes.
     pub(super) fn unsaved_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
-        let Some(Unsaved { then, .. }) = self.unsaved.take() else {
+        let Some(Modal::ConfirmUnsaved(Unsaved { then, .. })) = self.modal.take() else {
             return;
         };
         self.run_after(then, window, cx);
@@ -1805,7 +1802,7 @@ mod tests {
                 ws.close_tab(id, cx);
                 // Still open, the question is up.
                 assert!(ws.tab(id, cx).is_some());
-                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 ws.unsaved_discard(window, cx);
                 assert!(ws.tab(id, cx).is_none());
                 assert!(!ws.modal_open());
@@ -1823,7 +1820,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.close_all_tabs(cx);
-                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 ws.unsaved_save(window, cx);
             })
             .unwrap();
@@ -1848,7 +1845,7 @@ mod tests {
                 ws.conn = Some(1);
                 ws.disconnect(cx);
                 assert_eq!(ws.conn, Some(1), "nothing closed yet");
-                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 ws.unsaved_discard(window, cx);
                 assert_eq!(ws.conn, None);
                 assert!(ws.tabs.is_empty());
@@ -1859,11 +1856,10 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.quit(window, cx);
-                assert!(ws.is_modal(Modal::ConfirmUnsaved));
-                assert!(ws
-                    .unsaved
-                    .as_ref()
-                    .is_some_and(|u| matches!(u.then, AfterUnsaved::Quit)));
+                assert!(matches!(
+                    &ws.modal,
+                    Some(Modal::ConfirmUnsaved(u)) if matches!(u.then, AfterUnsaved::Quit)
+                ));
                 ws.close_modal(cx);
             })
             .unwrap();
@@ -1882,7 +1878,7 @@ mod tests {
                 ws.switch_connection(cfg, Some("other".into()), cx);
                 // Nothing switched yet.
                 assert_eq!(ws.conn_key.as_deref(), Some(session::ENV_CONN_KEY));
-                assert!(ws.is_modal(Modal::ConfirmUnsaved));
+                assert!(matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 // Cancel (Esc / the backdrop): nothing happens at all.
                 ws.close_modal(cx);
             })
@@ -1891,7 +1887,7 @@ mod tests {
         vcx.run_until_parked();
         window
             .update(cx, |ws, _, cx| {
-                assert!(ws.unsaved.is_none());
+                assert!(!matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 assert!(ws.tab(id, cx).is_some_and(|t| t.file_dirty()));
                 assert_eq!(ws.conn_key.as_deref(), Some(session::ENV_CONN_KEY));
             })
