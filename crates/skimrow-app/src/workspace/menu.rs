@@ -240,8 +240,8 @@ impl Workspace {
             |analyze: bool| tab.is_some_and(|t| t.plan.is_some() && t.plan_analyze == analyze);
         let vim = self.settings.vim_navigation;
         let grid_keys = if vim { "Grid vim" } else { "Grid" };
-        let connected = self.conn.is_some();
-        let busy = connected || self.connecting.is_some();
+        let connected = self.conn(cx).is_some();
+        let busy = self.connection.read(cx).busy();
         let current = self.current_entry();
 
         // skimrow
@@ -460,7 +460,7 @@ impl Workspace {
                 .into(),
             Entry::Separator,
             item("Reconnect", Reconnect)
-                .enabled(!busy && self.cfg.is_some())
+                .enabled(!busy && self.conn_cfg(cx).is_some())
                 .into(),
             item("Disconnect", Disconnect).enabled(busy).into(),
             Entry::Separator,
@@ -841,7 +841,7 @@ impl Workspace {
     /// Connection → Switch To: connect to saved connection `id` (not again
     /// to the one it's on).
     fn switch_to(&mut self, id: &str, cx: &mut Context<Self>) {
-        let on = self.conn.is_some() || self.connecting.is_some();
+        let on = self.connection.read(cx).busy();
         if on && self.conn_key.as_deref() == Some(id) {
             return;
         }
@@ -897,7 +897,7 @@ impl Workspace {
             }))
             .on_action(pane!(Disconnect, |this, _window, cx| this.disconnect(cx)))
             .on_action(pane!(Reconnect, |this, _window, cx| {
-                if this.conn.is_none() && this.connecting.is_none() {
+                if !this.connection.read(cx).busy() {
                     this.connect_or_refresh(cx)
                 }
             }))

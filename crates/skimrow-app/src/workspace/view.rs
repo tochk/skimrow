@@ -37,10 +37,9 @@ impl Workspace {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let files_view = self.sidebar == SidebarView::Files;
-        let connected = self.conn.is_some();
+        let connected = self.conn(cx).is_some();
         let title = self
-            .cfg
-            .as_ref()
+            .conn_cfg(cx)
             .filter(|_| connected)
             .map(|cfg| cfg.name.clone())
             .unwrap_or_else(|| "DATABASE".into());
@@ -181,7 +180,10 @@ impl Workspace {
 
         let tree_state = self.tree.read(cx).state.clone();
         let tree_focus = self.tree.read(cx).focus.clone();
-        let body: AnyElement = if let Some(connecting) = &self.connecting {
+        let connecting = self
+            .connecting(cx)
+            .map(|c| (c.label(), c.since, c.connected()));
+        let body: AnyElement = if let Some(connecting) = connecting {
             self.connecting_body(connecting, c, cx).into_any_element()
         } else if connected {
             let weak = cx.weak_entity();
@@ -208,7 +210,7 @@ impl Workspace {
                 .child(div().text_sm().text_color(c.fg_dim).child("Not connected"));
             // Why the last connect didn't happen, and another go at it; after
             // a Disconnect, the way back.
-            if let Some(error) = &self.connect_error {
+            if let Some(error) = &self.connection.read(cx).error {
                 body = body.child(
                     div()
                         .id("connect-error")
@@ -217,8 +219,8 @@ impl Workspace {
                         .child(error.clone()),
                 );
             }
-            if self.connect_error.is_some() || self.cfg.is_some() {
-                let again = if self.connect_error.is_some() {
+            if self.connection.read(cx).error.is_some() || self.conn_cfg(cx).is_some() {
+                let again = if self.connection.read(cx).error.is_some() {
                     "Retry"
                 } else {
                     "Reconnect"
@@ -381,11 +383,12 @@ impl Workspace {
         vec![bar.into_any_element(), body.into_any_element()]
     }
 
-    /// The sidebar while a connect is on: a spinner, what it's doing once that
-    /// takes a while (`LABEL_AFTER`), and Cancel until it's connected.
+    /// The sidebar while a connect is on: a spinner, what it's doing (`label`,
+    /// shown once that takes a while: `LABEL_AFTER`), and Cancel until it's
+    /// `connected`.
     fn connecting_body(
         &self,
-        connecting: &conn::Connecting,
+        (label, since, connected): (String, std::time::Instant, bool),
         c: Colors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -396,16 +399,14 @@ impl Workspace {
             .gap_2()
             .items_center()
             .child(spinner().color(c.fg_dim))
-            .children(
-                util::wait_label(&connecting.label(), connecting.since.elapsed()).map(|text| {
-                    div()
-                        .text_sm()
-                        .text_color(c.fg_dim)
-                        .text_center()
-                        .child(text)
-                }),
-            )
-            .when(!connecting.connected(), |this| {
+            .children(util::wait_label(&label, since.elapsed()).map(|text| {
+                div()
+                    .text_sm()
+                    .text_color(c.fg_dim)
+                    .text_center()
+                    .child(text)
+            }))
+            .when(!connected, |this| {
                 this.child(
                     Button::new("connect-cancel")
                         .small()
@@ -1300,8 +1301,8 @@ impl Workspace {
         } else {
             let mut list = v_flex().p_1().gap(px(2.));
             for (i, e) in self.settings.connections.iter().enumerate() {
-                let active =
-                    self.conn.is_some() && self.cfg.as_ref().is_some_and(|cur| cur.name == e.name);
+                let active = self.conn(cx).is_some()
+                    && self.conn_cfg(cx).is_some_and(|cur| cur.name == e.name);
                 let mut subtitle = format!("{}@{}:{}/{}", e.user, e.host, e.port, e.dbname);
                 if let Some(ssh) = &e.ssh {
                     subtitle.push_str(&format!(" via {}", ssh.host));
@@ -1662,12 +1663,11 @@ impl Workspace {
     /// `window_control_area` hit-test hints; on Linux we wire the actions.
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
-        let connected = self.conn.is_some();
-        let conn_name = match &self.connecting {
+        let connected = self.conn(cx).is_some();
+        let conn_name = match self.connecting(cx) {
             Some(connecting) if !connected => format!("Connecting to {}…", connecting.name),
             _ => self
-                .cfg
-                .as_ref()
+                .conn_cfg(cx)
                 .filter(|_| connected)
                 .map(|cfg| cfg.name.clone())
                 .unwrap_or_else(|| "Not connected".into()),
@@ -1708,7 +1708,7 @@ impl Workspace {
                 )
             })
             .child(div().w(px(1.)).h(px(14.)).bg(c.border))
-            .child(match self.connecting.as_ref().filter(|c| !c.connected()) {
+            .child(match self.connecting(cx).filter(|c| !c.connected()) {
                 // Connecting: a spinner where the dot goes, and to whom.
                 Some(_) => spinner().color(c.fg_dim).xsmall().into_any_element(),
                 None => div().size(px(7.)).rounded_full().bg(dot).into_any_element(),
@@ -1909,9 +1909,9 @@ impl Render for Workspace {
         // connections change from windowless contexts, so diff it here rather
         // than threading a `&mut Window` into `conn.rs`.
         let title = window_title(
-            self.cfg
+            self.conn_cfg(cx)
                 .as_ref()
-                .filter(|_| self.conn.is_some())
+                .filter(|_| self.conn(cx).is_some())
                 .map(|cfg| cfg.name.as_str()),
         );
         if title != self.window_title {
@@ -2300,7 +2300,7 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefreshSchemas, _, cx| {
-                if !this.modal_open() && this.conn.is_some() {
+                if !this.modal_open() && this.conn(cx).is_some() {
                     this.connect_or_refresh(cx)
                 }
             }))

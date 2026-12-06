@@ -163,7 +163,7 @@ impl Workspace {
                 .filter(|t| matches!(t.kind, TabKind::Query(_)))
                 .map(|t| t.title.as_str()),
         );
-        let tab = Tab::query(id, n, self.lsp_slot.clone(), window, cx);
+        let tab = Tab::query(id, n, self.lsp_slot(cx), window, cx);
         self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
@@ -185,7 +185,7 @@ impl Workspace {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = Tab::table(id, schema, table, self.lsp_slot.clone(), window, cx);
+        let tab = Tab::table(id, schema, table, self.lsp_slot(cx), window, cx);
         self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
         self.apply_where(id, cx);
@@ -200,7 +200,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        let (Some(conn), Some(tab)) = (self.conn, self.tab(tab_id, cx)) else {
+        let (Some(conn), Some(tab)) = (self.conn(cx), self.tab(tab_id, cx)) else {
             return then(self, cx);
         };
         let TabKind::Table {
@@ -252,7 +252,7 @@ impl Workspace {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = Tab::scratch(id, self.conn_key.clone(), self.lsp_slot.clone(), window, cx);
+        let tab = Tab::scratch(id, self.conn_key.clone(), self.lsp_slot(cx), window, cx);
         self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
@@ -703,7 +703,7 @@ mod tests {
         let (window, mut unserved) = unserved_workspace(cx);
         let id = window
             .update(cx, |ws, window, cx| {
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 let id = seed_query_tab(ws, window, cx);
                 ws.tab_mut(id, cx).unwrap().base_sql = Some("SELECT 1".into());
                 ws.reload_data(id, cx);

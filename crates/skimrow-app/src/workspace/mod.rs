@@ -37,6 +37,7 @@ mod autoscroll;
 mod bottom;
 pub(crate) mod colors;
 mod conn;
+mod connection;
 mod discard;
 mod edit;
 mod export;
@@ -62,6 +63,7 @@ mod view;
 use autoscroll::AutoScroll;
 use colors::{palette, Colors};
 use conn::ConnForm;
+use connection::Connection;
 use files::{FileTree, SidebarView};
 pub use keynav::bind_keys;
 #[cfg(test)]
@@ -110,8 +112,8 @@ fn log(msg: impl AsRef<str>) {
 
 pub struct Workspace {
     db: DbHandle,
-    cfg: Option<ConnectionConfig>,
-    conn: Option<ConnId>,
+    /// The connection (see `connection.rs`).
+    connection: Entity<Connection>,
     status: String,
 
     /// Sidebar schema tree (see `tree.rs`).
@@ -170,12 +172,6 @@ pub struct Workspace {
     /// Full-value editor for cells whose text spans multiple lines.
     cell_multi: Entity<TextareaState>,
 
-    /// Running `sqls` LSP handle (schema-aware completion), filled on connect.
-    /// Shared with every SQL editor's completion provider.
-    lsp_slot: LspSlot,
-    /// Bumped per `start_lsp`: a server spawned for an older one is dropped.
-    lsp_gen: u64,
-
     log: QueryLog,
 
     /// The dialog showing, if any (see `modal.rs`).
@@ -202,18 +198,9 @@ pub struct Workspace {
 
     // Connections.
     settings: Settings,
-    passwords: HashMap<String, String>,
     /// Whether the connection manager is showing the add form.
     conn_adding: bool,
     form: ConnForm,
-    /// The connect in flight (sidebar + title bar loader), until its schema
-    /// list is in. Dropping it abandons the connect.
-    connecting: Option<conn::Connecting>,
-    /// Bumped by every connect started or cancelled; a result for an older
-    /// one is closed again, never applied.
-    connect_gen: u64,
-    /// Why the last connect didn't happen (the sidebar shows it with Retry).
-    connect_error: Option<String>,
     /// A once-a-second repaint is scheduled while something waits on the
     /// database, so the loaders' elapsed counters move even when the spinners
     /// don't animate (the OS asks for reduced motion).
@@ -367,9 +354,8 @@ impl Workspace {
         let root_focus = cx.focus_handle();
         let terminal = Self::new_terminal(root_focus.clone(), cx);
         let mut this = Self {
+            connection: Self::make_connection(db.clone(), auto.clone(), cx),
             db,
-            cfg: auto.clone(),
-            conn: None,
             status: "Not connected".into(),
             tree,
             files,
@@ -394,8 +380,6 @@ impl Workspace {
             window_title: "skimrow".into(),
             cell_input,
             cell_multi,
-            lsp_slot: lsp::new_slot(),
-            lsp_gen: 0,
             log: QueryLog::default(),
             modal: None,
             settings_page: SettingsPage::default(),
@@ -409,12 +393,8 @@ impl Workspace {
             pending_shell: None,
             shell_placeholder_due: false,
             settings,
-            passwords: HashMap::new(),
             conn_adding: false,
             form,
-            connecting: None,
-            connect_gen: 0,
-            connect_error: None,
             wait_ticker: false,
             pending_geom: None,
             geom_flush: false,
@@ -425,8 +405,10 @@ impl Workspace {
             root_focus,
         };
         if let Some(cfg) = auto {
-            if let Some(pw) = &cfg.password {
-                this.passwords.insert(cfg.name.clone(), pw.clone());
+            if let Some(pw) = cfg.password.clone() {
+                let name = cfg.name.clone();
+                this.connection
+                    .update(cx, |c, _| c.passwords.insert(name, pw));
             }
             this.start_connect(cfg, cx);
         } else {
@@ -523,7 +505,7 @@ impl Workspace {
 
     /// Whether anything shows a loader with an elapsed counter.
     fn waiting(&self, cx: &App) -> bool {
-        self.connecting.is_some() || self.all_tabs(cx).any(|t| t.running)
+        self.connection.read(cx).connecting.is_some() || self.all_tabs(cx).any(|t| t.running)
     }
 
     /// Repaint once a second while `waiting` (see `wait_ticker`).
@@ -556,7 +538,7 @@ impl Workspace {
     // ---- selftest / palette / terminal -----------------------------------
 
     fn selftest(&mut self, cx: &mut Context<Self>) {
-        let Some(conn) = self.conn else { return };
+        let Some(conn) = self.conn(cx) else { return };
         let db = self.db.clone();
         let fut = async move {
             for sql in [

@@ -762,7 +762,7 @@ impl Workspace {
         if size == self.settings.pool_size {
             return;
         }
-        if let Some(conn) = self.conn {
+        if let Some(conn) = self.conn(cx) {
             self.db.set_pool_size(conn, size);
         }
         self.change_settings(cx, |s| s.pool_size = size);

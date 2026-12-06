@@ -807,7 +807,7 @@ impl Workspace {
     /// keyboard in it.
     pub(super) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar(SidebarView::Schema, cx);
-        if self.conn.is_none() {
+        if self.conn(cx).is_none() {
             return;
         }
         let (focus, state) = {
@@ -1206,7 +1206,7 @@ impl Workspace {
 
     pub(super) fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_shown()
-            || self.conn.is_none()
+            || self.conn(cx).is_none()
             || window.root::<gpui_component::Root>().flatten().is_none()
         {
             return;

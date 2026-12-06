@@ -246,7 +246,7 @@ impl Workspace {
         let mut file_loads = Vec::new();
         for tab in saved.iter().flat_map(|s| &s.tabs) {
             let id = self.next_tab_id;
-            let slot = self.lsp_slot.clone();
+            let slot = self.lsp_slot(cx);
             let restored = match &tab.kind {
                 SavedTabKind::Query { sql } => {
                     let mut t = Tab::query(id, 0, slot, window, cx);
@@ -336,7 +336,7 @@ impl Workspace {
     /// Run a restored Table tab's query the first time it becomes the active
     /// tab (called from `render`, so every way of switching tabs is covered).
     pub(super) fn load_restored_tab(&mut self, cx: &mut Context<Self>) {
-        if self.conn.is_none() {
+        if self.conn(cx).is_none() {
             return;
         }
         let Some(mut tab) = self

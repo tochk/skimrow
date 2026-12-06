@@ -954,9 +954,7 @@ impl Workspace {
                 TreeEvent::Status(message) => this.status = message.clone(),
                 TreeEvent::SchemasLoaded { ok } => {
                     // The first list after a connect ends the sidebar's loader.
-                    if this.connecting.as_ref().is_some_and(|c| c.connected()) {
-                        this.connecting = None;
-                    }
+                    this.connection.update(cx, |c, cx| c.schemas_in(cx));
                     if *ok && std::env::var_os("SKIMROW_SELFTEST").is_some() {
                         this.selftest(cx);
                     }
@@ -1196,7 +1194,7 @@ mod tests {
         let window = new_workspace(cx);
         window
             .update(cx, |ws, window, cx| {
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 fake_tree(ws, sample_tree(), cx);
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
                 let tree = ws.tree.read(cx);

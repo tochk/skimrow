@@ -1899,7 +1899,7 @@ mod tests {
     /// A tab with one staged change, ready to Apply over a connection.
     fn staged_tab(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> u64 {
         let id = seed_query_tab(ws, window, cx);
-        ws.conn = Some(1);
+        ws.connection.update(cx, |c, _| c.conn = Some(1));
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
         editable_tab(ws, id, vec!["id", "name"], cx);
         ws.tab_mut(id, cx).unwrap().last_sql = Some("SELECT * FROM widget".into());

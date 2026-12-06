@@ -926,7 +926,7 @@ impl Workspace {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = Tab::file(id, path, self.lsp_slot.clone(), window, cx);
+        let tab = Tab::file(id, path, self.lsp_slot(cx), window, cx);
         self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
         self.load_file(id, window, cx);
@@ -1891,12 +1891,12 @@ mod tests {
         type_text(cx, window, id, "b");
         window
             .update(cx, |ws, window, cx| {
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 ws.disconnect(cx);
-                assert_eq!(ws.conn, Some(1), "nothing closed yet");
+                assert_eq!(ws.conn(cx), Some(1), "nothing closed yet");
                 assert!(matches!(ws.modal, Some(Modal::ConfirmUnsaved(_))));
                 ws.unsaved_discard(window, cx);
-                assert_eq!(ws.conn, None);
+                assert_eq!(ws.conn(cx), None);
                 assert!(ws.tabs.is_empty());
             })
             .unwrap();

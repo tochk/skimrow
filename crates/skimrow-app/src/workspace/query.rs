@@ -138,7 +138,7 @@ impl Workspace {
     /// its work never queues behind another tab's and Stop cancels only its
     /// own. Dialed by the first job given to it; closed with the tab.
     pub(super) fn tab_session(&mut self, tab_id: u64, cx: &mut App) -> Option<Session> {
-        let session = Session::new(self.conn?, tab_id);
+        let session = Session::new(self.conn(cx)?, tab_id);
         let db = self.db.clone();
         let mut tab = self.tab_mut(tab_id, cx)?;
         if tab.db_session.as_ref().map(|s| s.session) != Some(session) {
@@ -645,7 +645,7 @@ impl Workspace {
 
     /// Execute `sql` for display in `tab_id` (does not change editability or sort base).
     pub(super) fn run_sql(&mut self, tab_id: u64, sql: String, cx: &mut Context<Self>) {
-        if self.conn.is_none() {
+        if self.conn(cx).is_none() {
             self.status = "Not connected".into();
             cx.notify();
             return;
@@ -1283,7 +1283,7 @@ mod tests {
         let run = |sql: &'static str, cx: &mut TestAppContext| {
             window
                 .update(cx, |ws, window, cx| {
-                    ws.conn = Some(1);
+                    ws.connection.update(cx, |c, _| c.conn = Some(1));
                     let id = match ws.active_id(cx) {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
@@ -1316,7 +1316,7 @@ mod tests {
         let run = |cx: &mut TestAppContext| {
             window
                 .update(cx, |ws, window, cx| {
-                    ws.conn = Some(1);
+                    ws.connection.update(cx, |c, _| c.conn = Some(1));
                     let id = match ws.active_id(cx) {
                         Some(id) => id,
                         None => seed_query_tab(ws, window, cx),
@@ -1874,7 +1874,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                ws.conn = Some(1);
+                ws.connection.update(cx, |c, _| c.conn = Some(1));
                 {
                     let mut tab = ws.tab_mut(id, cx).unwrap();
                     tab.base_sql = Some("SELECT 1".into());

@@ -190,7 +190,7 @@ mod tests {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> u64 {
-        ws.conn = Some(1);
+        ws.connection.update(cx, |c, _| c.conn = Some(1));
         let id = seed_query_tab(ws, window, cx);
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
         editable_tab(ws, id, vec!["id", "name"], cx);
@@ -335,12 +335,12 @@ mod tests {
                 assert!(asking(ws));
                 assert_eq!(discard_button(ws), "Discard and switch");
                 ws.close_modal(cx);
-                assert_eq!(ws.conn, Some(1), "Cancel stays connected");
+                assert_eq!(ws.conn(cx), Some(1), "Cancel stays connected");
 
                 ws.disconnect(cx);
                 assert!(asking(ws));
                 ws.confirm_discard(window, cx);
-                assert_eq!(ws.conn, None);
+                assert_eq!(ws.conn(cx), None);
                 assert!(ws.tabs.is_empty());
             })
             .unwrap();
