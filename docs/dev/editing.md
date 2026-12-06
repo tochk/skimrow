@@ -34,7 +34,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   says which; the dialog and the status line say so too. Values are quoted by
   `skimrow-db/src/quote.rs` (Postgres' `quote_literal` rule: `E'…'` when a backslash is in
   the value — `standard_conforming_strings` may be off). An UPDATE / DELETE matching no
-  row is NOT an error (the user's call). "Don't ask again" (`apply_dont_ask`, reset per opening) counts
+  row is NOT an error (the user's call). "Don't ask again" (`Confirm.dont_ask` in the dialog's `Modal::ConfirmApply`, new per opening) counts
   only with Apply and clears `Settings.confirm_apply` (also a Settings checkbox) — then Apply
   runs at once. After success it re-runs `last_sql` (same WHERE/sort/page; `table_page_of`
   knows the page) and forgets `total_rows` if rows were inserted/deleted. There is NO Revert
@@ -245,7 +245,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
     adds ~(38,59) here. Use `xwininfo -id <win>`'s "Absolute upper-left X/Y" or every
     synthetic click lands ~60px low (looks like "the handle doesn't work").
 
-- **Multi-line / huge cell values** (`grid.rs::display_text`, `view.rs::value_pane`).
+- **Multi-line / huge cell values** (`grid.rs::display_text`, `tab_view.rs::value_pane`).
   Rows are a fixed 32px, so a value with newlines used to WRAP inside the row: a 3-line
   value showed only its middle line and a 20-line one bled over its neighbours. `td_text`
   is now `whitespace_nowrap` + `overflow_hidden` + `text_ellipsis`, and `display_text`
@@ -258,7 +258,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
     and `Tab.editing_multi` says which one holds the value. `begin_edit` picks by
     `edit.rs::wants_value_pane` (a newline, or longer than the grid displays);
     `commit_cell_edit` reads back from the same one.
-  - That editor is the **value pane** under the tab's content (`view.rs::value_split`):
+  - That editor is the **value pane** under the tab's content (`tab_view.rs::value_split`):
     flex weights + a drag handle like the editor split (`Tab.value_split`, default
     `grid::VALUE_SPLIT`; double-click resets), NOT in the cell (one row tall,
     `overflow_hidden`). It was a fixed 160px strip with `Input::h_full()`, which hit the

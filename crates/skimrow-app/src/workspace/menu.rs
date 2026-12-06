@@ -8,7 +8,9 @@
 //! - macOS: the same menus in the native menu bar (`cx.set_menus`), refreshed
 //!   when what they show changes (`sync_native_menus`).
 //!
-//! `Workspace::app_menus` is the one description of both: every item is an
+//! - The command palette (Ctrl+Shift+P) lists the same items (`palette_commands`).
+//!
+//! `Workspace::app_menus` is the one description of all three: every item is an
 //! ACTION, so a menu runs the same handler as its key does, and shows that key
 //! (looked up in the context it is bound in — the grid's keys are bound on
 //! `"Grid"`, which the menu's own focus never is). Enabled / checked states are

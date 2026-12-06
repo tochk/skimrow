@@ -81,7 +81,7 @@ UI-framework behaviour that fails silently or only at runtime, and the fixes in 
   the 100% unresolved → the editor collapsed to its one line of text, the rest of its panel
   empty (and sometimes the results stuck at the 100px panel minimum). Fine at scale 1 on
   Linux, so it looked Windows-only. gpui lays out in DEVICE pixels (`taffy.rs` multiplies by
-  `scale_factor`). Now `view.rs::editor_split` builds the split from flex WEIGHTS
+  `scale_factor`). Now `tab_view.rs::editor_split` builds the split from flex WEIGHTS
   (`weighted`/`fill`: grow = share, basis 0, min 0) — no percentages — with our own drag
   handle (`EditorSplitDrag`, `EditorPane.split`, default `tab::EDITOR_SPLIT` = half;
   `tabs::editor_split_at` clamps panes to 60px; double-click = half again). The results pane
@@ -106,7 +106,7 @@ UI-framework behaviour that fails silently or only at runtime, and the fixes in 
   scrollbar never engages, and the off-window columns are simply clipped by the root
   `overflow_hidden` (the "can't scroll right on wide tables" bug). FIX: `min_w(px(0.))`
   + `overflow_hidden` on the WHOLE chain down to the Table — `render_center`'s root,
-  `render_tab_body`'s root, the `results` v_flex, and the div wrapping
+  `tab_view.rs::render_tab_body`'s root, the `results` v_flex, and the div wrapping
   `DataTable::new(...)`. One missing link re-breaks it. Same clamp is what keeps the
   title-bar controls on-screen (see the title-bar note above). Not unit-testable
   (layout lives in gpui's render); verify by running with a 25-column table and

@@ -90,7 +90,10 @@ That was the whole "it starts a terminal first / has no icon" symptom.
 - macOS `Info.plist` versions come from the root Cargo.toml (numeric part) in
   `package-macos.sh`.
 
-- **Updates** (`crates/skimrow-update`, `workspace/update.rs`), Zed-style: a check 10s after
+- **Updates** (`crates/skimrow-update`, `workspace/update.rs`: the `Updater` entity owns the
+  state machine, its timers and the background work, and tells the workspace through
+  `UpdaterEvent` — a status line, download progress, "installed: restart"; the workspace
+  asks about lost work and saves before a restart), Zed-style: a check 10s after
   start then hourly (`Settings.auto_update`, default on) asks
   `api.github.com/repos/tochk/skimrow/releases/latest` (stable only; unauthenticated, 60/h/IP;
   `User-Agent: skimrow/<version>`, nothing else), downloads this target's asset

@@ -46,7 +46,7 @@ Run / Format in the editors, the `sqls` completion client, and where errors are 
     just queues the framed message (`mpsc`). sqls stops reading stdin while it introspects
     (over a slow link that's long); the old blocking `write!` then froze the UI on the next
     keystroke once the ~64KiB pipe filled (every keystroke sends the whole document). Also
-    `start_lsp` finds + spawns sqls on `background_spawn`; `lsp_gen` drops a server started
+    `Connection::start_lsp` (`connection.rs`) finds + spawns sqls on `background_spawn`; `lsp_gen` drops a server started
     for a connection that's been replaced meanwhile.
   - **Hide the console**: sqls is a console subprocess; spawn sets `CREATE_NO_WINDOW`
     (`0x0800_0000`) via `creation_flags` on Windows, else a console window pops next to the app.
@@ -99,7 +99,7 @@ Run / Format in the editors, the `sqls` completion client, and where errors are 
   each run clears the previous marks. EXPLAIN runs the statement under the cursor too and
   marks it: `run_explain(prefix, body)` passes `shift` = the prefix's char count, which
   `mark_failure` subtracts from the position.
-  **Error banner** (`view.rs::render_run_error`, `Tab.run_error: Option<grid::RunError>`):
+  **Error banner** (`tab_view.rs::render_run_error`, `Tab.run_error: Option<grid::RunError>`):
   every failed run / explain / count shows message + DETAIL / HINT + SQLSTATE across the top
   of the results (`query.rs::fail_run` sets it; `begin_run` clears it; × dismisses). Its
   `at: Option<ErrorAt>` (editor line/col, or Table box + col via `tabs.rs::clause_spot`)

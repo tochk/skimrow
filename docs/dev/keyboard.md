@@ -2,8 +2,9 @@
 
 How keys reach their handlers, and the bindings' rules. Part of the agent notes — see `AGENTS.md`.
 
-- **Keyboard navigation** (`workspace/keynav.rs`; bindings in `bind_nav_keys`, called
-  from `main.rs` AFTER `gpui_component::init`; every handler is on the workspace
+- **Keyboard navigation** (`workspace/keynav.rs`; EVERY binding of the workspace in
+  `bind_keys` — the app's own, the navigation keys, the menus' — called from `main.rs`
+  AFTER `gpui_component::init`; every handler is on the workspace
   root via `view.rs::nav_actions`). Grid: arrows / Home / End / Ctrl+Home/End /
   PgUp/PgDn move the cell cursor (NOT Tab — see below), Enter / F2 / typing edits, Ctrl+C copies the cell.
   Panes: Ctrl+1 tree, Ctrl+2 editor (WHERE on Table tabs), Ctrl+3 grid; Ctrl+Tab /
@@ -54,7 +55,7 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
   - **Tree focus**: `TreeState`'s focus handle is private, so the sidebar body div
     has its own (`SchemaTree.focus`, context `"SchemaTree"`), and our handlers drive
     the selection through `set_selected_index` + a pure `flatten` of the retained
-    items; expand/collapse edits `tree.expanded` and calls `sync_tree`. Arrows +
+    items; expand/collapse edits `SchemaTree.expanded` and calls `SchemaTree::sync`. Arrows +
     Enter are bound in BOTH `"SchemaTree"` and the widget's `"Tree"` (focused by a
     click), where its own arrows would otherwise win.
   - **Keyboard context menu** (Shift+F10): `ContextMenuExt` only opens on a right
@@ -64,7 +65,7 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     the items for both menus.
   - **A binding with NO context outranks every context binding** (cost a round):
     gpui gives a context-less binding the DEEPEST depth (`keymap.rs::binding_enabled`
-    → `contexts.len()`). So `main.rs`'s global `escape` → `ClosePalette` fires before
+    → `contexts.len()`). So `bind_keys`' global `escape` → `ClosePalette` fires before
     the focused Input's own `escape` — which is why Esc could never close a completion
     menu. Handlers of global keys must hand the key on themselves when it isn't theirs
     (`completion_menu_action` offers Esc / Tab to an open menu first).
@@ -85,7 +86,7 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     keystroke through to the terminal's `on_key_down`. `tab`/`shift-tab`/`escape` are
     bound to `NoAction` in the `"Terminal"` context (`TerminalView`'s root): `NoAction`
     masks every lower binding, so they reach the shell (completion, vi) instead of moving
-    focus. Clipboard keys are per OS in `bind_nav_keys`, as a menu shows an action's
+    focus. Clipboard keys are per OS in `bind_keys`, as a menu shows an action's
     LAST-bound keys (it said "Win+C" with `cmd-c` bound after `ctrl-shift-c`). Off macOS
     Ctrl+C = `TerminalCopyOrInterrupt` (the user's call, Windows Terminal's rule): with a
     selection it copies and DROPS it (so the next Ctrl+C interrupts), without one the handler
@@ -104,8 +105,15 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     `focus_next` until focus is inside again); the pane / tab / query chords are swallowed
     while one is up.
   - **Shortcut reference** (F1, keyboard button in the sidebar header, palette,
-    Settings → Keyboard → "Show"): `render_shortcuts` draws `keynav::SHORTCUTS`, a hand-kept
-    table — add a row there whenever a binding is added or changed.
+    Settings → Keyboard → "Show"): `render_shortcuts` draws `keynav::SHORTCUTS` — add a row there whenever
+    a binding is added. A row that is one or more actions' keys is `Keys::Bound(actions,
+    context)`: the sheet looks the keys up in the bindings and spells them the platform's
+    way (`the_reference_shows_the_bound_keys` checks each resolves); `Keys::Text` is for
+    what no one binding says (arrows, mouse gestures, a widget's own keys).
+  - **Command palette** (Ctrl+Shift+P, `menu.rs::palette_commands`): the menus' items that
+    are enabled now, named by their way through the menus ("Query › Run"), once each, with
+    their keys. Picking one dispatches its action from the workspace's root focus
+    (`run_palette_command`) — so a palette command is a menu item and runs the same handler.
   - **Every toolbar / tab-bar / sidebar / status-bar button has a key** (the user's ask), shown
     in its tooltip by `Button::tooltip_with_action(text, &Action, context)` (gpui-component
     draws the key, muted, at the right — never write keys into the text). The tooltip shows

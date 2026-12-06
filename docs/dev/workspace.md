@@ -2,6 +2,30 @@
 
 Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, saved state. Part of the agent notes — see `AGENTS.md`.
 
+- **How the window is split up.** `Workspace` (`mod.rs`) is the window's root entity: it
+  owns the tabs, the dialogs, the settings and the layout. Its parts are entities of their
+  own, each owning its state and its async work:
+  - `Connection` (`connection.rs`): the connect, its loader, typed passwords, `sqls`.
+  - `SchemaTree` (`tree.rs`) and `FileTree` (`files.rs`): the sidebar's two trees — their
+    loads / listings, expansion, selection, keyboard moves.
+  - `TerminalPanel` (`bottom.rs`): the shell's life and its pane.
+  - `Updater` (`update.rs`): check, download, install.
+  - Each `Tab` (`tab.rs`), which draws itself (`tab_view.rs`).
+
+  A part tells the workspace what happened through its events (`ConnectionEvent`,
+  `TreeEvent`, `FilesEvent`, `TerminalEvent`, `UpdaterEvent`; a line for the status bar is
+  one of them); the workspace subscribes in `make_connection` / `new_schema_tree` / … and
+  does what touches the rest (open a tab, restore the saved tabs, ask a question). It also
+  observes each part, so a change in one redraws the window. What crosses parts stays with
+  the workspace: opening a tab from a tree row, the folder (saved with the connection), the
+  file watcher (it follows both the Files tree and the open File tabs).
+- **Dialogs carry their data** (`modal.rs::Modal`): one dialog at a time, and a question's
+  subject is in its variant — `ConfirmCancel(Confirm { tab, dont_ask })`, `ConfirmApply(…)`,
+  `TrustHostKey(TrustHostKey { key, cfg })`, `ConfirmUnsaved(Unsaved)`,
+  `ConfirmDiscard(DiscardAsk)`. The answer takes it out (`self.modal.take()`); Esc / the
+  backdrop drop it with the dialog. `render` still closes a question whose subject went
+  meanwhile (the run ended, the changes were applied, the file saved).
+
 - **Application menu** (`workspace/menu.rs`, the user's ask: Zed's menu, nothing removed from the
   toolbar / sidebar / status bar): skimrow · File · Edit · View · Connection · Query · Data · Help.
   Win/Linux: a ☰ at the title bar's left (OUTSIDE the `Drag` area, like the window controls);
@@ -89,7 +113,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
   - **Expansion source of truth = `SchemaTree.expanded`** (`HashSet<SharedString>` of node
     ids, `'\u{1}'`-joined: `db`, `sch␁s`, `rel␁s␁t`, `cols␁s␁t`, `col␁s␁t␁c`, `load␁<parent>`…).
     `build_tree` (pure fn) rebuilds `Vec<TreeItem>` + `NodeMeta` map from model+expanded+filter;
-    `sync_tree` is the single sink (data arrival / filter / refresh / reveal): kicks lazy loads
+    `SchemaTree::sync` is the single sink (data arrival / filter / refresh / reveal): kicks lazy loads
     (`ensure_loads`, in-flight guard `SchemaTree.loads`), `set_items`, restores selection by id
     (`set_items` WIPES `selected_ix`; `flat_index_of` mirrors the widget's private flatten).
   - **Widget toggles flow back via shared state**: `TreeItem`'s expanded flag is an
@@ -103,7 +127,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     (`NodeMeta::Failed { retry: TreeLoad, message }`, "Failed to load — retry", tooltip = the
     error; click / Enter → `retry_tree_load`). `SchemaTree.failed` (node id → error; `db` =
     the schema list) is what stops the old hot loop: an error used to drop the in-flight id
-    and `sync_tree` → `ensure_loads` re-fired at once, forever. `ensure_loads` skips failed
+    and `sync` → `ensure_loads` re-fired at once, forever. `ensure_loads` skips failed
     ids; an explicit load (error row, a schema's Refresh, global Refresh = clears all) retries.
     Load results for a connection that's been replaced are ignored (`this.conn != Some(conn)`).
     `load_schemas` runs one at a time (`schemas_loading`; the sidebar Refresh button spins);
@@ -121,7 +145,7 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     only matching relations, force-expands db+schemas TRANSIENTLY (`sync_expansion` skips
     db/`sch␁` ids while filtering so `expanded` stays clean), loads all unloaded schemas
     (global search). **Auto-reveal**: `reveal_relation` (from `activate_tab` for Table tabs)
-    expands ancestors + sets `pending_reveal`; `sync_tree` consumes it only once the node is
+    expands ancestors + sets `pending_reveal`; `sync` consumes it only once the node is
     visible → select + `scroll_to_item(Center)`. **Context menus**: `ContextMenuExt`
     (`gpui_component::menu`) is blanket-impl'd for `ParentElement+Styled` divs; closure-based
     `PopupMenuItem::new(..).on_click(..)` (Open / Copy name / schema Refresh).
@@ -169,9 +193,8 @@ Title bar menu, sidebar (schema tree, Files), status bar, tab bar, Settings, sav
     shows `ApplyEdits`' key). The tree menu's "Run file" runs the whole text, after the
     read if needed (`doc.run_on_load`).
   - **Unsaved changes are asked about** (`ask_unsaved(ids, AfterUnsaved)` →
-    `Modal::ConfirmUnsaved`, Save / Don't save / Cancel; `Workspace.unsaved` holds the
-    tabs + the step, dropped by `render` once the dialog is gone — Esc / backdrop =
-    Cancel). Wired into every close path: `close_tab` / others / right / all (internal,
+    `Modal::ConfirmUnsaved(Unsaved)`, Save / Don't save / Cancel; the variant holds the
+    tabs + the step, gone with the dialog — Esc / backdrop = Cancel). Wired into every close path: `close_tab` / others / right / all (internal,
     no-questions removal = `remove_tabs`), `switch_connection` (→ `switch_connection_now`
     once answered), `on_window_should_close` (returns false while asking) and the Linux
     title-bar × (`request_close_window` → `close_window_now`, which does what the close

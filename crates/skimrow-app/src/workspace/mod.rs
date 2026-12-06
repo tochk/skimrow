@@ -1,5 +1,9 @@
 //! The main application view: schema sidebar, center (SQL editor + results
-//! table), and a bottom area (query log + pending-edit review).
+//! table), and a bottom area (query log, messages, terminal).
+//!
+//! `Workspace` is the window's root entity; the connection, the sidebar's two
+//! trees, the terminal, the updater and each tab are entities of their own
+//! that report to it through events (docs/dev/workspace.md).
 //!
 //! Editing works for any query whose result maps to a single table with a known
 //! primary key (resolved via `DbHandle::describe`). Cells are edited inline in

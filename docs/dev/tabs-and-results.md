@@ -73,7 +73,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   - Opening a tab needs `&mut Window`; from windowless async contexts (the selftest) set
     `pending_open` and let `render()` consume it next frame.
 
-- The per-tab toolbar (`render_tab_body`): Run toggles to a red Stop while the tab is
+- The per-tab toolbar (`tab_view.rs::render_tab_body`): Run toggles to a red Stop while the tab is
   `running`; `+`/duplicate/`-`/refresh are ALWAYS shown and disabled when N/A (`+` needs an
   editable result; duplicate and `-` need a selected row — its glyph is red only when enabled,
   else uncolored so the disabled button dims it; refresh needs the tab's `base_sql`). `reload_data(tab_id)` re-runs
@@ -89,7 +89,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   the icon inherits the button's text color, which is what dims it when disabled — a
   fixed color made a disabled button look live.
 
-- **Loader** (`grid.rs::Tab::loader`, `view.rs::loading_overlay`): every run shows it from
+- **Loader** (`grid.rs::Tab::loader`, `tab_view.rs::loading_overlay`): every run shows it from
   the moment it starts — NO delay before it (the user's call; a 150ms one was removed). An
   animated spinner (`view.rs::spinner()` — ALWAYS use it: gpui-component's default
   `IconName::Loader` svg isn't bundled, so a bare `Spinner::new()` is blank), no card. After
@@ -104,9 +104,9 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   in place of its kind icon (no label there).
   No rows yet → on an OPAQUE pane (`Loader::Blank`); rows/plan from before → over them,
   dimmed (`OverData`). A click on it asks "Cancel the running query?"
-  (`Modal::ConfirmCancel(tab_id)` → `confirm_cancel` → `cancel_tab`); `render` drops that
-  dialog once the run is over. Its "Don't ask again" box (`cancel_dont_ask`, reset each time
-  it opens) counts ONLY with "Cancel query" — it clears `Settings.confirm_query_cancel` (also
+  (`Modal::ConfirmCancel(Confirm { tab, dont_ask })` → `confirm_cancel` → `cancel_tab`);
+  `render` drops that dialog once the run is over. Its "Don't ask again" box (`dont_ask`,
+  new each time it opens) counts ONLY with "Cancel query" — it clears `Settings.confirm_query_cancel` (also
   a Settings checkbox); after that a click cancels at once. The overlay is an absolute
   `occlude()`d child of a `relative` wrapper around grid|plan (the Table stays mounted
   underneath — focus/element state intact), so no click/hover/wheel reaches the grid; keys
@@ -124,7 +124,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   edits must never stay staged to be sent twice. The cancel dialog words itself per kind
   ("Stop applying the changes?") and shares `confirm_query_cancel`.
 
-- **Pager** (`view.rs::render_pager`, `query.rs::go_page`): `« ‹ 501–1000 of N › »`. A page
+- **Pager** (`tab_view.rs::render_pager`, `query.rs::go_page`): `« ‹ 501–1000 of N › »`. A page
   is the LIMIT box's rows (`tabs::page_size`; no LIMIT = no paging); `TableBrowse.page` → `OFFSET
   page*limit`; applying the boxes / a header sort go back to page 1, refresh stays. It holds
   still while running; over staged edits a page turn asks first (it re-reads the rows, which
@@ -141,7 +141,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   `Tab.last_page`, so a reload of `last_sql` after Apply still knows). No ORDER BY = no
   reversal: an unordered table has no "end" to read from, so Last = count + OFFSET.
 
-- **Table-tab filter bar** (`view.rs::render_filter_bar`) is styled after Zed's
+- **Table-tab filter bar** (`tab_view.rs::render_filter_bar`) is styled after Zed's
   "Search threads…" box: one full-width strip, muted icon + SQL keyword, BORDERLESS
   `Input` (`appearance(false)`), a clear `×` once non-empty (clears + re-runs; not on LIMIT,
   where empty = every row), mono font. Boxes: WHERE | ORDER BY | LIMIT (default 500, saved
@@ -151,7 +151,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
 
 - **Query / Scratch results** (the user's asks): no empty table. `Tab::shows_grid` = a Table
   tab, or a result WITH columns; a run whose statements returned none shows MESSAGES instead
-  (`Tab.messages: Vec<grid::RunMessage>`, `view.rs::render_messages`): one line per such
+  (`Tab.messages: Vec<grid::RunMessage>`, `tab_view.rs::render_messages`): one line per such
   statement — `UPDATE  3 rows affected  4 ms`, `CREATE TABLE  done`. The driver gives only the
   row count (`CommandComplete(u64)`), so the name comes from the statement's text
   (`util::command_tag`; `util::statements` = `statement_spans` minus blank / comment-only ones,
