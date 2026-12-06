@@ -19,7 +19,8 @@ crates/
                streaming query exec, schema introspection, inline-edit statements
                (edit.rs, quote.rs), query editability describe (actor.rs
                run_describe), rustls(ring) TLS, SSH tunnels (ssh.rs). A ConnId owns
-               a connection POOL of sessions (docs/dev/database.md). Feature
+               a connection POOL of sessions: pool.rs decides (no I/O, unit-tested),
+               actor.rs carries it out (docs/dev/database.md). Feature
                `test-support`: the UI tests' DbHandle doubles.
   skimrow-config/  JSON settings (connections, theme, preferences), saved tabs +
                scratch per connection (tabs.rs), OS-keychain passwords (secret.rs).

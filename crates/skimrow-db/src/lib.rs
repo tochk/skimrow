@@ -11,6 +11,7 @@ mod edit;
 mod error;
 mod export;
 mod introspect;
+mod pool;
 mod query;
 mod quote;
 mod ssh;

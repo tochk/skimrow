@@ -33,6 +33,7 @@
 //!   the next borrower's statement.
 
 use crate::introspect::{self, RelationDetail, RelationInfo, SchemaInfo, SchemaObjects};
+use crate::pool::{self, Pool, PoolConn, PoolJob, Ran};
 use crate::ssh::Tunnel;
 use crate::tls::make_connector;
 use crate::{
@@ -51,8 +52,6 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// Pool size of a new connection (`DbHandle::set_pool_size` changes it).
 pub const DEFAULT_POOL_SIZE: usize = 4;
-/// Idle pooled connections beyond the last one close after this long unused.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often idle connections are checked for that.
 const REAP_EVERY: Duration = Duration::from_secs(30);
 
@@ -212,17 +211,6 @@ impl Job {
     }
 }
 
-/// A job waiting for its turn.
-struct Queued {
-    session: u64,
-    /// Its number within the session (cancel cuts at one).
-    n: u64,
-    job: Job,
-    /// The automatic second attempt after a connection turned out dead at
-    /// submit; one that still can't submit reports failure instead of looping.
-    retried: bool,
-}
-
 enum Command {
     Connect {
         cfg: Box<ConnectionConfig>,
@@ -309,78 +297,33 @@ pub enum ConnectPhase {
 /// when the connect is over. Named so UI crates needn't depend on Tokio.
 pub type ConnectPhases = mpsc::UnboundedReceiver<ConnectPhase>;
 
-/// A pooled Postgres connection and the setup it was opened with.
-struct Pooled {
-    client: Client,
-    /// `ConnState::gen` when it was dialed. One from an older setup is closed
-    /// instead of going back to the pool.
-    gen: u64,
-}
+/// A pooled connection, a queued job (see `pool.rs`).
+type Pooled = pool::Pooled<Client>;
+type Queued = pool::Queued<Job>;
 
-/// How a job left its connection.
-#[derive(Clone, Copy, Default)]
-struct Ran {
-    /// It ran on the session's pinned connection.
-    was_pinned: bool,
-    /// A transaction is open on the connection now.
-    in_transaction: bool,
-    /// Something during the pinned stretch may have changed session state;
-    /// reset before the connection is shared again.
-    dirty: bool,
-}
-
-/// A session's bookkeeping.
-struct SessionState {
-    /// Number of the last job given to it.
-    last_job: u64,
-    /// Its jobs running now (at most one, except for the shared session).
-    running: usize,
-    /// Cancel signal for its running jobs: those numbered up to the value
-    /// stop. Dropping it (connection closed) stops them too.
-    cancelled: watch::Sender<u64>,
-    /// Its connection while a transaction is open on it, and whether that
-    /// needs a reset once the transaction is over.
-    pinned: Option<(Pooled, bool)>,
-    /// Closed by the caller; forgotten once its last job is back.
-    closed: bool,
-}
-
-impl SessionState {
-    fn new() -> Self {
-        Self {
-            last_job: 0,
-            running: 0,
-            cancelled: watch::channel(0).0,
-            pinned: None,
-            closed: false,
-        }
+impl PoolConn for Client {
+    fn is_closed(&self) -> bool {
+        Client::is_closed(self)
     }
 }
 
-/// One open connection: its config and pool.
+impl PoolJob for Job {
+    fn fail(self, err: DbError) {
+        Job::fail(self, err)
+    }
+}
+
+/// One open connection: its config, what every dial needs, and its pool
+/// (whose decisions this carries out: it starts the runs and the dials).
 struct ConnState {
     cfg: Arc<ConnectionConfig>,
-    /// Bumped whenever `cfg`'s setup changes; connections carry the value
-    /// they were opened with.
-    gen: u64,
     /// Built once and reused — by every dial and, above all, every cancel
     /// request, which must not wait on a fresh TLS setup (loading the OS trust
     /// store for the verifying modes is slow on some systems).
     connector: MakeRustlsConnect,
     /// The SSH tunnel every connection goes through, if the config has one.
     tunnel: Option<Arc<Tunnel>>,
-    /// Most connections open at once.
-    size: usize,
-    /// Connections open now: idle, busy, pinned or being dialed.
-    open: usize,
-    dialing: usize,
-    /// Of `open`, the ones pinned to a session (outside the pool size).
-    pinned: usize,
-    /// Idle connections, each with when it was last given back.
-    idle: Vec<(Pooled, Instant)>,
-    /// Jobs not started yet, in arrival order.
-    queue: VecDeque<Queued>,
-    sessions: HashMap<u64, SessionState>,
+    pool: Pool<Client, Job>,
 }
 
 impl ConnState {
@@ -392,102 +335,31 @@ impl ConnState {
     ) -> Self {
         Self {
             cfg: Arc::new(cfg),
-            gen: 0,
             connector,
             tunnel,
-            size: DEFAULT_POOL_SIZE,
-            open: 1,
-            dialing: 0,
-            pinned: 0,
-            idle: vec![(
-                Pooled {
-                    client: first,
-                    gen: 0,
-                },
-                Instant::now(),
-            )],
-            queue: VecDeque::new(),
-            sessions: HashMap::new(),
+            pool: Pool::new(first, DEFAULT_POOL_SIZE, Instant::now()),
         }
     }
 
-    fn submit(&mut self, session: u64, job: Job) {
-        let s = self
-            .sessions
-            .entry(session)
-            .or_insert_with(SessionState::new);
-        // Reused after a close: numbering goes on, so the close's cancel
-        // doesn't reach the new jobs.
-        s.closed = false;
-        s.last_job += 1;
-        self.queue.push_back(Queued {
-            session,
-            n: s.last_job,
-            job,
-            retried: false,
-        });
-    }
-
-    /// Whether `q` may start now: one job at a time per session (the shared
-    /// session's run side by side).
-    fn runnable(&self, q: &Queued) -> bool {
-        q.session == Session::SHARED || self.sessions.get(&q.session).is_none_or(|s| s.running == 0)
-    }
-
-    fn is_pinned(&self, session: u64) -> bool {
-        self.sessions
-            .get(&session)
-            .is_some_and(|s| s.pinned.is_some())
-    }
-
-    /// An idle connection that is still alive.
-    fn take_idle(&mut self) -> Option<Pooled> {
-        while let Some((pooled, _)) = self.idle.pop() {
-            if !pooled.client.is_closed() {
-                return Some(pooled);
-            }
-            self.open -= 1;
-        }
-        None
-    }
-
-    /// Start every job that can get a connection, and dial for the ones that
-    /// can't (up to the pool size).
+    /// Start every job the pool can give a connection, and dial for the ones
+    /// it can't.
     fn pump(&mut self, conn: ConnId, tx: &mpsc::UnboundedSender<Command>) {
-        let mut waiting: usize = 0;
-        let mut i = 0;
-        while i < self.queue.len() {
-            if !self.runnable(&self.queue[i]) {
-                i += 1;
-                continue;
-            }
-            let session = self.queue[i].session;
-            let pinned = self
-                .sessions
-                .get_mut(&session)
-                .and_then(|s| s.pinned.take());
-            let ran = Ran {
-                was_pinned: pinned.is_some(),
-                in_transaction: pinned.is_some(),
-                dirty: pinned.as_ref().is_some_and(|(_, dirty)| *dirty),
-            };
-            match pinned.map(|(c, _)| c).or_else(|| self.take_idle()) {
-                Some(client) => {
-                    let q = self.queue.remove(i).expect("index in range");
-                    self.start(conn, q, client, ran, tx);
-                }
-                None => {
-                    waiting += 1;
-                    i += 1;
-                }
-            }
+        let plan = self.pool.plan();
+        for start in plan.starts {
+            tokio::spawn(run_pooled(
+                conn,
+                start.queued,
+                start.client,
+                start.before,
+                start.cancelled,
+                self.cfg.clone(),
+                self.connector.clone(),
+                tx.clone(),
+            ));
         }
-        let room = (self.size + self.pinned).saturating_sub(self.open);
-        for _ in 0..waiting.saturating_sub(self.dialing).min(room) {
-            self.open += 1;
-            self.dialing += 1;
+        for _ in 0..plan.dial {
             let (cfg, connector, tx) = (self.cfg.clone(), self.connector.clone(), tx.clone());
-            let (gen, tunnel) = (self.gen, self.tunnel.clone());
+            let (gen, tunnel) = (self.pool.gen(), self.tunnel.clone());
             tokio::spawn(async move {
                 let result = dial(&cfg, &connector, tunnel.as_deref()).await;
                 let _ = tx.send(Command::Dialed { conn, gen, result });
@@ -495,153 +367,11 @@ impl ConnState {
         }
     }
 
-    fn start(
-        &mut self,
-        conn: ConnId,
-        q: Queued,
-        client: Pooled,
-        before: Ran,
-        tx: &mpsc::UnboundedSender<Command>,
-    ) {
-        let s = self
-            .sessions
-            .entry(q.session)
-            .or_insert_with(SessionState::new);
-        s.running += 1;
-        let cancelled = s.cancelled.subscribe();
-        tokio::spawn(run_pooled(
-            conn,
-            q,
-            client,
-            before,
-            cancelled,
-            self.cfg.clone(),
-            self.connector.clone(),
-            tx.clone(),
-        ));
-    }
-
-    /// Fail and drop every queued job of `session`.
-    fn drop_queued(&mut self, session: u64) {
-        let (gone, kept) = std::mem::take(&mut self.queue)
-            .into_iter()
-            .partition(|q| q.session == session);
-        self.queue = kept;
-        for q in gone {
-            q.job.fail(DbError::Cancelled);
-        }
-    }
-
-    fn cancel(&mut self, session: u64) {
-        if let Some(s) = self.sessions.get(&session) {
-            s.cancelled.send_replace(s.last_job);
-        }
-        self.drop_queued(session);
-    }
-
-    fn close(&mut self, session: u64) {
-        self.cancel(session);
-        let Some(s) = self.sessions.get_mut(&session) else {
-            return;
-        };
-        s.closed = true;
-        // Closing a connection mid-transaction rolls it back.
-        if s.pinned.take().is_some() {
-            self.open -= 1;
-            self.pinned -= 1;
-        }
-        if s.running == 0 {
-            self.sessions.remove(&session);
-        }
-    }
-
-    /// A job's connection came back.
-    fn job_done(&mut self, session: u64, client: Option<Pooled>, ran: Ran, retry: Option<Queued>) {
-        if ran.was_pinned {
-            // Counted again below if it stays pinned.
-            self.pinned -= 1;
-        }
-        let closed = self.sessions.get(&session).is_none_or(|s| s.closed);
-        let over = self.open - self.pinned > self.size;
-        match client.filter(|c| !c.client.is_closed()) {
-            None => self.open -= 1,
-            // An open transaction keeps its connection even under an older
-            // setup; it is retired once the transaction is over.
-            Some(c) if ran.in_transaction && !closed => {
-                if let Some(s) = self.sessions.get_mut(&session) {
-                    s.pinned = Some((c, ran.dirty));
-                    self.pinned += 1;
-                }
-            }
-            // A closed session's transaction, over the (lowered) pool size, or
-            // opened under an older setup: close it (the server rolls a
-            // transaction back).
-            Some(c) if ran.in_transaction || over || c.gen != self.gen => self.open -= 1,
-            Some(c) => self.idle.push((c, Instant::now())),
-        }
-        if let Some(s) = self.sessions.get_mut(&session) {
-            s.running -= 1;
-            if s.closed && s.running == 0 {
-                self.sessions.remove(&session);
-            }
-        }
-        if let Some(q) = retry {
-            self.queue.push_front(q);
-        }
-    }
-
-    /// A dial failed: the first job waiting for a pool connection gets the
-    /// error — all of them when no connection is left that could come back.
-    fn dial_failed(&mut self, err: DbError) {
-        let live = self.open - self.dialing;
-        let mut failed = false;
-        let mut i = 0;
-        while i < self.queue.len() {
-            let q = &self.queue[i];
-            if self.runnable(q) && !self.is_pinned(q.session) && (live == 0 || !failed) {
-                let q = self.queue.remove(i).expect("index in range");
-                q.job.fail(err.clone());
-                failed = true;
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Close connections idle longer than `IDLE_TIMEOUT`, keeping the newest
-    /// one warm.
-    fn reap(&mut self, now: Instant) {
-        let newest = self.idle.iter().map(|(_, at)| *at).max();
-        let before = self.idle.len();
-        self.idle.retain(|(c, at)| {
-            !c.client.is_closed() && (Some(*at) == newest || now - *at < IDLE_TIMEOUT)
-        });
-        self.open -= before - self.idle.len();
-    }
-
-    /// Switch to `cfg`'s setup. `trial` is a connection already opened with
-    /// it: the idle connections make way for it, and busy ones are closed as
-    /// they come back (pinned ones once their transaction is over).
+    /// Switch to `cfg`'s setup; `trial` is a connection already opened with
+    /// it (see `Pool::set_setup`).
     fn set_setup(&mut self, cfg: Arc<ConnectionConfig>, trial: Client) {
         self.cfg = cfg;
-        self.gen += 1;
-        self.open -= self.idle.len();
-        self.idle.clear();
-        if self.open - self.pinned < self.size {
-            self.open += 1;
-            let pooled = Pooled {
-                client: trial,
-                gen: self.gen,
-            };
-            self.idle.push((pooled, Instant::now()));
-        }
-    }
-
-    fn set_size(&mut self, size: usize) {
-        self.size = size.max(1);
-        while self.open - self.pinned > self.size && self.idle.pop().is_some() {
-            self.open -= 1;
-        }
+        self.pool.set_setup(trial, Instant::now());
     }
 }
 
@@ -1308,7 +1038,7 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
             _ = reaper.tick() => {
                 let now = Instant::now();
                 for state in conns.values_mut() {
-                    state.reap(now);
+                    state.pool.reap(now);
                 }
                 continue;
             }
@@ -1358,7 +1088,7 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
             }
             Command::Job { session, job } => match conns.get_mut(&session.conn) {
                 Some(state) => {
-                    state.submit(session.id, job);
+                    state.pool.submit(session.id, job);
                     Some(session.conn)
                 }
                 None => {
@@ -1368,16 +1098,16 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
             },
             Command::Cancel { session } => {
                 if let Some(state) = conns.get_mut(&session.conn) {
-                    state.cancel(session.id);
+                    state.pool.cancel(session.id);
                 }
                 None
             }
             Command::CloseSession { session } => conns.get_mut(&session.conn).map(|state| {
-                state.close(session.id);
+                state.pool.close(session.id);
                 session.conn
             }),
             Command::SetPoolSize { conn, size } => conns.get_mut(&conn).map(|state| {
-                state.set_size(size);
+                state.pool.set_size(size);
                 conn
             }),
             Command::SetSetup { conn, setup, reply } => {
@@ -1435,19 +1165,7 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
                 None
             }
             Command::Dialed { conn, gen, result } => conns.get_mut(&conn).map(|state| {
-                state.dialing -= 1;
-                match result {
-                    Ok(client) if gen == state.gen => {
-                        state.idle.push((Pooled { client, gen }, Instant::now()))
-                    }
-                    // Opened with a setup that has been replaced meanwhile:
-                    // `pump` dials again with the current one.
-                    Ok(_) => state.open -= 1,
-                    Err(e) => {
-                        state.open -= 1;
-                        state.dial_failed(e);
-                    }
-                }
+                state.pool.dialed(gen, result, Instant::now());
                 conn
             }),
             Command::JobDone {
@@ -1457,7 +1175,9 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
                 done,
                 retry,
             } => conns.get_mut(&conn).map(|state| {
-                state.job_done(session, client, done, retry);
+                state
+                    .pool
+                    .job_done(session, client, done, retry, Instant::now());
                 conn
             }),
         };

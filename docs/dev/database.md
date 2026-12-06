@@ -2,7 +2,12 @@
 
 The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the agent notes — see `AGENTS.md`.
 
-- **DB pool** (`skimrow-db/src/actor.rs`). Postgres runs ONE statement at a time per
+- **DB pool** (`skimrow-db/src/pool.rs` decides, `actor.rs` carries it out). `Pool` holds
+  the bookkeeping and makes every decision — which job starts on which connection, how many
+  to dial, what a returned connection becomes, which idle ones close — with no I/O; it's
+  generic over the connection and the job, and unit-tested with stand-ins. `ConnState::pump`
+  turns its `Plan` into spawned runs and dials; their results come back as `Command`s and
+  go into `Pool::dialed` / `job_done`. Postgres runs ONE statement at a time per
   connection, and skimrow used to have one connection: every tab, the tree, describe and the
   pager's count queued on it (a 30s count froze every other tab), and `cancel` hit whatever
   that connection happened to be running — often ANOTHER tab's query ("other tabs stop
@@ -25,7 +30,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
     ReadyForQuery status byte, so there's no direct way. Reported to the UI as
     `QueryEvent::Transaction(bool)` (always sent last for queries) → `Tab.in_transaction`
     → amber dot on the chip + "Transaction open" toolbar badge. Pinned connections sit
-    OUTSIDE the pool size (`ConnState.pinned`), so a forgotten BEGIN can't starve the rest.
+    OUTSIDE the pool size (`Pool.pinned`), so a forgotten BEGIN can't starve the rest.
     A job on a pinned session knows it (`Ran.in_transaction` → `execute`): Apply then
     runs as a savepoint inside the user's transaction, never `BEGIN … COMMIT` (see
     `editing.md`).
@@ -60,7 +65,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
     Init SQL runs in `dial` AND again after `DISCARD ALL` (which resets SETs; startup `-c`
     params survive it, being the session defaults) — failing there retires the connection.
     Editing the LIVE connection's setup only: `DbHandle::set_setup` dials a TRIAL connection
-    first (error → shown in the form, nothing saved), then bumps `ConnState.gen`: idle
+    first (error → shown in the form, nothing saved), then bumps `Pool.gen`: idle
     connections close now, busy ones as they come back (`Pooled.gen` mismatch), pinned ones
     once their transaction ends. Changing what it connects to (host/port/db/user/ssl/password)
     reconnects instead.
