@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn no_file_means_the_defaults() {
-        let root = temp("none");
+        let root = temp("no-file");
         let (settings, notice) = Settings::load_or_recover_from(&root.join("settings.json"));
         assert!(settings.connections.is_empty());
         assert!(notice.is_none());
