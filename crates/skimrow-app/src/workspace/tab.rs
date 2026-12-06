@@ -659,7 +659,7 @@ impl Tab {
         cx.subscribe(&editor, move |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 clear_marks(&input, cx);
-                this.forget_error_spot(id);
+                this.forget_error_spot(id, cx);
                 this.mark_session_dirty(cx);
             }
         })
@@ -693,7 +693,7 @@ impl Tab {
         cx.subscribe(&editor, move |this, emitter, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 clear_marks(&emitter, cx);
-                this.forget_error_spot(id);
+                this.forget_error_spot(id, cx);
                 session::store::save_scratch(key.as_deref(), &emitter.read(cx).value());
             }
         })
@@ -724,7 +724,7 @@ impl Tab {
         cx.subscribe(&editor, move |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 clear_marks(&input, cx);
-                this.forget_error_spot(id);
+                this.forget_error_spot(id, cx);
                 this.file_changed(id, cx);
             }
         })
@@ -814,10 +814,12 @@ impl Tab {
             cx.subscribe(input, move |this, _i, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { .. } => this.apply_where(id, cx),
                 InputEvent::Change => {
-                    if let Some(browse) = this.tab_mut(id).and_then(|t| t.browse_mut()) {
-                        browse.clause_error = None;
-                    }
-                    this.forget_error_spot(id);
+                    this.with_tab(id, cx, |t| {
+                        if let Some(browse) = t.browse_mut() {
+                            browse.clause_error = None;
+                        }
+                    });
+                    this.forget_error_spot(id, cx);
                     this.mark_session_dirty(cx);
                 }
                 _ => {}
@@ -858,7 +860,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 ws.open_table_tab("public".into(), "users".into(), window, cx);
-                let table = ws.active_tab().unwrap();
+                let table = ws.active_tab(cx).unwrap();
                 assert!(table.is_table() && table.editor().is_none());
                 assert_eq!(table.inputs().len(), 3);
                 assert_eq!(
@@ -868,7 +870,7 @@ mod tests {
                 );
 
                 let id = seed_query_tab(ws, window, cx);
-                let query = ws.tab(id).unwrap();
+                let query = ws.tab(id, cx).unwrap();
                 assert!(query.browse().is_none() && query.clause_input(Clause::Where).is_none());
                 assert_eq!(query.inputs().len(), 1);
                 assert_eq!(query.main_input(), query.editor().unwrap());

@@ -775,15 +775,15 @@ impl Workspace {
             _ => return,
         };
         self.open_table_tab(schema, name, window, cx);
-        if let Some(tab) = self.active_tab_mut() {
+        if let Some(mut tab) = self.active_tab_mut(cx) {
             // A brand-new tab has no rows yet; the cursor lands when they do.
             tab.cursor_on_load = tab.cursor.is_none();
         }
         if self
-            .active_tab()
+            .active_tab(cx)
             .is_some_and(|t| t.cursor.is_none() && !t.edits.rows.is_empty())
         {
-            let id = self.active_id().unwrap_or_default();
+            let id = self.active_id(cx).unwrap_or_default();
             self.set_cursor(id, 0, 0, cx);
         }
         self.pending_grid_focus = true;

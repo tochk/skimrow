@@ -65,7 +65,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         // A cell still being typed into is a change too.
-        if self.active_id().is_some_and(|id| ids.contains(&id)) {
+        if self.active_id(cx).is_some_and(|id| ids.contains(&id)) {
             self.commit_cell_edit(cx);
         }
         if !self.settings.confirm_discard_edits {
@@ -74,7 +74,7 @@ impl Workspace {
         let tabs: Vec<u64> = ids
             .iter()
             .copied()
-            .filter(|&id| self.tab(id).is_some_and(|t| t.edits.has_unapplied()))
+            .filter(|&id| self.tab(id, cx).is_some_and(|t| t.edits.has_unapplied()))
             .collect();
         if tabs.is_empty() {
             return false;
@@ -115,7 +115,7 @@ impl Workspace {
         match then {
             AfterDiscard::Refresh(id) => self.reload_data(id, cx),
             AfterDiscard::Run(id) => {
-                if self.active_id() == Some(id) {
+                if self.active_id(cx) == Some(id) {
                     self.run_active_tab(cx);
                 }
             }
@@ -149,8 +149,8 @@ mod tests {
         ws.conn = Some(1);
         let id = seed_query_tab(ws, window, cx);
         seed_rows(ws, id, vec!["id", "name"], 2, cx);
-        editable_tab(ws, id, vec!["id", "name"]);
-        ws.tab_mut(id).unwrap().base_sql = Some("SELECT * FROM widget".into());
+        editable_tab(ws, id, vec!["id", "name"], cx);
+        ws.tab_mut(id, cx).unwrap().base_sql = Some("SELECT * FROM widget".into());
         ws.set_cell_value(id, 0, 1, CellValue::Text("x".into()), cx);
         id
     }
@@ -167,17 +167,17 @@ mod tests {
                 let id = staged_query_tab(ws, window, cx);
                 ws.reload_data(id, cx);
                 assert!(asking(ws));
-                assert!(!ws.tab(id).unwrap().running, "nothing ran yet");
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert!(!ws.tab(id, cx).unwrap().running, "nothing ran yet");
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
 
                 ws.close_modal(cx); // Cancel / Esc
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
                 assert!(ws.settings.confirm_discard_edits);
 
                 ws.reload_data(id, cx);
                 assert!(asking(ws));
                 ws.confirm_discard(window, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(!tab.edits.has_unapplied());
                 assert!(!tab.edits.rows.is_changed(0, 1));
                 assert!(tab.running, "reloading");
@@ -204,7 +204,7 @@ mod tests {
                 ws.set_cell_value(id, 1, 1, CellValue::Text("y".into()), cx);
                 ws.reload_data(id, cx);
                 assert!(!asking(ws));
-                assert!(!ws.tab(id).unwrap().edits.has_unapplied());
+                assert!(!ws.tab(id, cx).unwrap().edits.has_unapplied());
             })
             .unwrap();
     }
@@ -218,9 +218,9 @@ mod tests {
                 let id = staged_query_tab(ws, window, cx);
                 ws.toggle_sort(id, 1, window, cx);
                 assert!(asking(ws));
-                assert_eq!(ws.tab(id).unwrap().sort_state, None);
+                assert_eq!(ws.tab(id, cx).unwrap().sort_state, None);
                 ws.confirm_discard(window, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.sort_state, Some((1, false)));
                 assert!(!tab.edits.has_unapplied());
                 assert!(tab.running);
@@ -237,9 +237,9 @@ mod tests {
                 let id = staged_query_tab(ws, window, cx);
                 ws.close_tab(id, cx);
                 assert!(asking(ws));
-                assert!(ws.tab(id).is_some());
+                assert!(ws.tab(id, cx).is_some());
                 ws.close_modal(cx);
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
 
                 ws.close_all_tabs(cx);
                 assert!(asking(ws));
@@ -258,9 +258,9 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 1, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.add_row(id, cx);
-                assert_eq!(unapplied_label(ws.tab(id).unwrap()), "the new row");
+                assert_eq!(unapplied_label(ws.tab(id, cx).unwrap()), "the new row");
                 ws.close_tab(id, cx);
                 assert!(asking(ws));
                 ws.close_modal(cx);
@@ -268,7 +268,7 @@ mod tests {
                 let plain = seed_query_tab(ws, window, cx);
                 ws.close_tab(plain, cx);
                 assert!(!asking(ws));
-                assert!(ws.tab(plain).is_none());
+                assert!(ws.tab(plain, cx).is_none());
             })
             .unwrap();
     }

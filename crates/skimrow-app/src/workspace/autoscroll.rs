@@ -129,7 +129,7 @@ impl Workspace {
             axis_speed(f32::from(auto.cursor.x - auto.anchor.x)),
             axis_speed(f32::from(auto.cursor.y - auto.anchor.y)),
         );
-        let Some(table) = self.tab(tab_id).map(|t| t.table.clone()) else {
+        let Some(table) = self.tab(tab_id, cx).map(|t| t.table.clone()) else {
             self.stop_autoscroll(cx);
             return false;
         };

@@ -154,8 +154,7 @@ impl Workspace {
     /// The open tabs as they would be written to disk.
     pub(super) fn snapshot_session(&self, cx: &App) -> SavedTabs {
         let tabs = self
-            .tabs
-            .iter()
+            .all_tabs(cx)
             .map(|tab| SavedTab {
                 title: tab.title.clone(),
                 kind: match &tab.kind {
@@ -237,10 +236,10 @@ impl Workspace {
         if !self.settings.restore_tabs {
             return;
         }
-        let was_active = self.active_id();
-        let (kept, dropped): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs)
+        let was_active = self.active_id(cx);
+        let (kept, dropped): (Vec<Entity<Tab>>, Vec<Entity<Tab>>) = std::mem::take(&mut self.tabs)
             .into_iter()
-            .partition(|t| t.doc().is_some());
+            .partition(|t| t.read(cx).doc().is_some());
         drop(dropped);
         self.active = None;
         let saved = store::load_tabs(&key);
@@ -259,8 +258,7 @@ impl Workspace {
                 }
                 SavedTabKind::Scratch => {
                     if self
-                        .tabs
-                        .iter()
+                        .all_tabs(cx)
                         .any(|t| matches!(t.kind, TabKind::Scratch(_)))
                     {
                         continue;
@@ -274,7 +272,7 @@ impl Workspace {
                     order_by,
                     limit,
                 } => {
-                    if self.tabs.iter().any(|t| {
+                    if self.all_tabs(cx).any(|t| {
                         matches!(&t.kind, TabKind::Table { schema: s, table: tt, .. }
                             if s == schema && tt == table)
                     }) {
@@ -283,12 +281,15 @@ impl Workspace {
                     let mut t = Tab::table(id, schema.clone(), table.clone(), slot, window, cx);
                     if let Some(b) = t.browse_mut() {
                         b.where_input
+                            .clone()
                             .update(cx, |i, cx| i.set_value(filter.clone(), window, cx));
                         b.order_input
+                            .clone()
                             .update(cx, |i, cx| i.set_value(order_by.clone(), window, cx));
                         // Files from before the LIMIT box keep its default.
                         if let Some(limit) = limit {
                             b.limit_input
+                                .clone()
                                 .update(cx, |i, cx| i.set_value(limit.clone(), window, cx));
                         }
                         b.needs_load = true;
@@ -297,7 +298,10 @@ impl Workspace {
                 }
                 SavedTabKind::File { path } => {
                     let path = std::path::PathBuf::from(path);
-                    if kept.iter().any(|t| t.file_path() == Some(path.as_path())) {
+                    if kept
+                        .iter()
+                        .any(|t| t.read(cx).file_path() == Some(path.as_path()))
+                    {
                         continue;
                     }
                     file_loads.push(id);
@@ -305,13 +309,13 @@ impl Workspace {
                 }
             };
             self.next_tab_id += 1;
-            self.tabs.push(restored);
+            self.add_tab(restored, cx);
         }
         // Read off the UI thread; one that's gone by now closes again.
         for id in file_loads {
             self.load_file(id, window, cx);
         }
-        self.sync_watches();
+        self.sync_watches(cx);
         self.session_ready = true;
         let active = saved
             .as_ref()
@@ -320,7 +324,7 @@ impl Workspace {
             .or((!self.tabs.is_empty()).then_some(0));
         // A file being worked on stays in front.
         let n_restored = self.tabs.len();
-        let kept_active = kept.iter().position(|t| Some(t.id) == was_active);
+        let kept_active = kept.iter().position(|t| Some(t.read(cx).id) == was_active);
         self.tabs.extend(kept);
         let active = kept_active.map(|i| n_restored + i).or(active);
         self.last_saved = saved;
@@ -335,8 +339,8 @@ impl Workspace {
         if self.conn.is_none() {
             return;
         }
-        let Some(tab) = self
-            .active_tab_mut()
+        let Some(mut tab) = self
+            .active_tab_mut(cx)
             .filter(|t| t.browse().is_some_and(|b| b.needs_load))
         else {
             return;
@@ -345,6 +349,7 @@ impl Workspace {
             b.needs_load = false;
         }
         let id = tab.id;
+        drop(tab);
         self.apply_where(id, cx);
     }
 }
@@ -375,16 +380,16 @@ mod tests {
         ws.session_ready = true;
         ws.open_query_tab(window, cx);
         ws.open_query_tab(window, cx);
-        let first = ws.tabs[0].id;
+        let first = ws.tabs[0].read(cx).id;
         ws.close_tab(first, cx);
-        ws.active_tab()
+        ws.active_tab(cx)
             .unwrap()
             .editor()
             .unwrap()
             .clone()
             .update(cx, |i, cx| i.set_value("select 42", window, cx));
         ws.open_table_tab("public".into(), "users".into(), window, cx);
-        let tab = ws.active_tab().unwrap();
+        let tab = ws.active_tab(cx).unwrap();
         let (filter, order) = (
             tab.browse().unwrap().where_input.clone(),
             tab.browse().unwrap().order_input.clone(),
@@ -419,18 +424,18 @@ mod tests {
                 ws.restore_session(window, cx);
                 assert_eq!(ws.snapshot_session(cx), before);
                 assert_eq!(ws.active, Some(1));
-                assert_eq!(ws.tabs[0].title, "Query 2");
+                assert_eq!(ws.tabs[0].read(cx).title, "Query 2");
                 // Nothing was queried: the Table tab waits to be shown, the
                 // Query tab for Run.
-                assert!(ws.tabs[1].browse().unwrap().needs_load);
-                assert!(ws.tabs.iter().all(|t| t.last_sql.is_none()));
+                assert!(ws.tabs[1].read(cx).browse().unwrap().needs_load);
+                assert!(ws.all_tabs(cx).all(|t| t.last_sql.is_none()));
                 assert_eq!(
-                    ws.table_query(ws.tabs[1].id, cx),
+                    ws.table_query(ws.tabs[1].read(cx).id, cx),
                     "SELECT * FROM \"public\".\"users\" WHERE id > 5 ORDER BY \"name\" DESC LIMIT 100"
                 );
                 // A new tab doesn't reuse the restored tab's number.
                 ws.open_query_tab(window, cx);
-                assert_eq!(ws.active_tab().unwrap().title, "Query 3");
+                assert_eq!(ws.active_tab(cx).unwrap().title, "Query 3");
             })
             .unwrap();
     }
@@ -493,7 +498,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let text = |ws: &Workspace, cx: &App| {
-                    ws.active_tab()
+                    ws.active_tab(cx)
                         .unwrap()
                         .editor()
                         .unwrap()

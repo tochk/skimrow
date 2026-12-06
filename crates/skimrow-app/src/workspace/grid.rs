@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    input::Input,
+    input::{Input, InputState},
     menu::{PopupMenu, PopupMenuItem},
     table::{Column, TableDelegate, TableState},
     Icon, Sizable as _,
@@ -79,15 +79,20 @@ impl Render for ResizeCol {
 
 // ---- results table delegate ---------------------------------------------
 
-/// Renders the results grid and bridges interactions (cell edit, sort) back to
-/// the `Workspace`, which owns all editing state.
+/// Renders a tab's results grid from the tab itself (never the `Workspace`),
+/// and hands interactions (cell edit, sort, selection) to the workspace.
 pub(crate) struct ResultDelegate {
     columns: Vec<Column>,
     /// The tab's rows as last handed over (a cheap copy: see `staged.rs`).
     rows: GridRows,
+    /// Where clicks, edits and the row menu go.
     ws: WeakEntity<Workspace>,
-    /// The tab this grid belongs to; render reads that tab's editing state.
+    /// The tab this grid draws (its cursor, selection, marks, sort), and its
+    /// id for the workspace's callbacks. Weak: the grid lives inside the tab.
+    tab: WeakEntity<Tab>,
     tab_id: u64,
+    /// The workspace's one inline cell editor, drawn in the cell being edited.
+    cell_input: Option<Entity<InputState>>,
     /// Where inside the resize handle the current drag was grabbed (column +
     /// offset from the column's right edge), so the column doesn't jump by the
     /// grab offset on the first mouse move.
@@ -100,9 +105,18 @@ impl ResultDelegate {
             columns: Vec::new(),
             rows: GridRows::default(),
             ws,
+            tab: WeakEntity::new_invalid(),
             tab_id,
+            cell_input: None,
             resize_grab: None,
         }
+    }
+
+    /// The tab this grid draws, once it is an entity (`Workspace::add_tab`),
+    /// and the workspace's inline cell editor.
+    pub(crate) fn attach(&mut self, tab: WeakEntity<Tab>, cell_input: Entity<InputState>) {
+        self.tab = tab;
+        self.cell_input = Some(cell_input);
     }
 
     /// A new result: its columns and rows.
@@ -277,11 +291,9 @@ impl TableDelegate for ResultDelegate {
     ) -> gpui::Stateful<gpui::Div> {
         let tab_id = self.tab_id;
         // The cursor's row is the widget's own selected row: it paints that one.
-        let selected = self.ws.upgrade().is_some_and(|ws| {
-            ws.read(cx).tab(tab_id).is_some_and(|t| {
-                super::edit::in_multi_selection(t, row_ix)
-                    && t.cursor.is_none_or(|(r, _)| r != row_ix)
-            })
+        let selected = self.tab.upgrade().is_some_and(|tab| {
+            let t = tab.read(cx);
+            super::edit::in_multi_selection(t, row_ix) && t.cursor.is_none_or(|(r, _)| r != row_ix)
         });
         let weak = self.ws.clone();
         div()
@@ -321,14 +333,12 @@ impl TableDelegate for ResultDelegate {
         let tab_id = self.tab_id;
         let data_ix = col_ix.wrapping_sub(1);
         let arrow = self
-            .ws
+            .tab
             .upgrade()
-            .and_then(
-                |w| match w.read(cx).tab(tab_id).and_then(|t| t.sort_state) {
-                    Some((ci, desc)) if ci == data_ix => Some(if desc { " ▼" } else { " ▲" }),
-                    _ => None,
-                },
-            )
+            .and_then(|t| match t.read(cx).sort_state {
+                Some((ci, desc)) if ci == data_ix => Some(if desc { " ▼" } else { " ▲" }),
+                _ => None,
+            })
             .unwrap_or("");
         let weak = self.ws.clone();
         div()
@@ -365,14 +375,14 @@ impl TableDelegate for ResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let tab_id = self.tab_id;
-        let Some(ws) = self.ws.upgrade() else {
+        let Some(tab) = self.tab.upgrade() else {
             return menu;
         };
         let can_paste = cx.read_from_clipboard().is_some_and(|c| c.text().is_some());
-        let ws = ws.read(cx);
-        let Some(tab) = ws.tab(tab_id).filter(|t| row_ix < t.edits.rows.len()) else {
+        let tab = tab.read(cx);
+        if row_ix >= tab.edits.rows.len() {
             return menu;
-        };
+        }
         let cursor_col = tab.cursor.filter(|(r, _)| *r == row_ix).map(|(_, c)| c);
         let col = match tab.menu_cell {
             Some((r, Some(c))) if r == row_ix => c,
@@ -452,12 +462,12 @@ impl TableDelegate for ResultDelegate {
         // it selects the row like any other cell.
         if col_ix == ROWNUM_COL {
             let weak = self.ws.clone();
-            let (first, tint) = weak
+            let (first, tint) = self
+                .tab
                 .upgrade()
-                .and_then(|ws| {
-                    ws.read(cx)
-                        .tab(tab_id)
-                        .map(|t| (t.first_row, row_tint(t, row_ix)))
+                .map(|t| {
+                    let t = t.read(cx);
+                    (t.first_row, row_tint(t, row_ix))
                 })
                 .unwrap_or((0, None));
             return div()
@@ -486,13 +496,10 @@ impl TableDelegate for ResultDelegate {
         let col_ix = col_ix - 1;
         let cell = self.rows.cell(row_ix, col_ix);
 
-        let Some(ws_entity) = self.ws.upgrade() else {
+        let Some(tab_entity) = self.tab.upgrade() else {
             return td_text(cell, c).into_any_element();
         };
-        let ws = ws_entity.read(cx);
-        let Some(tab) = ws.tab(tab_id) else {
-            return td_text(cell, c).into_any_element();
-        };
+        let tab = tab_entity.read(cx);
         let editing = tab.editing == Some((row_ix, col_ix));
         let editable = tab.edit_cols.get(col_ix).is_some_and(|o| o.is_some());
         let edited = tab.edits.rows.is_changed(row_ix, col_ix);
@@ -507,7 +514,7 @@ impl TableDelegate for ResultDelegate {
                 .and_then(|c| c.as_deref())
                 .zip(tab.edit_target.as_ref())
                 .is_some_and(|(name, target)| target.has_default(name));
-        let cell_input = ws.cell_input.clone();
+        let cell_input = self.cell_input.clone();
         // The keyboard cursor: an outline, and only while the grid itself holds
         // focus (the row highlight is what stays when focus moves elsewhere).
         let cursor = (tab.cursor == Some((row_ix, col_ix)) && tab.grid_focus.is_focused(window))
@@ -540,12 +547,12 @@ impl TableDelegate for ResultDelegate {
                 .bg(c.active)
                 .text_sm()
                 .child(sep_line(c))
-                .child(
-                    Input::new(&cell_input)
+                .children(cell_input.as_ref().map(|input| {
+                    Input::new(input)
                         .appearance(false)
                         .small()
-                        .suffix(expand_button(self.ws.clone(), tab_id)),
-                )
+                        .suffix(expand_button(self.ws.clone(), tab_id))
+                }))
                 .into_any_element();
         }
 
@@ -688,13 +695,13 @@ fn right_click_cursor(
     let ws = ws.clone();
     move |_, _, app| {
         ws.update(app, |w, cx| {
-            let Some(tab) = w.tab_mut(tab_id) else {
-                return;
-            };
-            tab.menu_cell = Some((row, col));
             // Inside a selection of several rows the menu acts on all of them:
             // moving the cursor would shrink it to one.
-            if super::edit::in_multi_selection(tab, row) {
+            let multi = w.with_tab(tab_id, cx, |tab| {
+                tab.menu_cell = Some((row, col));
+                super::edit::in_multi_selection(tab, row)
+            });
+            if multi != Some(false) {
                 return;
             }
             match col {
@@ -869,9 +876,9 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 3, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cell_value(id, 1, 1, CellValue::Text("x".into()), cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 let grid = tab.table.read(cx).delegate().rows.clone();
                 assert!(grid.shares_loaded(&tab.edits.rows));
                 assert_eq!(grid.cell(1, 1), Some(&CellValue::Text("x".into())));
@@ -892,7 +899,7 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                let table = ws.tab(id).unwrap().table.clone();
+                let table = ws.tab(id, cx).unwrap().table.clone();
                 let headers = vec!["id".to_string(), "name".to_string()];
                 table.update(cx, |ts, _cx| {
                     let d = ts.delegate_mut();

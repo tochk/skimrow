@@ -177,7 +177,7 @@ impl FileTree {
             TreeEvent::Collapsed(id) => {
                 if let Some(FileMeta::Dir(dir)) = this.files.meta.get(id).cloned() {
                     this.files.expanded.remove(&dir);
-                    this.sync_watches();
+                    this.sync_watches(cx);
                 }
             }
         })
@@ -564,7 +564,7 @@ impl Workspace {
 
     /// File → Save File / the palette: save the active File tab.
     pub(super) fn save_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_tab() {
+        match self.active_tab(cx) {
             Some(tab) if tab.doc().is_some() => {
                 let id = tab.id;
                 self.save_file(id, window, cx)
@@ -604,7 +604,7 @@ impl Workspace {
         self.sync_file_tree(cx);
         // The file being worked on, found in the new tree.
         if let Some(path) = self
-            .active_tab()
+            .active_tab(cx)
             .and_then(|t| t.file_path())
             .map(Path::to_path_buf)
         {
@@ -682,7 +682,7 @@ impl Workspace {
             }
             _ => self.files.sel.clone(),
         };
-        self.sync_watches();
+        self.sync_watches(cx);
         let mut sel_ix = sel_id.and_then(|id| tree::flat_index_of(&self.files.items, &id));
         if self.files.select_first && !self.files.items.is_empty() {
             self.files.select_first = false;
@@ -847,28 +847,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.file_path() == Some(path.as_path()))
-        {
+        let found = self
+            .all_tabs(cx)
+            .position(|t| t.file_path() == Some(path.as_path()));
+        if let Some(idx) = found {
             self.activate_tab(idx, window, cx);
-            return self.tabs.get(idx).map(|t| t.id);
+            return self.tabs.get(idx).map(|t| t.read(cx).id);
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = Tab::file(id, path, self.lsp_slot.clone(), window, cx);
-        self.tabs.push(tab);
+        self.add_tab(tab, cx);
         self.activate_tab(self.tabs.len() - 1, window, cx);
         self.load_file(id, window, cx);
-        self.sync_watches();
+        self.sync_watches(cx);
         Some(id)
     }
 
     /// Read a File tab's text off the UI thread into its editor.
     pub(super) fn load_file(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .and_then(|t| t.file_path())
             .map(Path::to_path_buf)
         else {
@@ -893,7 +892,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             return;
         };
         match read {
@@ -903,14 +902,16 @@ impl Workspace {
                 };
                 editor.update(cx, |e, cx| e.set_value(file.text.clone(), window, cx));
                 let mut run = false;
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
-                    doc.saved = Some(file.text);
-                    doc.crlf = file.crlf;
-                    doc.bom = file.bom;
-                    doc.stat = file.stat;
-                    doc.dirty = false;
-                    run = std::mem::take(&mut doc.run_on_load);
-                }
+                self.with_tab(tab_id, cx, |t| {
+                    if let Some(doc) = t.doc_mut() {
+                        doc.saved = Some(file.text);
+                        doc.crlf = file.crlf;
+                        doc.bom = file.bom;
+                        doc.stat = file.stat;
+                        doc.dirty = false;
+                        run = std::mem::take(&mut doc.run_on_load);
+                    }
+                });
                 if run {
                     self.run_file(tab_id, cx);
                 }
@@ -926,7 +927,7 @@ impl Workspace {
 
     /// A File tab's editor changed: does it still match the disk?
     pub(super) fn file_changed(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             return;
         };
         let Some(saved) = tab.doc().and_then(|d| d.saved.as_deref()) else {
@@ -935,11 +936,15 @@ impl Workspace {
         let dirty = tab
             .editor()
             .is_some_and(|e| e.read(cx).value().as_ref() != saved);
-        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
-            if doc.dirty != dirty {
+        let flipped = self.with_tab(tab_id, cx, |t| match t.doc_mut() {
+            Some(doc) if doc.dirty != dirty => {
                 doc.dirty = dirty;
-                cx.notify();
+                true
             }
+            _ => false,
+        });
+        if flipped == Some(true) {
+            cx.notify();
         }
     }
 
@@ -948,7 +953,7 @@ impl Workspace {
         if self.refuse_if_running(tab_id, cx) {
             return;
         }
-        let Some(tab) = self.tab(tab_id).filter(|t| t.runs_sql()) else {
+        let Some(tab) = self.tab(tab_id, cx).filter(|t| t.runs_sql()) else {
             return;
         };
         let Some(full) = tab.editor().map(|e| e.read(cx).value().to_string()) else {
@@ -961,9 +966,11 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(pane) = self.tab_mut(tab_id).and_then(|t| t.pane_mut()) {
-            pane.last_run = Some((stmt.clone(), range.start));
-        }
+        self.with_tab(tab_id, cx, |t| {
+            if let Some(pane) = t.pane_mut() {
+                pane.last_run = Some((stmt.clone(), range.start));
+            }
+        });
         self.run_new_query(tab_id, stmt, cx);
     }
 
@@ -978,13 +985,17 @@ impl Workspace {
             return;
         };
         let loaded = self
-            .tab(id)
+            .tab(id, cx)
             .and_then(|t| t.doc())
             .is_some_and(|d| d.saved.is_some());
         if loaded {
             self.run_file(id, cx);
-        } else if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
-            doc.run_on_load = true;
+        } else {
+            self.with_tab(id, cx, |t| {
+                if let Some(doc) = t.doc_mut() {
+                    doc.run_on_load = true;
+                }
+            });
         }
     }
 
@@ -999,7 +1010,9 @@ impl Workspace {
     ) {
         let mut writes = Vec::new();
         for id in ids {
-            let Some(tab) = self.tab(id) else { continue };
+            let Some(tab) = self.tab(id, cx) else {
+                continue;
+            };
             let Some(path) = tab.file_path().map(Path::to_path_buf) else {
                 continue;
             };
@@ -1011,9 +1024,11 @@ impl Workspace {
                 continue;
             };
             let bytes = encode_text(&text, doc.crlf, doc.bom);
-            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
-                doc.saving = true;
-            }
+            self.with_tab(id, cx, |t| {
+                if let Some(doc) = t.doc_mut() {
+                    doc.saving = true;
+                }
+            });
             writes.push((id, path, text, bytes));
         }
         if writes.is_empty() {
@@ -1061,21 +1076,23 @@ impl Workspace {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             let current = self
-                .tab(id)
+                .tab(id, cx)
                 .and_then(|t| t.editor())
                 .map(|e| e.read(cx).value().to_string());
-            if let Some(doc) = self.tab_mut(id).and_then(|t| t.doc_mut()) {
-                doc.saving = false;
-                if let Ok(stat) = &res {
-                    // Typed on while it was written: still changed.
-                    doc.dirty = current.as_deref() != Some(text.as_str());
-                    doc.saved = Some(text);
-                    doc.stat = *stat;
-                    // Ours is what's on disk now.
-                    doc.disk_changed = false;
-                    doc.missing = false;
+            self.with_tab(id, cx, |t| {
+                if let Some(doc) = t.doc_mut() {
+                    doc.saving = false;
+                    if let Ok(stat) = &res {
+                        // Typed on while it was written: still changed.
+                        doc.dirty = current.as_deref() != Some(text.as_str());
+                        doc.saved = Some(text);
+                        doc.stat = *stat;
+                        // Ours is what's on disk now.
+                        doc.disk_changed = false;
+                        doc.missing = false;
+                    }
                 }
-            }
+            });
             match res {
                 Ok(_) => saved.push(name),
                 Err(e) => failed.push(format!("{name}: {e}")),
@@ -1153,12 +1170,12 @@ impl Workspace {
             }
         })
         .detach();
-        self.sync_watches();
+        self.sync_watches(cx);
     }
 
     /// Watch what needs watching now: the directories the tree shows and
     /// those of the open files.
-    pub(super) fn sync_watches(&mut self) {
+    pub(super) fn sync_watches(&mut self, cx: &App) {
         if self.files.watch.is_none() {
             return;
         }
@@ -1169,8 +1186,7 @@ impl Workspace {
             None => HashSet::new(),
         };
         want.extend(
-            self.tabs
-                .iter()
+            self.all_tabs(cx)
                 .filter_map(|t| t.file_path()?.parent())
                 .map(Path::to_path_buf),
         );
@@ -1206,8 +1222,7 @@ impl Workspace {
             }
         }
         let ids: Vec<u64> = self
-            .tabs
-            .iter()
+            .all_tabs(cx)
             .filter(|t| t.file_path().is_some_and(|p| paths.contains(p)))
             .map(|t| t.id)
             .collect();
@@ -1222,8 +1237,7 @@ impl Workspace {
             self.refresh_files(cx);
         }
         let ids = self
-            .tabs
-            .iter()
+            .all_tabs(cx)
             .filter(|t| t.doc().is_some())
             .map(|t| t.id)
             .collect();
@@ -1242,7 +1256,7 @@ impl Workspace {
         let checks: Vec<(u64, PathBuf, Option<tab::FileStat>)> = ids
             .into_iter()
             .filter_map(|id| {
-                let tab = self.tab(id)?;
+                let tab = self.tab(id, cx)?;
                 // Still being read, or written: that will settle it.
                 let doc = tab.doc().filter(|d| d.saved.is_some() && !d.saving)?;
                 Some((id, tab.file_path()?.to_path_buf(), doc.stat))
@@ -1287,7 +1301,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             return;
         };
         let Some(doc) = tab.doc().filter(|d| d.saved.is_some() && !d.saving) else {
@@ -1300,44 +1314,51 @@ impl Workspace {
         let same = |file: &FileText| doc.saved.as_deref() == Some(file.text.as_str());
         match file {
             Ok(file) if same(&file) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
-                    doc.stat = file.stat;
-                    doc.missing = false;
-                    doc.disk_changed = false;
-                }
+                self.with_tab(tab_id, cx, |t| {
+                    if let Some(doc) = t.doc_mut() {
+                        doc.stat = file.stat;
+                        doc.missing = false;
+                        doc.disk_changed = false;
+                    }
+                });
             }
             Ok(file) if !dirty => {
                 editor.update(cx, |e, cx| e.set_value(file.text.clone(), window, cx));
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
-                    doc.saved = Some(file.text);
-                    doc.crlf = file.crlf;
-                    doc.bom = file.bom;
-                    doc.stat = file.stat;
-                    doc.missing = false;
-                    doc.disk_changed = false;
-                }
+                self.with_tab(tab_id, cx, |t| {
+                    if let Some(doc) = t.doc_mut() {
+                        doc.saved = Some(file.text);
+                        doc.crlf = file.crlf;
+                        doc.bom = file.bom;
+                        doc.stat = file.stat;
+                        doc.missing = false;
+                        doc.disk_changed = false;
+                    }
+                });
                 self.status = format!("{name} changed on disk: reloaded");
             }
             Ok(file) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
+                let news = self.with_tab(tab_id, cx, |t| {
+                    let doc = t.doc_mut()?;
                     doc.stat = file.stat;
                     doc.missing = false;
-                    if !doc.disk_changed {
-                        doc.disk_changed = true;
-                        self.status =
-                            format!("{name} changed on disk; your unsaved edits are kept");
-                    }
+                    Some(!std::mem::replace(&mut doc.disk_changed, true))
+                });
+                if news.flatten() == Some(true) {
+                    self.status = format!("{name} changed on disk; your unsaved edits are kept");
                 }
             }
             Err(ReadError::Missing) => {
-                if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
+                let news = self.with_tab(tab_id, cx, |t| {
+                    let doc = t.doc_mut()?;
                     // Nothing to reload from any more.
                     doc.disk_changed = false;
-                    if !doc.missing {
-                        doc.missing = true;
-                        doc.stat = None;
-                        self.status = format!("{name} was deleted on disk; Save writes it again");
-                    }
+                    let news = !doc.missing;
+                    doc.missing = true;
+                    doc.stat = None;
+                    Some(news)
+                });
+                if news.flatten() == Some(true) {
+                    self.status = format!("{name} was deleted on disk; Save writes it again");
                 }
             }
             // Unreadable for now (too big, not text, locked): keep what we have.
@@ -1351,18 +1372,19 @@ impl Workspace {
     /// The "Changed on disk" badge's Reload: the disk's version replaces the
     /// tab's text, unsaved edits and all.
     pub(super) fn reload_file(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(doc) = self.tab_mut(tab_id).and_then(|t| t.doc_mut()) {
-            doc.dirty = false;
-        }
+        self.with_tab(tab_id, cx, |t| {
+            if let Some(doc) = t.doc_mut() {
+                doc.dirty = false;
+            }
+        });
         self.check_files(vec![tab_id], true, window, cx);
     }
 
     // ---- unsaved changes ---------------------------------------------------
 
     /// Those of `ids` that are File tabs with unsaved changes.
-    pub(super) fn dirty_files(&self, ids: &[u64]) -> Vec<u64> {
-        self.tabs
-            .iter()
+    pub(super) fn dirty_files(&self, ids: &[u64], cx: &App) -> Vec<u64> {
+        self.all_tabs(cx)
             .filter(|t| ids.contains(&t.id) && t.file_dirty())
             .map(|t| t.id)
             .collect()
@@ -1377,7 +1399,7 @@ impl Workspace {
         then: AfterUnsaved,
         cx: &mut Context<Self>,
     ) -> bool {
-        let tabs = self.dirty_files(ids);
+        let tabs = self.dirty_files(ids, cx);
         if tabs.is_empty() {
             return false;
         }
@@ -1423,7 +1445,7 @@ impl Workspace {
     /// The window is closing (its × or the OS's): true = go ahead; false =
     /// the unsaved-changes question is up, and closes it once answered.
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) -> bool {
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         !self.ask_unsaved(&all, AfterUnsaved::CloseWindow, cx)
     }
 
@@ -1441,7 +1463,7 @@ impl Workspace {
     /// does — ask about unsaved files, keep the window's state — then end the
     /// app (on macOS it would otherwise run on without a window).
     pub(super) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         if !self.ask_unsaved(&all, AfterUnsaved::Quit, cx) {
             self.quit_now(window, cx);
         }
@@ -1702,7 +1724,7 @@ mod tests {
     ) {
         window
             .update(cx, |ws, window, cx| {
-                let editor = ws.tab(id).unwrap().editor().unwrap().clone();
+                let editor = ws.tab(id, cx).unwrap().editor().unwrap().clone();
                 editor.update(cx, |e, cx| e.replace_all(text, window, cx));
             })
             .unwrap();
@@ -1710,7 +1732,7 @@ mod tests {
 
     fn dirty(cx: &mut TestAppContext, window: gpui::WindowHandle<Workspace>, id: u64) -> bool {
         window
-            .update(cx, |ws, _, _| ws.tab(id).unwrap().file_dirty())
+            .update(cx, |ws, _, cx| ws.tab(id, cx).unwrap().file_dirty())
             .unwrap()
     }
 
@@ -1721,7 +1743,7 @@ mod tests {
         let path = root.join("q.sql");
         window
             .update(cx, |ws, window, cx| {
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.title, "q.sql");
                 assert!(tab.runs_sql());
                 assert_eq!(
@@ -1757,13 +1779,13 @@ mod tests {
         type_text(cx, window, id, "b");
         window
             .update(cx, |ws, window, cx| {
-                assert!(!ws.tab(id).unwrap().runs_sql());
+                assert!(!ws.tab(id, cx).unwrap().runs_sql());
                 ws.close_tab(id, cx);
                 // Still open, the question is up.
-                assert!(ws.tab(id).is_some());
+                assert!(ws.tab(id, cx).is_some());
                 assert!(ws.is_modal(Modal::ConfirmUnsaved));
                 ws.unsaved_discard(window, cx);
-                assert!(ws.tab(id).is_none());
+                assert!(ws.tab(id, cx).is_none());
                 assert!(!ws.modal_open());
             })
             .unwrap();
@@ -1846,9 +1868,9 @@ mod tests {
         let vcx = VisualTestContext::from_window(window.into(), cx);
         vcx.run_until_parked();
         window
-            .update(cx, |ws, _, _| {
+            .update(cx, |ws, _, cx| {
                 assert!(ws.unsaved.is_none());
-                assert!(ws.tab(id).is_some_and(|t| t.file_dirty()));
+                assert!(ws.tab(id, cx).is_some_and(|t| t.file_dirty()));
                 assert_eq!(ws.conn_key.as_deref(), Some(session::ENV_CONN_KEY));
             })
             .unwrap();
@@ -1894,15 +1916,21 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, _, cx| {
-                let titles: Vec<_> = ws.tabs.iter().map(|t| t.title.as_str()).collect();
+                let titles: Vec<_> = ws.all_tabs(cx).map(|t| t.title.as_str()).collect();
                 assert_eq!(titles, ["a.sql", "b.sql"]);
                 assert_eq!(
-                    ws.tabs[0].editor().unwrap().read(cx).value().as_ref(),
+                    ws.tabs[0]
+                        .read(cx)
+                        .editor()
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .as_ref(),
                     "select 'a';"
                 );
-                assert!(!ws.tabs[0].file_dirty());
-                assert!(ws.tabs[1].file_dirty());
-                assert_eq!(ws.active_id(), Some(b));
+                assert!(!ws.tabs[0].read(cx).file_dirty());
+                assert!(ws.tabs[1].read(cx).file_dirty());
+                assert_eq!(ws.active_id(cx), Some(b));
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -1925,13 +1953,13 @@ mod tests {
                 // The tree keys act on the tree that shows.
                 ws.tree_move(TreeMove::First, cx);
                 ws.open_selected_tree_node(window, cx);
-                assert_eq!(ws.active_tab().unwrap().title, "only.sql");
+                assert_eq!(ws.active_tab(cx).unwrap().title, "only.sql");
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, _, cx| {
-                let tab = ws.active_tab().unwrap();
+                let tab = ws.active_tab(cx).unwrap();
                 assert_eq!(tab.editor().unwrap().read(cx).value().as_ref(), "select 1;");
                 // Its row is the selected one.
                 assert_eq!(ws.files.sel, Some(path_id(&root.join("only.sql"))));
@@ -1952,7 +1980,7 @@ mod tests {
     fn text(cx: &mut TestAppContext, window: gpui::WindowHandle<Workspace>, id: u64) -> String {
         window
             .update(cx, |ws, _, cx| {
-                ws.tab(id)
+                ws.tab(id, cx)
                     .unwrap()
                     .editor()
                     .unwrap()
@@ -1969,8 +1997,8 @@ mod tests {
         id: u64,
     ) -> (bool, bool, bool) {
         window
-            .update(cx, |ws, _, _| {
-                let doc = ws.tab(id).unwrap().doc().unwrap();
+            .update(cx, |ws, _, cx| {
+                let doc = ws.tab(id, cx).unwrap().doc().unwrap();
                 (doc.dirty, doc.disk_changed, doc.missing)
             })
             .unwrap()
@@ -2027,7 +2055,7 @@ mod tests {
         assert_eq!(doc_flags(cx, window, id), (false, false, true));
         window
             .update(cx, |ws, window, cx| {
-                assert!(ws.tab(id).unwrap().file_needs_save());
+                assert!(ws.tab(id, cx).unwrap().file_needs_save());
                 ws.apply_active(window, cx)
             })
             .unwrap();

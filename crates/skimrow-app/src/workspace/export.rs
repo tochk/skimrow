@@ -124,7 +124,7 @@ impl Workspace {
         // Build the bytes + default name while borrowing the tab, then drop the
         // borrow before touching `self.status` / spawning.
         let prepared = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| !t.headers.is_empty())
             .map(|tab| {
                 let data = match fmt {
@@ -180,7 +180,7 @@ impl Workspace {
     /// Copy the active tab's result to the clipboard as TSV (spreadsheet paste).
     pub(super) fn copy_active_tsv(&mut self, cx: &mut Context<Self>) {
         let payload = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| !t.headers.is_empty())
             .map(|t| {
                 let rows = t.edits.rows.to_vec();
@@ -212,10 +212,11 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "total", "name"], 1, cx);
-                editable_tab(ws, id, vec!["id", "total", "name"]);
-                let tab = ws.tab_mut(id).unwrap();
-                tab.edit_target.as_mut().unwrap().generated = vec!["total".into()];
-                let tab = ws.tab(id).unwrap();
+                editable_tab(ws, id, vec!["id", "total", "name"], cx);
+                ws.with_tab(id, cx, |tab| {
+                    tab.edit_target.as_mut().unwrap().generated = vec!["total".into()]
+                });
+                let tab = ws.tab(id, cx).unwrap();
                 let keep = sql_export_columns(tab);
                 assert_eq!(keep, [0, 2]);
                 let (headers, rows) = pick_columns(tab, &keep);

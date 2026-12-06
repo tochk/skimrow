@@ -368,7 +368,7 @@ impl Workspace {
         key: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         let then = files::AfterUnsaved::Connect {
             cfg: Box::new(cfg.clone()),
             key: key.clone(),
@@ -397,7 +397,7 @@ impl Workspace {
             self.db.disconnect(old);
         }
         self.tree.reset(cx);
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         self.cfg = Some(cfg.clone());
         if self.is_modal(Modal::Connections) {
@@ -414,7 +414,7 @@ impl Workspace {
         if self.conn.is_none() && self.connecting.is_none() {
             return;
         }
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         if !self.ask_unsaved(&all, files::AfterUnsaved::Disconnect, cx) {
             self.disconnect_now(cx);
         }
@@ -438,7 +438,7 @@ impl Workspace {
         *self.lsp_slot.borrow_mut() = None;
         self.lsp_gen += 1;
         self.tree.reset(cx);
-        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let all: Vec<u64> = self.all_tabs(cx).map(|t| t.id).collect();
         self.remove_tabs(&all, cx);
         self.status = match &self.cfg {
             Some(cfg) => format!("Disconnected from {}", cfg.name),

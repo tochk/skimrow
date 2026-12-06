@@ -195,7 +195,7 @@ impl Workspace {
         if press.clicks >= 2 && !press.shift && !press.ctrl {
             return;
         }
-        let col = col.unwrap_or_else(|| self.cursor_col(tab_id));
+        let col = col.unwrap_or_else(|| self.cursor_col(tab_id, cx));
         let how = match (press.shift, press.ctrl) {
             (false, false) => Select::Only,
             (true, false) => Select::Extend,
@@ -203,7 +203,10 @@ impl Workspace {
             (false, true) => Select::Toggle,
         };
         self.place_cursor(tab_id, row, col, how, cx);
-        if self.tab(tab_id).is_some_and(|t| edit::row_selected(t, row)) {
+        if self
+            .tab(tab_id, cx)
+            .is_some_and(|t| edit::row_selected(t, row))
+        {
             self.row_drag = Some(RowDrag {
                 tab_id,
                 col,
@@ -222,7 +225,7 @@ impl Workspace {
         };
         drag.edge = 0.0;
         let (col, add) = (drag.col, drag.add);
-        let Some(tab) = self.tab(tab_id).filter(|t| !t.edits.rows.is_empty()) else {
+        let Some(tab) = self.tab(tab_id, cx).filter(|t| !t.edits.rows.is_empty()) else {
             return;
         };
         let row = row.min(tab.edits.rows.len() - 1);
@@ -243,7 +246,7 @@ impl Workspace {
         let Some(tab_id) = self.row_drag.as_ref().map(|d| d.tab_id) else {
             return;
         };
-        let Some(body) = self.tab(tab_id).map(|t| {
+        let Some(body) = self.tab(tab_id, cx).map(|t| {
             t.table
                 .read(cx)
                 .vertical_scroll_handle
@@ -301,7 +304,7 @@ impl Workspace {
             return false;
         };
         let (tab_id, col, add, edge) = (drag.tab_id, drag.col, drag.add, drag.edge);
-        let Some(tab) = self.tab(tab_id) else {
+        let Some(tab) = self.tab(tab_id, cx) else {
             self.row_drag = None;
             return false;
         };
@@ -457,7 +460,7 @@ mod tests {
                 ws.grid_press(id, 1, Some(1), press(), cx);
                 assert!(ws.row_dragging());
                 ws.row_drag_over(id, 3, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![1, 2, 3]);
                 assert_eq!(
                     tab.cursor,
@@ -466,10 +469,10 @@ mod tests {
                 );
                 // Back up past the press: the range turns around it.
                 ws.row_drag_over(id, 0, cx);
-                assert_eq!(selected_rows(ws.tab(id).unwrap()), vec![0, 1]);
+                assert_eq!(selected_rows(ws.tab(id, cx).unwrap()), vec![0, 1]);
                 // The empty space under the last row = the last row.
                 ws.row_drag_over(id, 99, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(
                     selected_rows(tab),
                     (1..tab.edits.rows.len()).collect::<Vec<_>>()
@@ -478,7 +481,7 @@ mod tests {
                 assert!(!ws.row_dragging());
                 // No drag: moving over rows changes nothing.
                 ws.row_drag_over(id, 2, cx);
-                assert_eq!(ws.tab(id).unwrap().cursor.map(|c| c.0), Some(5));
+                assert_eq!(ws.tab(id, cx).unwrap().cursor.map(|c| c.0), Some(5));
             })
             .unwrap();
     }
@@ -501,11 +504,11 @@ mod tests {
                 ws.grid_press(id, 0, Some(0), press(), cx);
                 ws.grid_press(id, 2, Some(0), ctrl, cx);
                 ws.grid_press(id, 4, Some(0), ctrl, cx);
-                assert_eq!(selected_rows(ws.tab(id).unwrap()), vec![0, 2, 4]);
+                assert_eq!(selected_rows(ws.tab(id, cx).unwrap()), vec![0, 2, 4]);
                 // Ctrl on a selected row: out, the widget's highlight off it,
                 // and no drag from there.
                 ws.grid_press(id, 2, Some(0), ctrl, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![0, 4]);
                 assert_eq!(tab.cursor, Some((2, 0)));
                 assert_eq!(tab.table.read(cx).selected_row(), None);
@@ -513,17 +516,17 @@ mod tests {
                 // A Ctrl+drag from a row put in adds the rows it passes.
                 ws.grid_press(id, 1, Some(0), ctrl, cx);
                 ws.row_drag_over(id, 3, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![0, 1, 2, 3, 4]);
                 assert_eq!(tab.table.read(cx).selected_row(), Some(3));
                 ws.end_row_drag(cx);
                 // Shift+press: the range from the anchor, nothing else.
                 ws.grid_press(id, 5, Some(0), shift, cx);
-                assert_eq!(selected_rows(ws.tab(id).unwrap()), vec![1, 2, 3, 4, 5]);
+                assert_eq!(selected_rows(ws.tab(id, cx).unwrap()), vec![1, 2, 3, 4, 5]);
                 // The gutter (no column) keeps the cursor's column.
                 ws.set_cursor(id, 0, 1, cx);
                 ws.grid_press(id, 3, None, press(), cx);
-                assert_eq!(ws.tab(id).unwrap().cursor, Some((3, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((3, 1)));
                 // The second press of a double click leaves things alone.
                 ws.grid_press(
                     id,
@@ -535,7 +538,7 @@ mod tests {
                     },
                     cx,
                 );
-                assert_eq!(ws.tab(id).unwrap().cursor, Some((3, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((3, 1)));
                 assert!(!ws.row_dragging());
             })
             .unwrap();
@@ -548,7 +551,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 6, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 let ctrl = Press {
                     ctrl: true,
                     ..press()
@@ -557,7 +560,7 @@ mod tests {
                 ws.grid_press(id, 2, Some(1), ctrl, cx);
                 ws.grid_press(id, 4, Some(1), ctrl, cx);
                 ws.end_row_drag(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(edit::remove_rows_label(tab), "Remove 3 rows");
                 assert_eq!(edit::duplicate_label(tab), "Duplicate 3 rows");
                 // Right press on one of them: the selection stays for the menu.
@@ -565,13 +568,13 @@ mod tests {
                 assert!(!edit::in_multi_selection(tab, 3));
 
                 ws.delete_current_row(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(*tab.edits.deleted(), HashSet::from([0, 2, 4]));
                 assert_eq!(tab.edits.pending().len(), 3);
 
                 ws.set_cursor(id, 5, 0, cx);
                 ws.undo_edit(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.edits.deleted().is_empty());
                 assert_eq!(
                     selected_rows(tab),
@@ -583,10 +586,13 @@ mod tests {
                 // Ctrl took the cursor's row out: undo puts it back out, unlit.
                 ws.grid_press(id, 4, Some(1), ctrl, cx);
                 ws.delete_current_row(id, cx);
-                assert_eq!(*ws.tab(id).unwrap().edits.deleted(), HashSet::from([0, 2]));
+                assert_eq!(
+                    *ws.tab(id, cx).unwrap().edits.deleted(),
+                    HashSet::from([0, 2])
+                );
                 ws.set_cursor(id, 5, 0, cx);
                 ws.undo_edit(id, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(selected_rows(tab), vec![0, 2]);
                 assert_eq!(tab.cursor, Some((4, 1)));
                 assert_eq!(tab.table.read(cx).selected_row(), None);
@@ -601,15 +607,15 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["a", "b"], 30, cx);
-                let row = |ws: &Workspace| ws.tab(id).unwrap().cursor.unwrap().0;
+                let row = |ws: &Workspace, cx: &App| ws.tab(id, cx).unwrap().cursor.unwrap().0;
                 ws.grid_press(id, 20, Some(0), press(), cx);
                 // Above the top: up from the press (or the first row shown).
                 ws.set_drag_edge(-5.0, cx);
                 assert!(ws.row_drag_tick(cx));
-                let up = row(ws);
+                let up = row(ws, cx);
                 assert!(up < 20);
                 assert_eq!(
-                    selected_rows(ws.tab(id).unwrap()),
+                    selected_rows(ws.tab(id, cx).unwrap()),
                     (up..=20).collect::<Vec<_>>()
                 );
                 // Farther past it: faster, down to the first row and no further.
@@ -618,7 +624,7 @@ mod tests {
                     ws.row_drag_tick(cx);
                 }
                 assert_eq!(
-                    selected_rows(ws.tab(id).unwrap()),
+                    selected_rows(ws.tab(id, cx).unwrap()),
                     (0..=20).collect::<Vec<_>>()
                 );
                 // Below the bottom: the range turns round the press.
@@ -627,13 +633,13 @@ mod tests {
                     ws.row_drag_tick(cx);
                 }
                 assert_eq!(
-                    selected_rows(ws.tab(id).unwrap()),
+                    selected_rows(ws.tab(id, cx).unwrap()),
                     (20..30).collect::<Vec<_>>()
                 );
                 // Back inside: nothing moves.
                 ws.row_drag_over(id, 25, cx);
                 ws.row_drag_tick(cx);
-                assert_eq!(row(ws), 25);
+                assert_eq!(row(ws, cx), 25);
                 ws.end_row_drag(cx);
                 assert!(!ws.row_drag_tick(cx), "the ticks stop with the drag");
             })

@@ -349,9 +349,8 @@ impl Workspace {
     }
 
     /// What a restart would throw away, one line per tab.
-    pub(super) fn unsaved_work(&self) -> Vec<String> {
-        self.tabs
-            .iter()
+    pub(super) fn unsaved_work(&self, cx: &App) -> Vec<String> {
+        self.all_tabs(cx)
             .filter_map(|t| {
                 let mut what = Vec::new();
                 if t.file_dirty() {
@@ -386,7 +385,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if !self.unsaved_work().is_empty() {
+        if !self.unsaved_work(cx).is_empty() {
             self.modal = Some(Modal::ConfirmRestart);
             cx.notify();
             return;
@@ -605,12 +604,12 @@ mod tests {
         window
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
-                ws.tab_mut(id).unwrap().in_transaction = true;
+                ws.tab_mut(id, cx).unwrap().in_transaction = true;
                 ws.update = UpdateState::Ready {
                     release: release("1.2.3"),
                     staged: staged("1.2.3"),
                 };
-                let lost = ws.unsaved_work();
+                let lost = ws.unsaved_work(cx);
                 assert_eq!(lost.len(), 1);
                 assert!(lost[0].contains("open transaction"), "{lost:?}");
                 ws.request_update_restart(window, cx);

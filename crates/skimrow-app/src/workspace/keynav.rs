@@ -715,7 +715,7 @@ impl Workspace {
 
     /// `ctrl-3`: focus the active tab's grid (nothing to stand on without rows).
     pub(super) fn focus_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
         if tab.edits.rows.is_empty() || tab.headers.is_empty() || tab.plan.is_some() {
@@ -739,13 +739,14 @@ impl Workspace {
     /// tab's WHERE box).
     pub(super) fn flush_pending_focus(&mut self, window: &mut Window, cx: &mut App) {
         let pending = std::mem::take(&mut self.pending_grid_focus);
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
+        let grid = tab.grid_focus.clone();
         // Messages or a query plan (F7 from the grid) in its place: a focus
         // left on the undrawn grid reaches no key handler at all.
         if tab.plan.is_some() || !tab.shows_grid() {
-            let lost = tab.grid_focus.is_focused(window)
+            let lost = grid.is_focused(window)
                 // Focusing an input needs the window's `Root` (absent in
                 // headless tests).
                 && window.root::<gpui_component::Root>().flatten().is_some();
@@ -756,7 +757,7 @@ impl Workspace {
             return;
         }
         if pending {
-            tab.grid_focus.focus(window, cx);
+            grid.focus(window, cx);
         }
     }
 
@@ -774,7 +775,7 @@ impl Workspace {
     }
 
     pub(super) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active_id() else {
+        let Some(id) = self.active_id(cx) else {
             return;
         };
         self.cancel_cell_edit(cx);
@@ -790,7 +791,7 @@ impl Workspace {
     /// tab's staged changes, as its toolbar button does (after showing them,
     /// unless that's turned off).
     pub(super) fn apply_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
         let id = tab.id;
@@ -923,7 +924,7 @@ impl Workspace {
 
     /// Rows a page key moves: what the grid currently shows, less one for context.
     fn grid_page(&self, cx: &App) -> usize {
-        self.active_tab()
+        self.active_tab(cx)
             .map(|t| t.table.read(cx).visible_range().rows().len())
             .unwrap_or(0)
             .saturating_sub(1)
@@ -944,7 +945,7 @@ impl Workspace {
     }
 
     fn grid_move(&mut self, m: Motion, extend: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
         // Mid-edit the arrows belong to the input; mid-run the grid is inert
@@ -959,7 +960,7 @@ impl Workspace {
     /// anchor to the cursor, so the cursor goes to the nearer end (keeping its
     /// column) and the anchor to the other one.
     pub(super) fn grid_select_all(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
         if tab.editing.is_some() || tab.running || tab.edits.rows.is_empty() {
@@ -981,7 +982,7 @@ impl Workspace {
     }
 
     fn step_cursor(&mut self, m: Motion, extend: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab(cx) else {
             return;
         };
         let (id, rows, cols) = (tab.id, tab.edits.rows.len(), tab.headers.len());
@@ -1020,7 +1021,7 @@ impl Workspace {
     /// Tab / Shift+Tab: step sideways. Unlike the arrows this also works from
     /// inside the inline editor, where it stages the edit first.
     pub(super) fn grid_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let was_editing = self.active_tab().is_some_and(|t| t.editing.is_some());
+        let was_editing = self.active_tab(cx).is_some_and(|t| t.editing.is_some());
         // `set_cursor` stages the edit in progress.
         self.move_cursor(if forward { Motion::Next } else { Motion::Prev }, cx);
         self.pending_grid_focus |= was_editing;
@@ -1050,7 +1051,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let focused = self.active_tab().and_then(|t| {
+        let focused = self.active_tab(cx).and_then(|t| {
             t.inputs()
                 .into_iter()
                 .find(|i| i.read(cx).focus_handle(cx).is_focused(window))
@@ -1071,7 +1072,8 @@ impl Workspace {
 
     /// Enter / F2 / `i`: edit the cell under the cursor.
     pub(super) fn grid_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, (row, col))) = self.active_tab().and_then(|t| Some((t.id, t.cursor?))) else {
+        let Some((id, (row, col))) = self.active_tab(cx).and_then(|t| Some((t.id, t.cursor?)))
+        else {
             return;
         };
         self.begin_edit(id, row, col, window, cx);
@@ -1080,31 +1082,31 @@ impl Workspace {
     /// Shift+Enter: edit the cell in the value pane — the cursor's cell, or the
     /// one being edited inline, which moves there with what's typed so far.
     pub(super) fn grid_edit_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab().is_some_and(|t| t.editing.is_none()) {
+        if self.active_tab(cx).is_some_and(|t| t.editing.is_none()) {
             self.grid_edit(window, cx);
         }
-        if let Some(id) = self.active_id() {
+        if let Some(id) = self.active_id(cx) {
             self.expand_cell_edit(id, window, cx);
         }
     }
 
     /// Copy the cursor cell's raw value (never the truncated display text).
     pub(super) fn grid_copy_cell(&mut self, cx: &mut Context<Self>) {
-        if let Some((id, (row, col))) = self.active_tab().and_then(|t| Some((t.id, t.cursor?))) {
+        if let Some((id, (row, col))) = self.active_tab(cx).and_then(|t| Some((t.id, t.cursor?))) {
             self.copy_cell(id, row, col, cx);
         }
     }
 
     /// Ctrl+V on the grid: the clipboard's text into the cursor's cell.
     pub(super) fn grid_paste_cell(&mut self, cx: &mut Context<Self>) {
-        if let Some((id, (row, col))) = self.active_tab().and_then(|t| Some((t.id, t.cursor?))) {
+        if let Some((id, (row, col))) = self.active_tab(cx).and_then(|t| Some((t.id, t.cursor?))) {
             self.paste_cell(id, row, col, cx);
         }
     }
 
     /// Insert on the grid: the + button.
     pub(super) fn grid_add_row(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active_id() else { return };
+        let Some(id) = self.active_id(cx) else { return };
         if !self.refuse_if_running(id, cx) {
             self.add_row(id, cx);
         }
@@ -1113,7 +1115,9 @@ impl Workspace {
     /// Delete on the grid: the − button — stage the selected rows' removal
     /// (or take it back, when every one of them already is).
     pub(super) fn grid_remove_rows(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else { return };
+        let Some(tab) = self.active_tab(cx) else {
+            return;
+        };
         if tab.edit_target.is_none() || tab.cursor.is_none() {
             return;
         }
@@ -1126,7 +1130,7 @@ impl Workspace {
     /// The toolbar's Refresh from the keyboard (a tab that has run something).
     pub(super) fn refresh_active(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| t.base_sql.is_some())
             .map(|t| t.id)
         {
@@ -1137,7 +1141,7 @@ impl Workspace {
     /// A pager key: the button's move, when the button would be enabled.
     pub(super) fn page_key(&mut self, to: PageMove, cx: &mut Context<Self>) {
         let Some(tab) = self
-            .active_tab()
+            .active_tab(cx)
             .filter(|t| matches!(t.kind, TabKind::Table { .. }))
         else {
             return;
@@ -1180,7 +1184,7 @@ impl Workspace {
         else {
             return;
         };
-        let Some((row, col)) = self.tab(tab_id).and_then(|t| {
+        let Some((row, col)) = self.tab(tab_id, cx).and_then(|t| {
             (t.editing.is_none() && t.grid_focus.is_focused(window))
                 .then_some(t.cursor)
                 .flatten()
@@ -1193,7 +1197,7 @@ impl Workspace {
 
     /// Enter in the inline input: stage the edit and step down a row.
     pub(super) fn commit_and_advance(&mut self, cx: &mut Context<Self>) {
-        if self.active_tab().is_none_or(|t| t.editing.is_none()) {
+        if self.active_tab(cx).is_none_or(|t| t.editing.is_none()) {
             return;
         }
         self.commit_cell_edit(cx);
@@ -1204,7 +1208,7 @@ impl Workspace {
     /// Esc on a cell edit: discard it — or stage it, when the user asked for
     /// that in settings. Either way the keyboard goes back to the grid.
     pub(super) fn escape_cell_edit(&mut self, cx: &mut Context<Self>) {
-        if self.active_tab().is_none_or(|t| t.editing.is_none()) {
+        if self.active_tab(cx).is_none_or(|t| t.editing.is_none()) {
             return;
         }
         if self.settings.esc_saves_edit {
@@ -1471,27 +1475,30 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 4, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cursor(id, 1, 0, cx);
                 ws.extend_cursor(id, 2, 0, cx);
-                ws.tab_mut(id).unwrap().running = true;
+                ws.tab_mut(id, cx).unwrap().running = true;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty(), "running");
-                ws.tab_mut(id).unwrap().running = false;
+                let id = ws.active_id(cx).unwrap();
+                assert!(
+                    ws.tab(id, cx).unwrap().edits.pending().is_empty(),
+                    "running"
+                );
+                ws.tab_mut(id, cx).unwrap().running = false;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                let tab = ws.tab(id).unwrap();
+                let id = ws.active_id(cx).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.edits.pending().len(), 2);
                 assert_eq!(*tab.edits.deleted(), HashSet::from([1, 2]));
                 // Again on the same rows: taken back, like −.
@@ -1501,18 +1508,18 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().edits.deleted().is_empty());
+                let id = ws.active_id(cx).unwrap();
+                assert!(ws.tab(id, cx).unwrap().edits.deleted().is_empty());
                 // Not an editable result: nothing to delete from.
-                ws.tab_mut(id).unwrap().edit_target = None;
+                ws.tab_mut(id, cx).unwrap().edit_target = None;
                 window.dispatch_action(Box::new(GridRemoveRows), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |ws, _, _| {
-                let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+            .update(cx, |ws, _, cx| {
+                let id = ws.active_id(cx).unwrap();
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
             })
             .unwrap();
     }
@@ -1528,16 +1535,16 @@ mod tests {
                 ws.close_modal(cx);
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 2, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 window.dispatch_action(Box::new(GridAddRow), cx);
                 window.dispatch_action(Box::new(NewQueryTab), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |ws, _, _| {
+            .update(cx, |ws, _, cx| {
                 assert_eq!(ws.tabs.len(), 2);
-                assert_eq!(ws.tabs[0].edits.new_row(), Some(2));
+                assert_eq!(ws.tabs[0].read(cx).edits.new_row(), Some(2));
             })
             .unwrap();
     }
@@ -1624,7 +1631,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["id", "name"], 2, cx);
-                editable_tab(ws, id, vec!["id", "name"]);
+                editable_tab(ws, id, vec!["id", "name"], cx);
                 ws.set_cursor(id, 0, 0, cx);
                 ws.delete_current_row(id, cx);
                 // The connections dialog a fresh workspace opens is still up.
@@ -1634,8 +1641,12 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1, "dialog up");
+                let id = ws.active_id(cx).unwrap();
+                assert_eq!(
+                    ws.tab(id, cx).unwrap().edits.pending().len(),
+                    1,
+                    "dialog up"
+                );
                 ws.close_modal(cx);
                 window.dispatch_action(Box::new(UndoEdit), cx);
             })
@@ -1643,16 +1654,16 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                let id = ws.active_id(cx).unwrap();
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
                 window.dispatch_action(Box::new(RedoEdit), cx);
             })
             .unwrap();
         cx.run_until_parked();
         window
-            .update(cx, |ws, _, _| {
-                let id = ws.active_id().unwrap();
-                assert_eq!(ws.tab(id).unwrap().edits.pending().len(), 1);
+            .update(cx, |ws, _, cx| {
+                let id = ws.active_id(cx).unwrap();
+                assert_eq!(ws.tab(id, cx).unwrap().edits.pending().len(), 1);
             })
             .unwrap();
     }
@@ -1759,7 +1770,7 @@ mod tests {
     /// A 3×2 editable result (`r{row}c{col}` cells) on a fresh Query tab.
     fn seed_grid(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> u64 {
         let id = seed_query_tab(ws, window, cx);
-        editable_tab(ws, id, vec!["id", "name"]);
+        editable_tab(ws, id, vec!["id", "name"], cx);
         seed_rows(ws, id, vec!["id", "name"], 3, cx);
         id
     }
@@ -1774,16 +1785,16 @@ mod tests {
                 ws.set_cursor(id, 1, 1, cx);
                 ws.grid_select(Motion::Down, cx);
                 ws.grid_select(Motion::Down, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(edit::selected_rows(tab), vec![1, 2, 3]);
                 assert_eq!(tab.cursor, Some((3, 1)));
                 ws.grid_select(Motion::Top, cx);
-                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), vec![0, 1]);
+                assert_eq!(edit::selected_rows(ws.tab(id, cx).unwrap()), vec![0, 1]);
                 ws.grid_motion(Motion::Down, cx);
-                assert_eq!(edit::selected_rows(ws.tab(id).unwrap()), vec![1]);
+                assert_eq!(edit::selected_rows(ws.tab(id, cx).unwrap()), vec![1]);
 
                 ws.grid_select_all(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(edit::selected_rows(tab), vec![0, 1, 2, 3, 4]);
                 assert_eq!(tab.cursor, Some((0, 1)), "to the nearer end, same column");
             })
@@ -1797,7 +1808,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_grid(ws, window, cx);
                 ws.set_cursor(id, 1, 1, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.cursor, Some((1, 1)));
                 assert_eq!(tab.current_row, Some(1));
                 assert_eq!(tab.table.read(cx).selected_row(), Some(1));
@@ -1805,13 +1816,13 @@ mod tests {
                 ws.grid_motion(Motion::Down, cx);
                 ws.grid_motion(Motion::Down, cx); // stops at the last row
                 ws.grid_motion(Motion::Left, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.cursor, Some((2, 0)));
                 assert_eq!(tab.table.read(cx).selected_row(), Some(2));
 
                 // Out-of-range requests are clamped, never stored.
                 ws.set_cursor(id, 99, 99, cx);
-                assert_eq!(ws.tab(id).unwrap().cursor, Some((2, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((2, 1)));
             })
             .unwrap();
     }
@@ -1825,14 +1836,14 @@ mod tests {
                 let id = seed_grid(ws, window, cx);
                 let long = "x".repeat(grid::CELL_MAX_CHARS + 1);
                 for (col, text) in [(0, "two\nlines".to_string()), (1, long)] {
-                    set_loaded(ws, id, 0, col, CellValue::Text(text.clone()));
+                    set_loaded(ws, id, 0, col, CellValue::Text(text.clone()), cx);
                     ws.begin_edit(id, 0, col, window, cx);
-                    assert!(ws.tab(id).unwrap().editing_multi, "{text}");
+                    assert!(ws.tab(id, cx).unwrap().editing_multi, "{text}");
                     assert_eq!(ws.cell_multi.read(cx).value().as_ref(), text);
                     ws.cancel_cell_edit(cx);
                 }
                 ws.begin_edit(id, 1, 0, window, cx);
-                assert!(!ws.tab(id).unwrap().editing_multi);
+                assert!(!ws.tab(id, cx).unwrap().editing_multi);
             })
             .unwrap();
     }
@@ -1850,7 +1861,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("typed", window, cx));
                 ws.grid_edit_pane(window, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.editing_multi);
                 assert_eq!(tab.editing, Some((0, 1)));
                 assert_eq!(ws.cell_multi.read(cx).value().as_ref(), "typed");
@@ -1859,13 +1870,13 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |ws, window, cx| {
-                let id = ws.active_id().unwrap();
-                assert_eq!(ws.tab(id).unwrap().editing, Some((0, 1)));
-                assert!(ws.tab(id).unwrap().edits.pending().is_empty());
+                let id = ws.active_id(cx).unwrap();
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((0, 1)));
+                assert!(ws.tab(id, cx).unwrap().edits.pending().is_empty());
                 ws.cell_multi
                     .update(cx, |i, cx| i.set_value("typed\nmore", window, cx));
                 ws.commit_cell_edit(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.editing, None);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(
@@ -1876,7 +1887,7 @@ mod tests {
                 // From the grid, with no edit going: the cursor's cell.
                 ws.set_cursor(id, 1, 0, cx);
                 ws.grid_edit_pane(window, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert!(tab.editing_multi);
                 assert_eq!(tab.editing, Some((1, 0)));
             })
@@ -1891,12 +1902,12 @@ mod tests {
                 let id = seed_grid(ws, window, cx);
                 ws.set_cursor(id, 0, 1, cx);
                 ws.grid_edit(window, cx);
-                assert_eq!(ws.tab(id).unwrap().editing, Some((0, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((0, 1)));
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
 
                 ws.commit_and_advance(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!(tab.editing, None);
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert_eq!(tab.cursor, Some((1, 1)));
@@ -1916,14 +1927,14 @@ mod tests {
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 // Last column: Tab wraps onto the next row.
                 ws.grid_tab(true, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
                 assert_eq!(tab.cursor, Some((1, 0)));
 
                 // Arrows that fall out of the inline input must not move the cell.
                 ws.begin_edit(id, 1, 1, window, cx);
                 ws.grid_motion(Motion::Down, cx);
-                assert_eq!(ws.tab(id).unwrap().editing, Some((1, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((1, 1)));
                 ws.cancel_cell_edit(cx);
             })
             .unwrap();
@@ -1939,7 +1950,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.escape_cell_edit(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!((tab.editing, tab.edits.pending().len()), (None, 0));
                 // The cursor stays on the cell that was being edited.
                 assert_eq!(tab.cursor, Some((0, 1)));
@@ -1949,7 +1960,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.escape_cell_edit(cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
                 assert_eq!(tab.cursor, Some((0, 1)));
             })
@@ -1963,7 +1974,7 @@ mod tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_grid(ws, window, cx);
                 ws.begin_edit_with(id, 2, 1, Some("x".into()), window, cx);
-                assert_eq!(ws.tab(id).unwrap().editing, Some((2, 1)));
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((2, 1)));
                 assert_eq!(ws.cell_input.read(cx).value().as_ref(), "x");
                 // Plain begin_edit loads the stored value instead.
                 ws.cancel_cell_edit(cx);
@@ -2019,7 +2030,7 @@ mod tests {
                 ws.cell_input
                     .update(cx, |i, cx| i.set_value("changed", window, cx));
                 ws.open_query_tab(window, cx);
-                let tab = ws.tab(id).unwrap();
+                let tab = ws.tab(id, cx).unwrap();
                 assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
             })
             .unwrap();

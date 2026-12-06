@@ -428,7 +428,7 @@ impl Workspace {
         let strip = self.render_tab_strip(c, cx);
         let body = match self.active {
             Some(idx) if idx < self.tabs.len() => Self::render_tab_body(
-                &self.tabs[idx],
+                self.tabs[idx].read(cx),
                 &self.cell_multi,
                 &self.settings,
                 window,
@@ -465,7 +465,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         let n_tabs = self.tabs.len();
         let active = self.active.filter(|&a| a < n_tabs);
-        for (idx, tab) in self.tabs.iter().enumerate() {
+        for (idx, tab) in self.all_tabs(cx).enumerate() {
             let is_active = active == Some(idx);
             let id = tab.id;
             let group = SharedString::from(format!("tabgroup-{id}"));
@@ -699,7 +699,7 @@ impl Workspace {
         settings: &Settings,
         window: &Window,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let tab_id = tab.id;
         let vim = settings.vim_navigation;
@@ -1114,7 +1114,7 @@ impl Workspace {
 
     /// A File tab's Save: lit while it has unsaved changes, spinning while
     /// they're written.
-    fn save_button(tab: &Tab, cx: &mut Context<Self>) -> Option<Button> {
+    fn save_button(tab: &Tab, cx: &Context<Self>) -> Option<Button> {
         let doc = tab.doc()?;
         let tab_id = tab.id;
         Some(
@@ -1134,7 +1134,7 @@ impl Workspace {
 
     /// A File tab whose file changed on disk under unsaved edits (with
     /// Reload), or was deleted there.
-    fn disk_badge(tab: &Tab, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn disk_badge(tab: &Tab, cx: &Context<Self>) -> Option<AnyElement> {
         let doc = tab.doc()?;
         let tab_id = tab.id;
         let pill = |id: &'static str, text: &'static str, tip: &'static str| {
@@ -1205,7 +1205,7 @@ impl Workspace {
         pane: &tab::EditorPane,
         results: Option<gpui::Div>,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let tab_id = tab.id;
         let editor = Editor::new(&pane.editor)
@@ -1231,9 +1231,11 @@ impl Workspace {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
-                    if let Some(pane) = this.tab_mut(tab_id).and_then(|t| t.pane_mut()) {
-                        pane.split = tab::EDITOR_SPLIT;
-                    }
+                    this.with_tab(tab_id, cx, |t| {
+                        if let Some(pane) = t.pane_mut() {
+                            pane.split = tab::EDITOR_SPLIT;
+                        }
+                    });
                     cx.notify();
                 }
             }));
@@ -1273,7 +1275,7 @@ impl Workspace {
         tab: &Tab,
         alone: bool,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         if tab.messages.is_empty() {
             return None;
@@ -1373,7 +1375,7 @@ impl Workspace {
     fn export_button(
         has_result: bool,
         format: skimrow_config::ExportFormat,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         Button::new("export")
             .ghost()
@@ -1401,7 +1403,7 @@ impl Workspace {
         loader: Loader,
         label: Option<String>,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let backdrop = match loader {
             Loader::Blank => c.center,
@@ -1434,11 +1436,11 @@ impl Workspace {
     fn render_confirm_cancel(&self, tab_id: u64, cx: &mut Context<Self>) -> impl IntoElement {
         let c = palette(cx);
         let title = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .map(|t| t.title.clone())
             .unwrap_or_default();
         let applying = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .is_some_and(|t| matches!(t.busy, Busy::Applying(_)));
         let (question, detail, confirm) = if applying {
             (
@@ -1504,7 +1506,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = palette(cx);
-        let tabs: Vec<&Tab> = ask.tabs.iter().filter_map(|&id| self.tab(id)).collect();
+        let tabs: Vec<&Tab> = ask.tabs.iter().filter_map(|&id| self.tab(id, cx)).collect();
         let closing = matches!(ask.then, discard::AfterDiscard::Close(_));
         let question = match tabs.as_slice() {
             [tab] => format!("Discard {}?", discard::unapplied_label(tab)),
@@ -1641,16 +1643,16 @@ impl Workspace {
     ) -> impl IntoElement {
         let c = palette(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let stmts = self.pending_statements(tab_id);
+        let stmts = self.pending_statements(tab_id, cx);
         let n = stmts.len();
         let target = self
-            .tab(tab_id)
+            .tab(tab_id, cx)
             .and_then(|t| t.edit_target.as_ref())
             .map(|t| format!("{}.{}", t.schema, t.table))
             .unwrap_or_default();
         // Inside the tab's open transaction they join it (a savepoint), and
         // are kept only once the user commits it.
-        let how = if self.tab(tab_id).is_some_and(|t| t.in_transaction) {
+        let how = if self.tab(tab_id, cx).is_some_and(|t| t.in_transaction) {
             "This tab has a transaction open: they run inside it, all of them or none, \
              and are kept once you COMMIT it."
         } else {
@@ -1726,7 +1728,7 @@ impl Workspace {
     /// (DETAIL / HINT under it), its SQLSTATE, and — while the text it ran
     /// from is unedited — a link that puts the cursor where it happened (the
     /// spot is underlined in the editor, or its Table tab box tinted).
-    fn render_run_error(tab: &Tab, c: Colors, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_run_error(tab: &Tab, c: Colors, cx: &Context<Self>) -> Option<impl IntoElement> {
         let err = tab.run_error.as_ref()?;
         let tab_id = tab.id;
         let spot = err.at.map(|at| match at {
@@ -1836,7 +1838,7 @@ impl Workspace {
         browse: &tab::TableBrowse,
         window: &Window,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let tab_id = tab.id;
         let field = |id: &'static str,
@@ -1845,7 +1847,7 @@ impl Workspace {
                      clause: Clause,
                      input: &Entity<EditorState>,
                      clearable: bool,
-                     cx: &mut Context<Self>| {
+                     cx: &Context<Self>| {
             let state = input.read(cx);
             let failed = browse.clause_error == Some(clause);
             let tint = if failed {
@@ -1968,7 +1970,7 @@ impl Workspace {
     /// — or, once the total is known, until it's reached. The total comes from
     /// the `count(*)` that "last page" runs (not one per load: it can be slow on
     /// a big table).
-    fn render_pager(tab: &Tab, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_pager(tab: &Tab, c: Colors, cx: &Context<Self>) -> impl IntoElement {
         let tab_id = tab.id;
         let loaded = tab.edits.rows.loaded_len();
         let (back, more) = tabs::page_moves(tab, cx);
@@ -2052,7 +2054,7 @@ impl Workspace {
         body: AnyElement,
         cell_multi: &Entity<TextareaState>,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let tab_id = tab.id;
         let split = tab.value_split;
@@ -2063,7 +2065,7 @@ impl Workspace {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
-                    if let Some(tab) = this.tab_mut(tab_id) {
+                    if let Some(mut tab) = this.tab_mut(tab_id, cx) {
                         tab.value_split = tab::VALUE_SPLIT;
                     }
                     cx.notify();
@@ -2102,7 +2104,7 @@ impl Workspace {
         tab: &Tab,
         cell_multi: &Entity<TextareaState>,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let (row, col) = tab.editing.unwrap_or_default();
         let name = tab
@@ -2183,7 +2185,7 @@ impl Workspace {
         plan: &str,
         analyze: bool,
         c: Colors,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let mut lines = v_flex().p_2().gap(px(1.));
@@ -2820,7 +2822,7 @@ impl Workspace {
             .release()
             .map(|r| r.version.to_string())
             .unwrap_or_default();
-        let lost = self.unsaved_work();
+        let lost = self.unsaved_work(cx);
         let body =
             v_flex()
                 .p_4()
@@ -2870,7 +2872,7 @@ impl Workspace {
             .unsaved
             .iter()
             .flat_map(|u| &u.tabs)
-            .filter_map(|&id| self.tab(id))
+            .filter_map(|&id| self.tab(id, cx))
             .map(|t| {
                 t.file_path()
                     .map(|p| p.display().to_string())
@@ -2882,7 +2884,7 @@ impl Workspace {
                 "Save changes to {}?",
                 self.unsaved
                     .as_ref()
-                    .and_then(|u| self.tab(u.tabs[0]))
+                    .and_then(|u| self.tab(u.tabs[0], cx))
                     .map(|t| t.title.clone())
                     .unwrap_or_default()
             ),
@@ -3359,7 +3361,7 @@ impl Render for Workspace {
         // the active tab changes (so scrolling it by hand isn't undone), and a
         // frame later: chip positions come from the last layout, which has to
         // show the current tabs already.
-        let active = self.active_id();
+        let active = self.active_id(cx);
         if active != self.strip_revealed {
             if active != self.strip_seen {
                 self.strip_seen = active;
@@ -3446,7 +3448,7 @@ impl Render for Workspace {
             // Ctrl+. is the editor's code-actions chord too: handed on when
             // nothing runs.
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
-                if this.active_tab().is_some_and(|t| t.running) {
+                if this.active_tab(cx).is_some_and(|t| t.running) {
                     this.cancel(cx)
                 } else {
                     cx.propagate()
@@ -3473,7 +3475,7 @@ impl Render for Workspace {
                 // Esc discards the inline cell edit (or stages it, per the
                 // setting). Clearing `editing` first means the blur that
                 // follows (the input unmounts) finds nothing to commit.
-                if this.active_tab().is_some_and(|t| t.editing.is_some()) {
+                if this.active_tab(cx).is_some_and(|t| t.editing.is_some()) {
                     this.escape_cell_edit(cx);
                 } else {
                     // Not ours: a binding with no context outranks the rest, so
@@ -3576,7 +3578,7 @@ impl Render for Workspace {
         }
         // The query it asks about finished meanwhile: nothing left to cancel.
         if let Some(Modal::ConfirmCancel(id)) = self.modal {
-            if !self.tab(id).is_some_and(|t| t.running) {
+            if !self.tab(id, cx).is_some_and(|t| t.running) {
                 self.modal = None;
             }
         }
@@ -3586,7 +3588,7 @@ impl Render for Workspace {
         }
         // Its changes are gone (tab closed, reloaded): nothing to apply.
         if let Some(Modal::ConfirmApply(id)) = self.modal {
-            if self.tab(id).is_none_or(|t| !t.edits.has_changes()) {
+            if self.tab(id, cx).is_none_or(|t| !t.edits.has_changes()) {
                 self.modal = None;
             }
         }
@@ -3597,7 +3599,7 @@ impl Render for Workspace {
         } else if self
             .unsaved
             .as_ref()
-            .is_none_or(|u| self.dirty_files(&u.tabs).is_empty())
+            .is_none_or(|u| self.dirty_files(&u.tabs, cx).is_empty())
         {
             self.modal = None;
             self.unsaved = None;
@@ -3609,7 +3611,7 @@ impl Render for Workspace {
         } else if self.discard.as_ref().is_none_or(|d| {
             d.tabs
                 .iter()
-                .all(|&id| self.tab(id).is_none_or(|t| !t.edits.has_unapplied()))
+                .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied()))
         }) {
             self.modal = None;
             self.discard = None;
@@ -3816,7 +3818,7 @@ impl Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &GridDuplicateRow, _, cx| {
-                if let Some(id) = this.active_id() {
+                if let Some(id) = this.active_id(cx) {
                     this.duplicate_row(id, cx)
                 }
             }))
@@ -4264,7 +4266,7 @@ fn file_tree_row(
             let ws = ws.read(cx);
             let meta = ws.files.meta.get(&item.id).cloned();
             // The active tab's file, as Zed marks it.
-            let open = match (&meta, ws.active_tab().and_then(|t| t.file_path())) {
+            let open = match (&meta, ws.active_tab(cx).and_then(|t| t.file_path())) {
                 (Some(files::FileMeta::File(p)), Some(active)) => p.as_path() == active,
                 _ => false,
             };
@@ -4498,7 +4500,7 @@ mod layout_tests {
     ) -> Bounds<Pixels> {
         handle
             .update(cx, |ws, _, cx| {
-                ws.active_tab()
+                ws.active_tab(cx)
                     .unwrap()
                     .editor()
                     .unwrap()
@@ -4589,8 +4591,8 @@ mod layout_tests {
             .update(cx, |ws, window, cx| {
                 let id = seed_query_tab(ws, window, cx);
                 seed_rows(ws, id, vec!["a", "b"], 50, cx);
-                editable_tab(ws, id, vec!["a", "b"]);
-                set_loaded(ws, id, 0, 0, CellValue::Text("one\ntwo".into()));
+                editable_tab(ws, id, vec!["a", "b"], cx);
+                set_loaded(ws, id, 0, 0, CellValue::Text("one\ntwo".into()), cx);
                 ws.begin_edit(id, 0, 0, window, cx);
             })
             .unwrap();
@@ -4655,7 +4657,7 @@ mod layout_tests {
         // An UPDATE ran: its message, no grid.
         handle
             .update(cx, |ws, _, cx| {
-                ws.tab_mut(id).unwrap().messages = vec![tab::RunMessage {
+                ws.tab_mut(id, cx).unwrap().messages = vec![tab::RunMessage {
                     tag: "UPDATE".into(),
                     rows: Some(3),
                     elapsed: std::time::Duration::from_millis(4),
@@ -4680,7 +4682,7 @@ mod layout_tests {
         // messages from the same run sit above it).
         handle
             .update(cx, |ws, _, cx| {
-                ws.begin_run(id, Busy::Running);
+                ws.begin_run(id, Busy::Running, cx);
                 cx.notify();
             })
             .unwrap();
@@ -4688,9 +4690,9 @@ mod layout_tests {
         assert!(cx.debug_bounds("results-pane").is_some());
         handle
             .update(cx, |ws, _, cx| {
-                ws.tab_mut(id).unwrap().running = false;
+                ws.tab_mut(id, cx).unwrap().running = false;
                 seed_rows(ws, id, vec!["a"], 3, cx);
-                ws.tab_mut(id).unwrap().messages = vec![tab::RunMessage {
+                ws.tab_mut(id, cx).unwrap().messages = vec![tab::RunMessage {
                     tag: "DELETE".into(),
                     rows: Some(1),
                     elapsed: std::time::Duration::from_millis(1),
