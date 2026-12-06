@@ -505,7 +505,7 @@ impl Workspace {
     /// which the placeholder shows.
     fn render_shell_setting(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let choices = self.shell_choices.clone();
+        let choices = self.terminal.read(cx).shell_choices().to_vec();
         let current = self.settings.terminal_shell.clone();
         let picker = Button::new("shell-choices")
             .small()
@@ -746,10 +746,8 @@ impl Workspace {
     }
 
     pub(super) fn set_terminal_ctrl_clipboard(&mut self, on: bool, cx: &mut Context<Self>) {
-        if let Some(term) = &self.terminal {
-            term.view
-                .update(cx, |view, cx| view.set_ctrl_clipboard(on, cx));
-        }
+        self.terminal
+            .update(cx, |t, cx| t.set_ctrl_clipboard(on, cx));
         self.change_settings(cx, |s| s.terminal_ctrl_clipboard = on);
     }
 
@@ -854,9 +852,7 @@ impl Workspace {
             skimrow_config::Theme::Dark => gpui_component::ThemeMode::Dark,
         };
         super::colors::change_theme(mode, cx);
-        if let Some(term) = &self.terminal {
-            term.restyle(crate::terminal::TerminalStyle::from_theme(cx), cx);
-        }
+        self.terminal.update(cx, |t, cx| t.restyle(cx));
         self.change_settings(cx, |s| s.theme = theme);
     }
 }

@@ -34,6 +34,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 mod autoscroll;
+mod bottom;
 pub(crate) mod colors;
 mod conn;
 mod discard;
@@ -176,23 +177,14 @@ pub struct Workspace {
     modal_focus: ModalFocus,
     palette_input: Entity<InputState>,
 
-    // Embedded terminal (a bottom panel). Hidden, it keeps running; it goes
-    // when its shell exits or the panel's close button kills it.
-    terminal: Option<crate::terminal::Terminal>,
-    terminal_open: bool,
-    /// Bumped per spawned terminal, so a late "exited" from a replaced one is
-    /// ignored.
-    terminal_gen: u64,
-    /// Settings' shell field, and the shells found on this machine for its
-    /// picker. A pick / Browse lands in `pending_shell` (setting the field
-    /// needs the window, which `render` has).
+    /// The embedded terminal (see `bottom.rs`).
+    terminal: Entity<bottom::TerminalPanel>,
+    /// Settings' shell field. A pick / Browse lands in `pending_shell`
+    /// (setting the field needs the window, which `render` has).
     shell_input: Entity<InputState>,
-    shell_choices: Vec<String>,
     pending_shell: Option<String>,
-    /// The platform's default shell, once found (off the UI thread at startup:
-    /// on Windows it's a PATH scan, which a dead network drive on PATH can
-    /// stall for seconds). `render` then names it in the shell field.
-    default_shell: Option<String>,
+    /// The terminal found the default shell: `render` names it in the shell
+    /// field.
     shell_placeholder_due: bool,
 
     // Connections.
@@ -319,23 +311,6 @@ impl Workspace {
         // started uses it.
         let shell_input =
             cx.new(|cx| InputState::new(window, cx).default_value(settings.terminal_shell.clone()));
-        let shells = cx.background_spawn(async {
-            (
-                crate::terminal::default_shell(),
-                crate::terminal::shell_choices(),
-            )
-        });
-        cx.spawn(async move |this, cx| {
-            let (default, choices) = shells.await;
-            this.update(cx, |this, cx| {
-                this.default_shell = Some(default);
-                this.shell_choices = choices;
-                this.shell_placeholder_due = true;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
         cx.subscribe(&shell_input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let shell = input.read(cx).value().trim().to_string();
@@ -376,6 +351,8 @@ impl Workspace {
         .detach();
 
         let settings_auto_update = settings.auto_update;
+        let root_focus = cx.focus_handle();
+        let terminal = Self::new_terminal(root_focus.clone(), cx);
         let mut this = Self {
             db,
             cfg: auto.clone(),
@@ -411,13 +388,9 @@ impl Workspace {
             app_menu: MenuBar::default(),
             modal_focus: ModalFocus::new(cx),
             palette_input,
-            terminal: None,
-            terminal_open: false,
-            terminal_gen: 0,
+            terminal,
             shell_input,
-            shell_choices: Vec::new(),
             pending_shell: None,
-            default_shell: None,
             shell_placeholder_due: false,
             settings,
             passwords: HashMap::new(),
@@ -433,7 +406,7 @@ impl Workspace {
             row_drag: None,
             updater: Self::new_updater(settings_auto_update, cx),
             pending_grid_focus: false,
-            root_focus: cx.focus_handle(),
+            root_focus,
         };
         if let Some(cfg) = auto {
             if let Some(pw) = &cfg.password {
@@ -591,91 +564,6 @@ impl Workspace {
         self.toggle_modal(Modal::Palette, cx);
     }
 
-    /// Ctrl+` / the status-bar button: start a terminal, or show / hide the
-    /// running one (hidden, its shell keeps running).
-    pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(term) = &self.terminal else {
-            return self.open_terminal(window, cx);
-        };
-        self.terminal_open = !self.terminal_open;
-        let focus = term.view.read(cx).focus_handle().clone();
-        if self.terminal_open {
-            focus.focus(window, cx);
-        } else if focus.is_focused(window) {
-            // Its view unmounts: don't leave the keyboard on it.
-            self.root_focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Whether the terminal panel shows.
-    pub(super) fn terminal_shown(&self) -> bool {
-        self.terminal_open && self.terminal.is_some()
-    }
-
-    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let style = crate::terminal::TerminalStyle::from_theme(cx);
-        // The default shell as found at startup (`spawn` looks for it itself
-        // if that isn't done yet).
-        let command = match (self.settings.terminal_shell.trim(), &self.default_shell) {
-            ("", Some(default)) => default.clone(),
-            (shell, _) => shell.to_string(),
-        };
-        match crate::terminal::spawn(&command, style, cx) {
-            Ok((term, exited)) => {
-                self.terminal_gen += 1;
-                let gen = self.terminal_gen;
-                cx.spawn(async move |this, cx| {
-                    // Sent, or dropped with the watcher: the shell is gone
-                    // either way.
-                    let _ = exited.await;
-                    this.update(cx, |this, cx| this.terminal_exited(gen, cx))
-                        .ok();
-                })
-                .detach();
-                let ctrl_clipboard = self.settings.terminal_ctrl_clipboard;
-                term.view
-                    .update(cx, |view, cx| view.set_ctrl_clipboard(ctrl_clipboard, cx));
-                let focus = term.view.read(cx).focus_handle().clone();
-                focus.focus(window, cx);
-                self.status = format!("Terminal: {}", term.command);
-                self.terminal = Some(term);
-                self.terminal_open = true;
-            }
-            Err(e) => {
-                let shell = match command.as_str() {
-                    "" => crate::terminal::default_shell(),
-                    s => s.to_string(),
-                };
-                self.status = format!("Terminal failed to start {shell}: {e} (shell: Settings)");
-            }
-        }
-        cx.notify();
-    }
-
-    /// The shell of terminal `gen` exited (typed `exit`, or killed).
-    fn terminal_exited(&mut self, gen: u64, cx: &mut Context<Self>) {
-        if gen != self.terminal_gen || self.terminal.is_none() {
-            return;
-        }
-        self.terminal = None;
-        self.terminal_open = false;
-        self.status = "Terminal exited".into();
-        cx.notify();
-    }
-
-    /// The terminal panel's close button: end the shell.
-    pub(super) fn close_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(term) = self.terminal.take() {
-            if term.view.read(cx).focus_handle().is_focused(window) {
-                self.root_focus.focus(window, cx);
-            }
-        }
-        self.terminal_open = false;
-        self.status = "Terminal closed".into();
-        cx.notify();
-    }
-
     /// Settings' Browse…: pick the shell's executable.
     pub(super) fn browse_terminal_shell(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -705,7 +593,7 @@ impl Workspace {
     /// which saves it, like typing would.
     pub(super) fn flush_pending_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.shell_placeholder_due) {
-            if let Some(default) = self.default_shell.clone() {
+            if let Some(default) = self.terminal.read(cx).default_shell().map(str::to_string) {
                 self.shell_input
                     .update(cx, |i, cx| i.set_placeholder(default, window, cx));
             }

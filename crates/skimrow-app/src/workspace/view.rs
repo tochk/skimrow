@@ -24,10 +24,6 @@ const PENDING_BLUE: u32 = 0x3b82f6ff;
 /// Height of the status bar along the window's bottom edge: Zed's, 22px buttons
 /// with 4px above and below.
 const STATUS_BAR_H: gpui::Pixels = px(30.);
-/// Width of the query log while Messages shares the bottom panel with it.
-const LOG_W: gpui::Pixels = px(520.);
-/// The query log's / Messages' width beside the terminal.
-const SIDE_W: gpui::Pixels = px(360.);
 
 /// The app's loading spinner (gpui-component's default icon isn't bundled).
 pub(super) fn spinner() -> Spinner {
@@ -2237,150 +2233,6 @@ impl Workspace {
             )
     }
 
-    /// Whether the bottom panel shows at all: the query log, Messages or the
-    /// terminal is toggled on in the status bar.
-    fn bottom_visible(&self) -> bool {
-        self.settings.show_query_log || self.settings.show_messages || self.terminal_shown()
-    }
-
-    /// The bottom panel, left to right: query log | messages | terminal. The
-    /// last one shown takes the width that's left; the others keep a fixed one.
-    fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = palette(cx);
-        let terminal = self.terminal.as_ref().filter(|_| self.terminal_open);
-        let show_right = self.settings.show_messages;
-
-        let mut log_list = v_flex().p_1().gap(px(1.));
-        for e in self.log.entries.iter().rev() {
-            let glyph = if e.ok { "✓" } else { "✗" };
-            log_list = log_list.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(if e.ok { c.fg } else { c.danger })
-                    .truncate()
-                    .child(format!("{glyph}  {}", oneline(&e.sql))),
-            );
-        }
-        // Next to the right pane it keeps a fixed width; alone it takes the
-        // whole panel.
-        let log_panel = v_flex()
-            .h_full()
-            .overflow_hidden()
-            .map(|d| {
-                if terminal.is_some() {
-                    d.w(SIDE_W).flex_none().border_r_1().border_color(c.border)
-                } else if show_right {
-                    d.w(LOG_W).flex_none().border_r_1().border_color(c.border)
-                } else {
-                    d.flex_1().min_w(px(0.))
-                }
-            })
-            .child(section_header("QUERY LOG", c))
-            .child(
-                div()
-                    .id("log-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(log_list),
-            );
-
-        let right = v_flex()
-            .h_full()
-            .overflow_hidden()
-            .map(|d| {
-                if terminal.is_some() {
-                    d.w(SIDE_W).flex_none().border_r_1().border_color(c.border)
-                } else {
-                    d.flex_grow(1.)
-                }
-            })
-            .child(section_header("MESSAGES", c))
-            .child(
-                div()
-                    .id("messages-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(c.fg)
-                    .child(self.status.clone()),
-            );
-
-        h_flex()
-            .size_full()
-            .overflow_hidden()
-            .bg(c.messages)
-            .border_t_1()
-            .border_color(c.border)
-            .when(self.settings.show_query_log, |d| d.child(log_panel))
-            .when(show_right, |d| d.child(right))
-            .children(terminal.map(|t| Self::terminal_pane(t, c, cx)))
-    }
-
-    /// The terminal's pane: what it runs in the header, with a button that
-    /// ends it; the view itself in the theme's colors (see `terminal.rs`).
-    fn terminal_pane(
-        term: &crate::terminal::Terminal,
-        c: Colors,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let header = section_header("TERMINAL", c)
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .font_weight(FontWeight::NORMAL)
-                    .child(term.command.clone()),
-            )
-            .child(
-                div()
-                    .id("terminal-close")
-                    .flex_none()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c.hover))
-                    .child(Icon::empty().path("icons/close.svg").xsmall())
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Close terminal (ends the shell)")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_terminal(window, cx)
-                    })),
-            );
-        // The view fills its box with `size_full`; an absolutely inset box has
-        // a definite size for those percentages to resolve against at any
-        // scale (see the editor-split note in docs/dev/gpui.md).
-        let body = div()
-            .flex_1()
-            .min_h(px(0.))
-            .relative()
-            .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .child(term.view.clone()),
-            );
-        v_flex()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .overflow_hidden()
-            .child(header)
-            .child(body)
-    }
-
     /// Zed-style status bar along the window's bottom edge: toggles for the
     /// bottom panels (lit while open) and — while Messages is hidden — the
     /// latest message, so hiding it doesn't hide what just happened.
@@ -2439,7 +2291,7 @@ impl Workspace {
                     "icons/square-terminal.svg",
                     "Terminal",
                     &ToggleTerminal,
-                    self.terminal_shown(),
+                    self.terminal_shown(cx),
                 )
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -3399,9 +3251,9 @@ impl Render for Workspace {
         // Hidden from the status bar, the bottom panel stays in the group as an
         // invisible panel (so its height is remembered for the next show) and
         // the top one, uncapped, fills the space.
-        let bottom = self.bottom_visible();
+        let bottom = self.bottom_visible(cx);
         // A terminal wants more height than the log / messages do.
-        let bottom_max = if self.terminal_shown() {
+        let bottom_max = if self.terminal_shown(cx) {
             px(1000.)
         } else {
             px(460.)

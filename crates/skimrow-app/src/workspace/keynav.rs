@@ -799,16 +799,6 @@ pub(super) fn parent_index(nodes: &[FlatNode], ix: usize) -> Option<usize> {
 impl Workspace {
     // ---- panes / tabs ------------------------------------------------------
 
-    /// Whether the embedded terminal holds keyboard focus — the pane/tab chords
-    /// are ordinary shell keys there and must be left to it.
-    pub(super) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
-        self.terminal_open
-            && self
-                .terminal
-                .as_ref()
-                .is_some_and(|t| t.view.read(cx).focus_handle().is_focused(window))
-    }
-
     pub(super) fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.toggle_modal(Modal::Shortcuts, cx);
     }

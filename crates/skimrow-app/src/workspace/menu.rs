@@ -397,7 +397,7 @@ impl Workspace {
                 .checked(self.settings.show_messages)
                 .into(),
             item("Terminal", ToggleTerminal)
-                .checked(self.terminal_shown())
+                .checked(self.terminal_shown(cx))
                 .into(),
             Entry::Separator,
             submenu(
