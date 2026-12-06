@@ -1505,7 +1505,22 @@ impl Workspace {
         self.run_after(then, window, cx);
     }
 
+    /// Go on with a closing step once its questions are answered — unless
+    /// it is one that ends the work still running (Quit, closing the window,
+    /// a restart): that is asked about last.
     pub(super) fn run_after(
+        &mut self,
+        then: AfterUnsaved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ask_interrupts(&then, cx) {
+            self.finish_closing(then, window, cx);
+        }
+    }
+
+    /// The closing step itself, every question answered.
+    pub(super) fn finish_closing(
         &mut self,
         then: AfterUnsaved,
         window: &mut Window,
@@ -1522,8 +1537,52 @@ impl Workspace {
             AfterUnsaved::CloseWindow => self.close_window_now(window, cx),
             AfterUnsaved::Disconnect => self.disconnect_now(cx),
             AfterUnsaved::Quit => self.quit_now(window, cx),
-            AfterUnsaved::Restart => self.restart_now(window, cx),
+            AfterUnsaved::Restart => self.install_and_restart(window, cx),
         }
+    }
+
+    /// What quitting, closing the window or restarting would cut short — an
+    /// open transaction (rolled back), a running query, changes being
+    /// applied. One line per tab.
+    pub(super) fn closing_interrupts(&self, cx: &App) -> Vec<String> {
+        self.all_tabs(cx)
+            .filter_map(|t| {
+                let mut what = Vec::new();
+                if t.in_transaction {
+                    what.push("an open transaction");
+                }
+                if t.applying.is_some() {
+                    what.push("changes being applied");
+                } else if t.running {
+                    what.push("a running query");
+                }
+                (!what.is_empty()).then(|| format!("“{}”: {}", t.title, what.join(", ")))
+            })
+            .collect()
+    }
+
+    /// Before quitting, closing the window or restarting: when that would end
+    /// an open transaction or a running query, ask (`ConfirmInterrupt`) and
+    /// return true. Other closing steps don't ask this.
+    pub(super) fn ask_interrupts(&mut self, then: &AfterUnsaved, cx: &mut Context<Self>) -> bool {
+        let ends_the_app = matches!(
+            then,
+            AfterUnsaved::Quit | AfterUnsaved::CloseWindow | AfterUnsaved::Restart
+        );
+        if !ends_the_app || self.closing_interrupts(cx).is_empty() {
+            return false;
+        }
+        self.show_modal(Modal::ConfirmInterrupt(then.clone()), cx);
+        true
+    }
+
+    /// The dialog's Quit / Close / Restart: do it.
+    pub(super) fn confirm_interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::ConfirmInterrupt(then)) = self.modal.take() else {
+            return;
+        };
+        cx.notify();
+        self.finish_closing(then, window, cx);
     }
 
     /// The window is closing (its × or the OS's): true = go ahead; false =
@@ -1534,9 +1593,10 @@ impl Workspace {
     }
 
     /// Before a step that closes the tabs `ids` (closing them, the window,
-    /// quitting, switching or closing the connection): ask about their staged
-    /// changes (`discard.rs`), then their unsaved files. True = asked: the
-    /// dialogs do `then` once answered. False = nothing to lose, go ahead.
+    /// quitting, restarting, switching or closing the connection): ask about
+    /// their staged changes (`discard.rs`), then their unsaved files, then —
+    /// when the app ends — what is still running. True = asked: the dialogs
+    /// do `then` once answered. False = nothing to lose, go ahead.
     pub(super) fn ask_before_closing(
         &mut self,
         ids: &[u64],
@@ -1547,7 +1607,9 @@ impl Workspace {
             ids: ids.to_vec(),
             then: then.clone(),
         };
-        self.ask_discard(ids, close, cx) || self.ask_unsaved(ids, then, cx)
+        self.ask_discard(ids, close, cx)
+            || self.ask_unsaved(ids, then.clone(), cx)
+            || self.ask_interrupts(&then, cx)
     }
 
     /// Close the window now: what the close paths keep (geometry, tabs,
@@ -1947,6 +2009,68 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    /// Quitting or closing the window with an open transaction or a running
+    /// query asks first (they'd be rolled back / stopped); Cancel keeps the
+    /// window, the button goes on with the step. Closing a tab doesn't ask.
+    #[gpui::test]
+    fn quitting_or_closing_asks_about_running_work(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.close_modal(cx);
+                let id = seed_query_tab(ws, window, cx);
+                ws.with_tab(id, cx, |t| t.in_transaction = true);
+                assert_eq!(ws.closing_interrupts(cx).len(), 1);
+
+                ws.quit(window, cx);
+                assert!(matches!(
+                    ws.modal,
+                    Some(Modal::ConfirmInterrupt(AfterUnsaved::Quit))
+                ));
+                ws.close_modal(cx);
+
+                assert!(!ws.request_close_window(cx), "the window stays, asking");
+                assert!(matches!(
+                    ws.modal,
+                    Some(Modal::ConfirmInterrupt(AfterUnsaved::CloseWindow))
+                ));
+                ws.close_modal(cx);
+
+                // Nothing running: no question.
+                ws.with_tab(id, cx, |t| t.in_transaction = false);
+                assert!(ws.closing_interrupts(cx).is_empty());
+                assert!(ws.request_close_window(cx));
+                ws.with_tab(id, cx, |t| t.running = true);
+                assert!(!ws.request_close_window(cx));
+                ws.close_modal(cx);
+
+                // Closing the tab itself isn't asked about here.
+                ws.close_tab(id, cx);
+                assert!(ws.modal.is_none() && ws.tabs.is_empty());
+            })
+            .unwrap();
+    }
+
+    /// The question's Close closes the window.
+    #[gpui::test]
+    fn closing_anyway_closes_the_window(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                ws.close_modal(cx);
+                let id = seed_query_tab(ws, window, cx);
+                ws.with_tab(id, cx, |t| t.in_transaction = true);
+                assert!(!ws.request_close_window(cx));
+                ws.confirm_interrupt(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            window.update(cx, |_, _, _| ()).is_err(),
+            "the window is gone"
+        );
     }
 
     #[gpui::test]

@@ -13,8 +13,8 @@ use gpui_component::input::{IndentInline, OutdentInline};
 use gpui_component::table::DataTable;
 use gpui_component::{ActiveTheme, Selectable as _};
 use view::{
-    fill, loader_icon, spinner, split_handle, tree_icon, value_size, weighted, EditorSplitDrag,
-    ValueSplitDrag, PENDING_BLUE, TX_AMBER,
+    fill, loader_icon, spinner, split_handle, tool_button, tree_icon, value_size, weighted,
+    EditorSplitDrag, ValueSplitDrag, PENDING_BLUE, TX_AMBER,
 };
 
 /// The workspace, from a tab's drawing: its buttons' handlers.
@@ -116,27 +116,23 @@ fn render_tab_body(
 
     // Run toggles to Stop while a query is in flight.
     let run_btn = if tab.running {
-        Button::new("run")
-            .ghost()
-            .tab_stop(false)
-            .icon(
-                Icon::empty()
-                    .path("icons/circle-x.svg")
-                    .text_color(rgba(0xef4444ff)),
-            )
-            .tooltip_with_action("Stop", &CancelQuery, None)
-            .on_click(ws.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
+        tool_button(
+            "run",
+            Icon::empty()
+                .path("icons/circle-x.svg")
+                .text_color(rgba(0xef4444ff)),
+        )
+        .tooltip_with_action("Stop", &CancelQuery, None)
+        .on_click(ws.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
     } else {
-        Button::new("run")
-            .ghost()
-            .tab_stop(false)
-            .icon(
-                Icon::empty()
-                    .path("icons/play.svg")
-                    .text_color(rgba(0x22c55eff)),
-            )
-            .tooltip_with_action("Run", &RunQuery, None)
-            .on_click(ws.listener(|this, _: &ClickEvent, _, cx| this.run_active_tab(cx)))
+        tool_button(
+            "run",
+            Icon::empty()
+                .path("icons/play.svg")
+                .text_color(rgba(0x22c55eff)),
+        )
+        .tooltip_with_action("Run", &RunQuery, None)
+        .on_click(ws.listener(|this, _: &ClickEvent, _, cx| this.run_active_tab(cx)))
     };
 
     // +/- always visible; disabled when the result isn't editable / no row is
@@ -168,36 +164,28 @@ fn render_tab_body(
         // Staged changes: review + apply them (one transaction). Refresh
         // drops them; Ctrl+Z / Ctrl+Y step through them one at a time.
         .child(
-            Button::new("apply-changes")
-                .ghost()
-                .tab_stop(false)
-                .icon(
-                    Icon::empty()
-                        .path("icons/check.svg")
-                        .when(can_apply, |i| i.text_color(rgba(0x22c55eff))),
-                )
-                .tooltip_with_action("Apply changes", &ApplyEdits, None)
-                .disabled(!can_apply)
-                .on_click(
-                    ws.listener(move |this, _: &ClickEvent, _, cx| this.request_apply(tab_id, cx)),
-                ),
+            tool_button(
+                "apply-changes",
+                Icon::empty()
+                    .path("icons/check.svg")
+                    .when(can_apply, |i| i.text_color(rgba(0x22c55eff))),
+            )
+            .tooltip_with_action("Apply changes", &ApplyEdits, None)
+            .disabled(!can_apply)
+            .on_click(
+                ws.listener(move |this, _: &ClickEvent, _, cx| this.request_apply(tab_id, cx)),
+            ),
         )
         .children(save_button(tab, ws))
         .child(divider())
         .child(
-            Button::new("add-row")
-                .ghost()
-                .tab_stop(false)
-                .icon(IconName::Plus)
+            tool_button("add-row", IconName::Plus)
                 .tooltip_with_action("Add row", &GridAddRow, grid_keys)
                 .disabled(!editable || tab.running)
                 .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| this.add_row(tab_id, cx))),
         )
         .child(
-            Button::new("dup-row")
-                .ghost()
-                .tab_stop(false)
-                .icon(Icon::empty().path("icons/copy-plus.svg"))
+            tool_button("dup-row", Icon::empty().path("icons/copy-plus.svg"))
                 .tooltip_with_action(dup_tip, &GridDuplicateRow, grid_keys)
                 .disabled(!del_enabled)
                 .on_click(
@@ -205,10 +193,7 @@ fn render_tab_body(
                 ),
         )
         .child(
-            Button::new("del-row")
-                .ghost()
-                .tab_stop(false)
-                .icon(del_icon)
+            tool_button("del-row", del_icon)
                 .tooltip_with_action(del_tip, &GridRemoveRows, grid_keys)
                 .disabled(!del_enabled)
                 .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| {
@@ -216,10 +201,7 @@ fn render_tab_body(
                 })),
         )
         .child(
-            Button::new("reload")
-                .ghost()
-                .tab_stop(false)
-                .icon(Icon::empty().path("icons/refresh-cw.svg"))
+            tool_button("reload", Icon::empty().path("icons/refresh-cw.svg"))
                 .tooltip_with_action("Refresh data", &RefreshData, None)
                 .disabled(tab.base_sql.is_none() || tab.running)
                 .on_click(
@@ -234,10 +216,7 @@ fn render_tab_body(
                   tip: &'static str,
                   key: &dyn Action,
                   enabled: bool| {
-        Button::new(id)
-            .ghost()
-            .tab_stop(false)
-            .icon(Icon::empty().path(icon))
+        tool_button(id, Icon::empty().path(icon))
             .tooltip_with_action(tip, key, None)
             .disabled(!enabled)
     };
@@ -474,10 +453,7 @@ fn save_button(tab: &Tab, ws: &Ws) -> Option<Button> {
     let doc = tab.doc()?;
     let tab_id = tab.id;
     Some(
-        Button::new("save-file")
-            .ghost()
-            .tab_stop(false)
-            .icon(Icon::empty().path("icons/save.svg"))
+        tool_button("save-file", Icon::empty().path("icons/save.svg"))
             .loading(doc.saving)
             .loading_icon(loader_icon())
             .tooltip_with_action("Save file", &ApplyEdits, None)
@@ -683,11 +659,8 @@ fn render_messages(tab: &Tab, alone: bool, c: Colors, ws: &Ws) -> Option<impl In
                 }),
         )
         .child(
-            Button::new("close-messages")
-                .ghost()
+            tool_button("close-messages", Icon::empty().path("icons/close.svg"))
                 .xsmall()
-                .tab_stop(false)
-                .icon(Icon::empty().path("icons/close.svg"))
                 .tooltip("Dismiss")
                 .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| {
                     this.dismiss_messages(tab_id, cx)
@@ -726,10 +699,7 @@ fn export_button(
     format: skimrow_config::ExportFormat,
     ws: &Ws,
 ) -> impl IntoElement {
-    Button::new("export")
-        .ghost()
-        .tab_stop(false)
-        .icon(Icon::empty().path("icons/download.svg"))
+    tool_button("export", Icon::empty().path("icons/download.svg"))
         .tooltip_with_action(
             format!(
                 "Export result as {} (format: Settings)",
@@ -870,11 +840,8 @@ fn render_run_error(tab: &Tab, c: Colors, ws: &Ws, cx: &App) -> Option<impl Into
                     .child(code)
             }))
             .child(
-                Button::new("run-error-close")
-                    .ghost()
+                tool_button("run-error-close", Icon::empty().path("icons/close.svg"))
                     .xsmall()
-                    .tab_stop(false)
-                    .icon(Icon::empty().path("icons/close.svg"))
                     .tooltip("Dismiss")
                     .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| {
                         this.dismiss_run_error(tab_id, cx)
@@ -917,19 +884,19 @@ fn render_filter_bar(
         };
         let clear = (clearable && !state.value().is_empty()).then(|| {
             let input = input.clone();
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .tab_stop(false)
-                .icon(Icon::empty().path("icons/close.svg").text_color(c.fg_dim))
-                .tooltip("Clear")
-                .on_click(ws.listener(move |this, _: &ClickEvent, window, cx| {
-                    input.update(cx, |i, cx| {
-                        i.replace_all("", window, cx);
-                        i.focus(window, cx);
-                    });
-                    this.apply_where(tab_id, cx);
-                }))
+            tool_button(
+                id,
+                Icon::empty().path("icons/close.svg").text_color(c.fg_dim),
+            )
+            .xsmall()
+            .tooltip("Clear")
+            .on_click(ws.listener(move |this, _: &ClickEvent, window, cx| {
+                input.update(cx, |i, cx| {
+                    i.replace_all("", window, cx);
+                    i.focus(window, cx);
+                });
+                this.apply_where(tab_id, cx);
+            }))
         });
         h_flex()
             .h(px(24.))
@@ -1047,10 +1014,7 @@ fn render_pager(tab: &Tab, c: Colors, ws: &Ws, cx: &App) -> impl IntoElement {
                 key: &dyn Action,
                 to: PageMove,
                 on: bool| {
-        Button::new(id)
-            .ghost()
-            .tab_stop(false)
-            .icon(Icon::empty().path(icon))
+        tool_button(id, Icon::empty().path(icon))
             .tooltip_with_action(tip, key, None)
             .disabled(!on)
             .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| this.go_page(tab_id, to, cx)))
@@ -1279,14 +1243,14 @@ fn plan_view(
                         }),
                 )
                 .child(
-                    Button::new("close-plan")
-                        .ghost()
-                        .tab_stop(false)
-                        .icon(Icon::empty().path("icons/close.svg").text_color(c.fg))
-                        .tooltip("Close plan")
-                        .on_click(ws.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.close_plan(tab_id, cx)
-                        })),
+                    tool_button(
+                        "close-plan",
+                        Icon::empty().path("icons/close.svg").text_color(c.fg),
+                    )
+                    .tooltip("Close plan")
+                    .on_click(
+                        ws.listener(move |this, _: &ClickEvent, _, cx| this.close_plan(tab_id, cx)),
+                    ),
                 ),
         )
         .child(

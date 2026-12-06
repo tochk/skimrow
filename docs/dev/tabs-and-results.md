@@ -38,7 +38,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
     `"col" ASC|DESC` into `order_input` and regenerates — so the ORDER BY text field (next
     to WHERE in the table toolbar, Enter re-runs) is the single source of truth, and typing
     in it clears `sort_state` (header arrows off). Do NOT re-parse the previous SQL. Query /
-    Scratch tabs sort arbitrary user SQL, so they still use `util::order_by_sql`'s
+    Scratch tabs sort arbitrary user SQL, so they still use `util::order_by_sql` (→ `skimrow_sql::ordered_by`)'s
     `SELECT * FROM (<base>) AS _skimrow ORDER BY …` wrapper (LIMIT hoisted out).
   - Every result / edit method takes a `tab_id`; toolbar / action callers pass
     `active_id(cx)`. `cell_input` stays SHARED on `Workspace` (only the active tab edits
@@ -136,7 +136,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   (`fit_gutter` widens it for 7+ digit numbers) and the label, so page 2 counts from 501.
   **Far pages are read from the end**: OFFSET makes Postgres walk every skipped row, so
   with the total known, a page nearer the end than the start runs with the ORDER BY
-  reversed (`util::reverse_order`; bails on `USING`, comments, `$$`) and OFFSET = rows
+  reversed (`skimrow_sql::reverse_order`; bails on `USING`, comments, `$$`) and OFFSET = rows
   AFTER it — the last page has none, instant with an index (10M rows: 1ms vs 700ms).
   `TableSql.reversed` says so; `run_sql` flips the rows back (`table_page_of` →
   `Tab.last_page`, so a reload of `last_sql` after Apply still knows). No ORDER BY = no
@@ -155,7 +155,7 @@ The center pane's tabs, their toolbar, the loader, paging, Table-tab filters and
   (`Tab.messages: Vec<grid::RunMessage>`, `tab_view.rs::render_messages`): one line per such
   statement — `UPDATE  3 rows affected  4 ms`, `CREATE TABLE  done`. The driver gives only the
   row count (`CommandComplete(u64)`), so the name comes from the statement's text
-  (`util::command_tag`; `util::statements` = `statement_spans` minus blank / comment-only ones,
+  (`skimrow_sql::command_tag`; `skimrow_sql::statements` = `statement_spans` minus blank / comment-only ones,
   matched 1:1 with the `Done` events — counts differ → "Statement"). `drain_query` keeps the
   LAST result set (a `Columns` event clears earlier rows; it used to append them under the
   last headers) and a `Finished` per statement; above a grid the messages keep to a few

@@ -7168,8 +7168,8 @@ dependencies = [
  "serde_json",
  "skimrow-config",
  "skimrow-db",
+ "skimrow-sql",
  "skimrow-update",
- "sqlformat",
 ]
 
 [[package]]
@@ -7195,10 +7195,18 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile",
  "serde",
+ "skimrow-sql",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+]
+
+[[package]]
+name = "skimrow-sql"
+version = "0.12.0"
+dependencies = [
+ "sqlformat",
 ]
 
 [[package]]

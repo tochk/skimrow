@@ -2,13 +2,13 @@
 
 Run / Format in the editors, the `sqls` completion client, and where errors are shown. Part of the agent notes — see `AGENTS.md`.
 
-- **SQL editor extras**: `Format` button/palette → `sqlformat` crate (`util::format_sql`,
+- **SQL editor extras**: `Format` button/palette → `sqlformat` crate (`skimrow_sql::format_sql`,
   2-space, uppercased keywords) rewrites the editor via `EditorState::replace_all` (needs
-  `&mut Window`). It formats ONE STATEMENT AT A TIME (split by `util::statement_spans`, the
+  `&mut Window`). It formats ONE STATEMENT AT A TIME (split by `skimrow_sql::statement_spans`, the
   same scanner `statement_range` uses) and re-joins them keeping the original count of blank
   lines between statements, minimum one (the user's ask) — `sqlformat` on the whole text
   puts statements on consecutive lines. A `--` comment on the line a statement ends on is
-  kept on that line. **Format keeps the cursor** (the user's ask): `util::map_offset` lines up
+  kept on that line. **Format keeps the cursor** (the user's ask): `skimrow_sql::map_offset` lines up
   old/new text by their non-whitespace chars (case-insensitive, skipping a few one side
   dropped, e.g. an empty statement's `;`) → `set_selected_range` after `replace_all` (which
   resets to the top). Its line is put back at the same SCREEN row via `set_scroll_offset`:
@@ -16,11 +16,11 @@ Run / Format in the editors, the `sqls` completion client, and where errors are 
   in a long script, while a set offset is clamped by the next layout of the new text.
   Run / Ctrl+Enter (and Explain) run the **selection** if it holds any SQL (trimmed + final
   `;` dropped, may be several statements — one simple-query submission), else the
-  **statement under the cursor**: `util::run_range` → `util::statement_range(sql,
+  **statement under the cursor**: `skimrow_sql::run_range` → `skimrow_sql::statement_range(sql,
   cursor_byte_offset)`, which splits on top-level `;` honoring
   `'`/`"` quotes, `--`/`/* */` comments, and `$tag$` dollar-quoting (`EditorState::cursor()` /
   `selected_range()` give byte offsets). A multi-statement run is NOT `describe`d
-  (`describe_async` skips unless `util::statements` = 1): the prepare always fails on several
+  (`describe_async` skips unless `skimrow_sql::statements` = 1): the prepare always fails on several
   statements, and inside a transaction the run left open (`begin; update …`) that error would
   ABORT it. **Syntax highlight is a feature flag**: gpui-component's `tree-sitter-sql` feature
   (Cargo.toml) provides the grammar for `EditorState::language("sql")`. Don't enable the
@@ -91,7 +91,7 @@ Run / Format in the editors, the `sqls` completion client, and where errors are 
 - **Error marks** (`query.rs::mark_failure`): a failed run is put back where it failed using
   Postgres' 1-based character `position` (`DbError::Postgres`). Editor runs remember the
   statement + its byte offset (`EditorPane.last_run`); the token at the position
-  (`util::error_span`) gets a diagnostic (red squiggle, hover = message + DETAIL/HINT) —
+  (`skimrow_sql::error_span`) gets a diagnostic (red squiggle, hover = message + DETAIL/HINT) —
   editors only (`EditorState::diagnostics_mut`). Table tabs map the position onto
   their generated SQL (`tabs.rs::TableSql`) and redden WHERE or ORDER BY. Diagnostics are
   byte offsets into the text they were made for: `grid::clear_marks` drops them on EVERY

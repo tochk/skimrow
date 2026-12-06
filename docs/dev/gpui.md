@@ -27,7 +27,7 @@ UI-framework behaviour that fails silently or only at runtime, and the fixes in 
     keep the requests in `Unserved.held`); never `DbHandle::spawn()`, and no reader thread
     that hits EOF. `test_support::unserved_workspace` builds one.
 
-- **Custom (Zed-style) title bar** lives in `view.rs::render_titlebar` (not
+- **Custom (Zed-style) title bar** lives in `chrome.rs::render_titlebar` (not
   the gpui-component `TitleBar`). Window opens borderless via
   `gpui_component::TitleBar::title_bar_options()` in `main.rs` (`appears_transparent`
   → gpui sets `hide_title_bar`, killing the native frame on Win/Linux).

@@ -34,10 +34,11 @@ pub(super) enum Modal {
     ConfirmApply(Confirm),
     /// "Trust this SSH server?" — its host key is new.
     TrustHostKey(Box<TrustHostKey>),
-    /// "Restart to update?" — after the staged-changes and unsaved-files
-    /// questions, when restarting would end an open transaction or a running
-    /// query (`Workspace::restart_interrupts`).
-    ConfirmRestart,
+    /// "Quit skimrow?" / "Close the window?" / "Restart to update?" — the
+    /// closing step's last question, after the staged-changes and
+    /// unsaved-files ones: it would end an open transaction or a running query
+    /// (`Workspace::closing_interrupts`).
+    ConfirmInterrupt(files::AfterUnsaved),
     /// "Save changes to …?" — before a step drops File tabs with unsaved
     /// changes: the tabs and the step.
     ConfirmUnsaved(files::Unsaved),
@@ -155,7 +156,7 @@ impl Workspace {
                 .tabs
                 .iter()
                 .all(|&id| self.tab(id, cx).is_none_or(|t| !t.edits.has_unapplied())),
-            Some(Modal::ConfirmRestart) => {
+            Some(Modal::ConfirmInterrupt(files::AfterUnsaved::Restart)) => {
                 !matches!(self.update_state(cx), UpdateState::Ready { .. })
             }
             _ => false,

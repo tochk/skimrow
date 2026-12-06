@@ -19,10 +19,15 @@ crates/
                streaming query exec, schema introspection, inline-edit statements
                (edit.rs, quote.rs), query editability describe (actor.rs
                run_describe), rustls(ring) TLS, SSH tunnels (ssh.rs). A ConnId owns
-               a connection POOL of sessions (docs/dev/database.md). Feature
+               a connection POOL of sessions: pool.rs decides (no I/O, unit-tested),
+               actor.rs carries it out (docs/dev/database.md). Feature
                `test-support`: the UI tests' DbHandle doubles.
   skimrow-config/  JSON settings (connections, theme, preferences), saved tabs +
                scratch per connection (tabs.rs), OS-keychain passwords (secret.rs).
+  skimrow-sql/     SQL text, no gpui and no database: statement splitting, the
+               statement under the cursor, command tags, ORDER BY wrapping /
+               reversing, error positions, formatting, quoting, the pool's
+               keyword checks. Used by the app and skimrow-db.
   skimrow-update/  self-update, no gpui: GitHub latest-release lookup, download +
                sha256 check, unpack, swap-in install (docs/dev/build-and-release.md).
   skimrow-app/     gpui app (bin `skimrow`): workspace/ (the UI). `Workspace` is the
@@ -67,8 +72,13 @@ crates/
                  settings.rs the Settings dialog (`SettingsPage`) + every setter
                             (`change_settings`)
                  export.rs  CSV/JSON/INSERTs/COPY/TSV export
-                 view.rs    the window: title bar, sidebar, tab strip, status bar,
-                            dialogs, impl Render for Workspace
+                 view.rs    impl Render for Workspace (the layout), the center
+                            pane, the key handlers, shared view helpers
+                            (`tool_button`, `spinner`, `fill` / `weighted`, …)
+                 chrome.rs  title bar, tab strip, status bar
+                 sidebar_view.rs the sidebar: header, schema / file tree rows, menus
+                 dialogs.rs the questions' dialogs, shortcut sheet, palette
+                 conn_view.rs the connections dialog (list + form)
                  colors.rs / util.rs   palette / pure SQL+config helpers
                  test_support.rs       shared #[cfg(test)] fixtures
                Child modules see Workspace's private fields (defined in the

@@ -1241,7 +1241,7 @@ impl Workspace {
             return self.open_file_menu(window, cx);
         }
         let tree = self.tree.read(cx);
-        let Some(meta) = tree.selected_meta(cx).filter(view::has_node_menu) else {
+        let Some(meta) = tree.selected_meta(cx).filter(sidebar_view::has_node_menu) else {
             return;
         };
         let Some(bounds) = tree.sel_bounds.get() else {
@@ -1252,7 +1252,7 @@ impl Workspace {
         let focus = tree.focus.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             // Dismissing hands focus back to the tree.
-            view::node_menu(menu.action_context(focus), &meta, &weak)
+            sidebar_view::node_menu(menu.action_context(focus), &meta, &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.sidebar_menu = None;
@@ -1267,7 +1267,7 @@ impl Workspace {
     /// Shift+F10 / Menu key on the file tree: the selected row's menu.
     fn open_file_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let files = self.files.read(cx);
-        let Some(meta) = files.selected_row(cx).filter(view::has_file_menu) else {
+        let Some(meta) = files.selected_row(cx).filter(sidebar_view::has_file_menu) else {
             return;
         };
         let Some(bounds) = files.sel_bounds.get() else {
@@ -1278,7 +1278,7 @@ impl Workspace {
         let focus = files.focus.clone();
         let root = files.root.clone();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
+            sidebar_view::file_menu(menu.action_context(focus), &meta, root.as_deref(), &weak)
         });
         cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
             this.sidebar_menu = None;

@@ -103,8 +103,8 @@ That was the whole "it starts a terminal first / has no icon" symptom.
   macOS `skimrow.app.zip` → `ditto -x -k`), then the title bar shows ONE button, **Restart to
   update** (`UpdateState::Ready`). Click → a closing step like Quit
   (`request_update_restart`): the staged-changes question ("Discard and restart"), the
-  unsaved-files question, then `ConfirmRestart` only if a restart would end an open
-  transaction or a running query (`restart_interrupts`) → the close-path flushes → `skimrow_update::install` on `background_spawn` → `cx.set_restart_path`
+  unsaved-files question, then `ConfirmInterrupt(Restart)` only if a restart would end an
+  open transaction or a running query (`closing_interrupts`) → the close-path flushes → `skimrow_update::install` on `background_spawn` → `cx.set_restart_path`
   + `cx.restart()` (gpui's own: waits for our pid, relaunches; bash / `open` / PowerShell).
   **Quitting installs a Ready update too** (the user's call, as Zed): `install_on_quit` from
   `on_window_should_close`, the Linux title-bar ×, and `cx.on_app_quit`. Settings → Updates has

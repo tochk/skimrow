@@ -2,7 +2,12 @@
 
 The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the agent notes — see `AGENTS.md`.
 
-- **DB pool** (`skimrow-db/src/actor.rs`). Postgres runs ONE statement at a time per
+- **DB pool** (`skimrow-db/src/pool.rs` decides, `actor.rs` carries it out). `Pool` holds
+  the bookkeeping and makes every decision — which job starts on which connection, how many
+  to dial, what a returned connection becomes, which idle ones close — with no I/O; it's
+  generic over the connection and the job, and unit-tested with stand-ins. `ConnState::pump`
+  turns its `Plan` into spawned runs and dials; their results come back as `Command`s and
+  go into `Pool::dialed` / `job_done`. Postgres runs ONE statement at a time per
   connection, and skimrow used to have one connection: every tab, the tree, describe and the
   pager's count queued on it (a 30s count froze every other tab), and `cancel` hit whatever
   that connection happened to be running — often ANOTHER tab's query ("other tabs stop
@@ -19,17 +24,17 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   - **Transaction pinning.** A run that leaves a transaction open keeps its connection
     pinned to its session until a later run ends it, or the session closes (connection
     closed → server rolls back). Detected exactly: after a run that MIGHT begin one
-    (`may_begin`: mentions BEGIN/START) or ran pinned, `in_transaction` asks
+    (`skimrow_sql::may_begin`: mentions BEGIN/START) or ran pinned, `in_transaction` asks
     `SELECT now() <> statement_timestamp()` (inside a block `now()` is the block's start;
     error 25P02 = aborted block, still in it) — tokio-postgres drops the protocol's
     ReadyForQuery status byte, so there's no direct way. Reported to the UI as
     `QueryEvent::Transaction(bool)` (always sent last for queries) → `Tab.in_transaction`
     → amber dot on the chip + "Transaction open" toolbar badge. Pinned connections sit
-    OUTSIDE the pool size (`ConnState.pinned`), so a forgotten BEGIN can't starve the rest.
+    OUTSIDE the pool size (`Pool.pinned`), so a forgotten BEGIN can't starve the rest.
     A job on a pinned session knows it (`Ran.in_transaction` → `execute`): Apply then
     runs as a savepoint inside the user's transaction, never `BEGIN … COMMIT` (see
     `editing.md`).
-  - **No other session state survives.** `may_change_session` (SET, temp, PREPARE,
+  - **No other session state survives.** `skimrow_sql::may_change_session` (SET, temp, PREPARE,
     LISTEN, DECLARE, advisory locks — whole-word, any case; a hit in a string just costs a
     round trip) marks the connection dirty — kept across a pinned stretch, so a temp table
     made inside a transaction is caught when it ends — and it's `DISCARD ALL`ed before
@@ -60,7 +65,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
     Init SQL runs in `dial` AND again after `DISCARD ALL` (which resets SETs; startup `-c`
     params survive it, being the session defaults) — failing there retires the connection.
     Editing the LIVE connection's setup only: `DbHandle::set_setup` dials a TRIAL connection
-    first (error → shown in the form, nothing saved), then bumps `ConnState.gen`: idle
+    first (error → shown in the form, nothing saved), then bumps `Pool.gen`: idle
     connections close now, busy ones as they come back (`Pooled.gen` mismatch), pinned ones
     once their transaction ends. Changing what it connects to (host/port/db/user/ssl/password)
     reconnects instead.
@@ -73,7 +78,7 @@ The data layer (`crates/skimrow-db`) and the connect flow around it. Part of the
   user SQL or the `now() <> statement_timestamp()` check.
 
 - **Slow networks / connecting** (`connection.rs`: the `Connection` entity, `start`,
-  `Connecting`; `view.rs::connecting_body`). A connect is `Connection.connecting:
+  `Connecting`; `sidebar_view.rs::connecting_body`). A connect is `Connection.connecting:
   Some(Connecting { gen, name, phase, since, task })` from the click until the first schema list lands: the sidebar body shows a
   spinner + Cancel, after 5s the PHASE + counter (`ConnPhase::{Keychain, Certificates,
   SshTunnel, Server, Schemas}` — the worker reports the middle three through
