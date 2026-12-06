@@ -15,6 +15,11 @@ the linked notes (`docs/dev/`) have the details and the reasons.
   connection — with Cancel / Discard (no Apply button) and a Settings checkbox to
   turn it off. The pager isn't disabled over staged edits any more: it asks.
   (`editing.md`)
+- **Quit, closing the window and Restart to update ask before they end an open
+  transaction or a running query** ("Quit skimrow?", Cancel / Quit), after the
+  staged-edits and unsaved-files questions. Closing a tab, switching or closing
+  the connection don't. macOS Cmd+Q from the app menu can't be stopped and isn't
+  treated as a bug. (`workspace.md`)
 - **Undo / redo of staged edits** by key and palette only, no toolbar buttons.
   (`editing.md`)
 - **No second run while one is on** in a tab: it would only queue behind the
