@@ -46,6 +46,32 @@ pub(super) fn editable_tab(ws: &mut Workspace, tab_id: u64, headers: Vec<&str>, 
     tab.edit_cols = headers.iter().map(|s| Some(s.to_string())).collect();
 }
 
+/// An editable `widget(id smallint, ok bool, n smallint)` of 4 rows — `ok` is
+/// true, false, NULL, true — drawn in its grid, which has the focus and the
+/// cursor on row 0's `ok`.
+pub(super) fn typed_tab(
+    ws: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> u64 {
+    let text = |s: &str| CellValue::Text(s.into());
+    let headers = vec!["id", "ok", "n"];
+    let id = seed_query_tab(ws, window, cx);
+    editable_tab(ws, id, headers, cx);
+    ws.tab_mut(id, cx).expect("tab").col_types =
+        vec![ColumnType::Int2, ColumnType::Bool, ColumnType::Int2];
+    let rows = [text("t"), text("f"), CellValue::Null, text("t")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ok)| vec![text(&i.to_string()), ok, text("5")])
+        .collect();
+    load_rows(ws, id, rows, cx);
+    show_result(ws, id, cx);
+    ws.set_cursor(id, 0, 1, cx);
+    ws.focus_grid(window, cx);
+    id
+}
+
 /// Give `tab_id` `rows` as a loaded result, nothing staged on it (as a run
 /// leaves it).
 pub(super) fn load_rows(ws: &mut Workspace, tab_id: u64, rows: Vec<Vec<CellValue>>, cx: &mut App) {

@@ -37,8 +37,8 @@ use crate::pool::{self, Pool, PoolConn, PoolJob, Ran};
 use crate::ssh::Tunnel;
 use crate::tls::make_connector;
 use crate::{
-    edit, query, ApplyOutcome, ConnId, ConnSetup, ConnectionConfig, DbError, DescribedResult,
-    EditTarget, QueryEvent, RowEdit,
+    edit, query, ApplyOutcome, ColumnType, ConnId, ConnSetup, ConnectionConfig, DbError,
+    DescribedResult, EditSource, EditTarget, QueryEvent, RowEdit,
 };
 use skimrow_sql::{may_begin, may_change_session};
 use std::collections::HashMap;
@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::{Client, Column, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// Pool size of a new connection (`DbHandle::set_pool_size` changes it).
@@ -812,8 +812,9 @@ impl DbHandle {
         rx.await.unwrap_or_else(|_| failed(DbError::WorkerGone))
     }
 
-    /// Describe a query's editability (single source table + PK + per-column
-    /// real names). Returns `None` if the result is not editable.
+    /// Describe a query's result: each column's type, and its editability
+    /// (single source table + PK + per-column real names). Returns `None` for
+    /// SQL that isn't one statement returning rows.
     pub async fn describe(
         &self,
         session: impl Into<Session>,
@@ -1189,12 +1190,11 @@ async fn worker(tx: mpsc::UnboundedSender<Command>, mut rx: mpsc::UnboundedRecei
     }
 }
 
-/// Determine whether a query's result maps to a single table with a known PK,
-/// so its rows can be edited. Uses a prepared-statement describe for per-column
-/// source `table_oid`/`column_id`, then resolves the table + PK from the catalog.
+/// A query's column types, and whether its rows can be edited
+/// ([`edit_source`]). Uses a prepared-statement describe.
 async fn run_describe(client: &Client, sql: &str) -> Result<Option<DescribedResult>, DbError> {
     // Prepare only works for a single statement; multi-statement / utility SQL
-    // is treated as not-editable.
+    // has nothing to describe.
     let stmt = match client.prepare(sql).await {
         Ok(s) => s,
         Err(_) => return Ok(None),
@@ -1203,7 +1203,19 @@ async fn run_describe(client: &Client, sql: &str) -> Result<Option<DescribedResu
     if cols.is_empty() {
         return Ok(None);
     }
+    Ok(Some(DescribedResult {
+        types: cols
+            .iter()
+            .map(|c| ColumnType::from_pg(c.type_()))
+            .collect(),
+        source: edit_source(client, cols).await?,
+    }))
+}
 
+/// The single table with a known PK that result columns `cols` map to, so
+/// their rows can be edited; `None` if there isn't one. Goes by the columns'
+/// source `table_oid`/`column_id`, resolving the table + PK from the catalog.
+async fn edit_source(client: &Client, cols: &[Column]) -> Result<Option<EditSource>, DbError> {
     // All non-computed columns must come from one table.
     let mut table_oid: Option<u32> = None;
     for c in cols {
@@ -1280,7 +1292,7 @@ async fn run_describe(client: &Client, sql: &str) -> Result<Option<DescribedResu
         return Ok(None);
     }
 
-    Ok(Some(DescribedResult {
+    Ok(Some(EditSource {
         target: EditTarget {
             schema,
             table,

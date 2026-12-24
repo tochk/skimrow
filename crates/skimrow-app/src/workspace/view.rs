@@ -470,6 +470,12 @@ impl Workspace {
             .on_action(
                 cx.listener(|this, _: &GridEditPane, window, cx| this.grid_edit_pane(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &GridToggleBool, window, cx| {
+                    this.grid_toggle_bool(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &GridSetNull, _, cx| this.grid_set_null(cx)))
             .on_action(cx.listener(|this, _: &GridCopyCell, _, cx| this.grid_copy_cell(cx)))
             .on_action(cx.listener(|this, _: &GridPasteCell, _, cx| this.grid_paste_cell(cx)))
             .on_action(cx.listener(|this, _: &GridAddRow, _, cx| this.grid_add_row(cx)))

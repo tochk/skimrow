@@ -65,6 +65,8 @@ actions!(
         GridPrevCell,
         GridEdit,
         GridEditPane,
+        GridToggleBool,
+        GridSetNull,
         GridCopyCell,
         GridDuplicateRow,
         GridPasteCell,
@@ -240,6 +242,8 @@ fn bind_nav_keys(cx: &mut App) {
         KeyBinding::new("enter", GridEdit, GRID),
         KeyBinding::new("f2", GridEdit, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID),
+        KeyBinding::new("space", GridToggleBool, GRID),
+        KeyBinding::new("backspace", GridSetNull, GRID),
         KeyBinding::new("shift-enter", GridEditPane, GRID_EDIT),
         // While the inline input is open: it declines `tab` (single-line), so
         // the key lands here and stages the edit before moving on.
@@ -550,6 +554,10 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
                 "Paste into cell (staged)",
                 Keys::Bound(&[&GridPasteCell], Some("Grid")),
             ),
+            (
+                "Set cell to NULL (staged)",
+                Keys::Bound(&[&GridSetNull], Some("Grid")),
+            ),
             ("Add row", Keys::Bound(&[&GridAddRow], Some("Grid"))),
             (
                 "Duplicate selected rows (staged)",
@@ -560,7 +568,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
                 Keys::Bound(&[&GridRemoveRows], Some("Grid")),
             ),
             (
-                "Row menu: remove, duplicate, copy, paste",
+                "Row menu: remove, duplicate, copy, paste, NULL",
                 Keys::Text("Right click"),
             ),
             (
@@ -573,6 +581,7 @@ pub(super) const SHORTCUTS: &[ShortcutSection] = &[
         "CELL EDITING",
         &[
             ("Edit cell", Keys::Text("Enter / F2 / type")),
+            ("Tick / untick a boolean", Keys::Text("Space / Enter")),
             ("Save and move down", Keys::Text("Enter")),
             ("Save and move sideways", Keys::Text("Tab / Shift+Tab")),
             ("Discard edit", Keys::Text("Esc")),
@@ -1038,19 +1047,47 @@ impl Workspace {
         handled
     }
 
-    /// Enter / F2 / `i`: edit the cell under the cursor.
+    /// Enter / F2 / `i`: edit the cell under the cursor (a checkbox: toggle it).
     pub(super) fn grid_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, (row, col))) = self.active_tab(cx).and_then(|t| Some((t.id, t.cursor?)))
         else {
             return;
         };
+        if self.grid_on_checkbox(cx) {
+            return self.toggle_bool(id, row, col, cx);
+        }
         self.begin_edit(id, row, col, window, cx);
+    }
+
+    /// Whether the cursor is on a checkbox (a boolean cell edits may write).
+    fn grid_on_checkbox(&self, cx: &App) -> bool {
+        self.active_tab(cx)
+            .is_some_and(|t| t.cursor.is_some_and(|(_, col)| edit::is_checkbox(t, col)))
+    }
+
+    /// Space on the grid: toggle a checkbox. On any other cell it's a
+    /// character like the rest: the key goes on to `grid_key_down`.
+    pub(super) fn grid_toggle_bool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid_on_checkbox(cx) {
+            self.grid_edit(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Backspace on the grid: the cursor's cell to NULL.
+    pub(super) fn grid_set_null(&mut self, cx: &mut Context<Self>) {
+        if let Some((id, (row, col))) = self.active_tab(cx).and_then(|t| Some((t.id, t.cursor?))) {
+            self.set_cell_null(id, row, col, cx);
+        }
     }
 
     /// Shift+Enter: edit the cell in the value pane — the cursor's cell, or the
     /// one being edited inline, which moves there with what's typed so far.
+    /// Nothing on a checkbox.
     pub(super) fn grid_edit_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab(cx).is_some_and(|t| t.editing.is_none()) {
+        let closed = self.active_tab(cx).is_some_and(|t| t.editing.is_none());
+        if closed && !self.grid_on_checkbox(cx) {
             self.grid_edit(window, cx);
         }
         if let Some(id) = self.active_id(cx) {
@@ -2006,6 +2043,82 @@ mod tests {
                 ws.open_query_tab(window, cx);
                 let tab = ws.tab(id, cx).unwrap();
                 assert_eq!((tab.editing, tab.edits.pending().len()), (None, 1));
+            })
+            .unwrap();
+    }
+
+    /// Space and Enter toggle a checkbox, Space elsewhere starts typing, and
+    /// Backspace clears a cell. A click on the box toggles, twice for a double
+    /// one; beside it, it only selects.
+    #[gpui::test]
+    fn checkbox_keys_and_clicks(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseDownEvent, MouseUpEvent};
+        let window = new_workspace(cx);
+        cx.update(bind_keys);
+        let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(850.)));
+        let id = window
+            .update(cx, |ws, window, cx| {
+                ws.modal = None;
+                typed_tab(ws, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Its value ("" = NULL) and whether anything is being edited.
+        let ok = |cx: &mut gpui::VisualTestContext, row: usize| {
+            cx.run_until_parked();
+            window
+                .update(cx, |ws, _, cx| {
+                    let value = match cell(ws, id, row, 1, cx) {
+                        CellValue::Text(s) => s,
+                        CellValue::Null => String::new(),
+                    };
+                    (value, ws.tab(id, cx).unwrap().editing.is_some())
+                })
+                .unwrap()
+        };
+        let is = |value: &str| (value.to_string(), false);
+
+        cx.simulate_keystrokes("space");
+        assert_eq!(ok(cx, 0), is("f"));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(ok(cx, 0), is("t"));
+        cx.simulate_keystrokes("x shift-enter");
+        assert_eq!(ok(cx, 0), is("t"));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(ok(cx, 0), is(""));
+
+        let at = cx.debug_bounds("bool-1-1").expect("drawn").center();
+        cx.simulate_click(at, Modifiers::none());
+        assert_eq!(ok(cx, 1), is("t"));
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position: at,
+                button: gpui::MouseButton::Left,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+            let now = if click_count == 1 { "f" } else { "t" };
+            assert_eq!(ok(cx, 1), is(now), "click {click_count}");
+        }
+        let beside = cx.debug_bounds("bool-3-1").expect("drawn").center();
+        cx.simulate_click(beside + gpui::point(px(60.), px(0.)), Modifiers::none());
+        assert_eq!(ok(cx, 3), is("t"));
+        let cursor = window.update(cx, |ws, _, cx| ws.tab(id, cx).unwrap().cursor);
+        assert_eq!(cursor.unwrap(), Some((3, 1)));
+
+        cx.simulate_keystrokes("right space");
+        cx.run_until_parked();
+        window
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tab(id, cx).unwrap().editing, Some((3, 2)));
             })
             .unwrap();
     }

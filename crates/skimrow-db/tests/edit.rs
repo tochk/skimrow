@@ -242,6 +242,7 @@ async fn inserts_leave_generated_columns_to_the_server() {
         .describe(conn, "SELECT * FROM skimrow_edit_dup.t")
         .await
         .expect("describe ok")
+        .and_then(|d| d.source)
         .expect("editable");
 
     db.apply_edits(

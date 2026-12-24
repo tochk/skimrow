@@ -8,8 +8,8 @@ use std::time::Duration;
 pub type ConnId = u64;
 
 /// Description of one result column, from the simple-query row description.
-/// (Editability — the source table and column — comes from a separate
-/// describe, `DbHandle::describe`.)
+/// (Its type and editability — the source table and column — come from a
+/// separate describe, `DbHandle::describe`.)
 #[derive(Debug, Clone)]
 pub struct ColumnMeta {
     pub name: String,

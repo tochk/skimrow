@@ -6,6 +6,7 @@
 //! the UI communicates only through channels and never touches Tokio directly.
 
 mod actor;
+mod coltype;
 mod config;
 mod edit;
 mod error;
@@ -23,8 +24,11 @@ pub use actor::Unserved;
 pub use actor::{
     ConnectPhase, ConnectPhases, Connected, DbHandle, QueryStream, Session, DEFAULT_POOL_SIZE,
 };
+pub use coltype::{parse_bool, ColumnType};
 pub use config::{ConnSetup, ConnectionConfig, SslMode, DEFAULT_CONNECT_TIMEOUT};
-pub use edit::{build_batch, edit_statements, ApplyOutcome, DescribedResult, EditTarget, RowEdit};
+pub use edit::{
+    build_batch, edit_statements, ApplyOutcome, DescribedResult, EditSource, EditTarget, RowEdit,
+};
 pub use error::DbError;
 pub use export::{to_copy, to_csv, to_inserts, to_json, to_tsv, ExportFormat};
 pub use introspect::{

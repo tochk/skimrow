@@ -15,7 +15,7 @@
 //! step: the rows past the loaded ones are the staged INSERTs in staging
 //! order (`insert_slot`), then — always last — the unsaved new row.
 
-use skimrow_db::{CellValue, EditTarget, RowEdit};
+use skimrow_db::{CellValue, ColumnType, EditTarget, RowEdit};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -362,6 +362,29 @@ impl StagedEdits {
         })
     }
 
+    /// Whether cell `(row, col)` holds a staged value its column's type (of
+    /// `types`, by result column) can't take. Only what was changed or added
+    /// here counts — not a loaded value, nor a row staged for deletion.
+    pub(crate) fn is_invalid(&self, types: &[ColumnType], row: usize, col: usize) -> bool {
+        (self.rows.is_changed(row, col) || self.rows.is_added(row))
+            && !self.is_deleted(row)
+            && match (types.get(col), self.rows.cell(row, col)) {
+                (Some(ty), Some(CellValue::Text(text))) => !ty.accepts(text),
+                _ => false,
+            }
+    }
+
+    /// The first such cell, top to bottom: (grid row, result column).
+    pub(crate) fn first_invalid(&self, types: &[ColumnType]) -> Option<(usize, usize)> {
+        let changed = self.rows.changed.keys().copied();
+        let added = (self.rows.loaded_len()..self.rows.len())
+            .flat_map(|row| (0..types.len()).map(move |col| (row, col)));
+        changed
+            .chain(added)
+            .filter(|&(row, col)| self.is_invalid(types, row, col))
+            .min()
+    }
+
     /// What − does to grid row `row`, as a menu / tooltip label.
     pub(crate) fn remove_label(&self, row: usize) -> &'static str {
         if self.new_row() == Some(row) {
@@ -609,6 +632,49 @@ impl StagedEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value the column can't take counts where it was changed or added —
+    /// not as loaded, nor in a row staged for deletion; putting the value
+    /// right clears it.
+    #[test]
+    fn invalid_values_are_the_changed_and_added_ones() {
+        let types = [ColumnType::Int2, ColumnType::Int2];
+        let target = target();
+        let cols = ["id", "n"].map(|c| Some(c.to_string()));
+        let ctx = EditCtx {
+            target: &target,
+            cols: &cols,
+        };
+        let text = |s: &str| CellValue::Text(s.into());
+        let mut edits = StagedEdits::new(vec![
+            vec![text("1"), text("loaded")],
+            vec![text("2"), text("5")],
+        ]);
+        assert_eq!(edits.first_invalid(&types), None, "as loaded");
+
+        edits.set_cell(ctx, 1, 1, text("99999"));
+        assert!(edits.is_invalid(&types, 1, 1));
+        assert_eq!(edits.first_invalid(&types), Some((1, 1)));
+        assert_eq!(edits.first_invalid(&[]), None, "types not known");
+        edits.remove_row(ctx, 1);
+        assert_eq!(edits.first_invalid(&types), None, "the row goes");
+        edits.remove_row(ctx, 1);
+        assert_eq!(edits.first_invalid(&types), Some((1, 1)), "taken back");
+        edits.set_cell(ctx, 1, 1, CellValue::Null);
+        assert_eq!(edits.first_invalid(&types), None);
+
+        // An added row, below: the first one is the topmost.
+        let row = edits.open_new_row(2);
+        assert_eq!(edits.first_invalid(&types), None, "an empty row");
+        edits.set_cell(ctx, row, 1, text("abc"));
+        assert_eq!(edits.first_invalid(&types), Some((2, 1)));
+        edits.save_new_row(ctx);
+        edits.set_cell(ctx, 0, 1, text("x"));
+        assert_eq!(edits.first_invalid(&types), Some((0, 1)));
+        edits.set_cell(ctx, 0, 1, text("7"));
+        edits.remove_row(ctx, row);
+        assert_eq!(edits.first_invalid(&types), None);
+    }
 
     fn text(s: &str) -> CellValue {
         CellValue::Text(s.into())

@@ -540,6 +540,10 @@ impl Workspace {
                 .keys_in(grid_keys)
                 .enabled(grid && editable)
                 .into(),
+            item("Set Cell to NULL", GridSetNull)
+                .keys_in(grid_keys)
+                .enabled(grid && editable)
+                .into(),
             Entry::Separator,
             submenu("Page", pages, table_tab.is_some()),
         ];

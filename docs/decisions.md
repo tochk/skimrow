@@ -20,6 +20,11 @@ the linked notes (`docs/dev/`) have the details and the reasons.
   staged-edits and unsaved-files questions. Closing a tab, switching or closing
   the connection don't. macOS Cmd+Q from the app menu can't be stopped and isn't
   treated as a bug. (`workspace.md`)
+- **Booleans are checkboxes** in editable cells, true / false in read-only ones;
+  a click on the box toggles it, beside it only selects. NULL becomes true, and
+  only "Set to NULL" goes back. Copy and export keep `t` / `f`. (`editing.md`)
+- **A number its column can't take** turns red and blocks Apply; what only some
+  server versions accept is left to the server. (`editing.md`)
 - **Undo / redo of staged edits** by key and palette only, no toolbar buttons.
   (`editing.md`)
 - **No second run while one is on** in a tab: it would only queue behind the
@@ -56,7 +61,7 @@ the linked notes (`docs/dev/`) have the details and the reasons.
 - **Grid rows select like Explorer**: Shift for a range, Ctrl+click to toggle,
   drag over rows. − and Ctrl+D act on the whole selection. (`editing.md`)
 - **Row menu** on a right click: remove / duplicate the row(s), copy / paste
-  the value. Duplicate stages its INSERT at once. (`editing.md`)
+  the value, set it to NULL (Backspace). Duplicate stages its INSERT at once. (`editing.md`)
 - **Application menu** as in Zed, with nothing removed from the toolbar,
   sidebar or status bar; no Alt-key access. (`workspace.md`)
 

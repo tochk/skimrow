@@ -15,7 +15,7 @@ use gpui_component::{
     table::{Column, TableDelegate, TableState},
     Icon, Sizable as _,
 };
-use skimrow_db::CellValue;
+use skimrow_db::{CellValue, ColumnType};
 
 use super::colors::{palette, Colors};
 use super::select::Press;
@@ -36,6 +36,13 @@ const ADDED_BG: u32 = 0x22c55e33;
 const ADDED_HOVER: u32 = 0x22c55e55;
 /// Outline of the keyboard cell cursor (drawn only while the grid has focus).
 const CURSOR_RING: u32 = 0x2563ebff;
+/// A staged value the column's type can't take: a red fill and left bar, over
+/// the blue marker and an added row's green.
+const INVALID_BG: u32 = 0xef444466;
+const INVALID_BAR: u32 = 0xdc2626ff;
+const INVALID_HOVER: u32 = 0xef444499;
+/// A boolean cell's checkbox.
+const BOX_SIZE: Pixels = px(15.);
 
 /// Grid column 0 is a row-number gutter, so grid column `i+1` renders result
 /// column `i`. Everything the `Workspace` stores (sort state, `edit_cols`,
@@ -364,7 +371,7 @@ impl TableDelegate for ResultDelegate {
     }
 
     /// The right-click menu of a row: remove / duplicate the whole row, copy /
-    /// paste the value of the cell under the pointer (which the press already
+    /// paste / clear the value of the cell under the pointer (which the press already
     /// put the cursor on — `right_click_cursor`). Every item names its cell,
     /// so it acts on that one whatever happens to the cursor meanwhile.
     fn context_menu(
@@ -446,6 +453,16 @@ impl TableDelegate for ResultDelegate {
                 .action(Box::new(super::keynav::GridPasteCell))
                 .disabled(!can_paste || !super::edit::cell_writable(tab, row_ix, col)),
             )
+            .item(
+                item("Set to NULL".into(), false, |w, id, row, col, cx| {
+                    w.set_cell_null(id, row, col, cx)
+                })
+                .action(Box::new(super::keynav::GridSetNull))
+                .disabled(
+                    !super::edit::cell_writable(tab, row_ix, col)
+                        || tab.edits.rows.cell(row_ix, col) == Some(&CellValue::Null),
+                ),
+            )
     }
 
     fn render_td(
@@ -504,6 +521,17 @@ impl TableDelegate for ResultDelegate {
         let editable = tab.edit_cols.get(col_ix).is_some_and(|o| o.is_some());
         let edited = tab.edits.rows.is_changed(row_ix, col_ix);
         let tint = row_tint(tab, row_ix);
+        let boolean = super::edit::col_type(tab, col_ix) == ColumnType::Bool;
+        let checkbox = super::edit::is_checkbox(tab, col_ix);
+        let invalid = tab.edits.is_invalid(&tab.col_types, row_ix, col_ix);
+        // What marks the cell: (fill, hover, left bar).
+        let mark = if invalid {
+            Some((INVALID_BG, INVALID_HOVER, INVALID_BAR))
+        } else if edited && tint.is_none() {
+            Some((EDITED_BG, EDITED_HOVER, EDITED_BAR))
+        } else {
+            None
+        };
         // An empty cell of an added row is left out of its INSERT: where the
         // server fills that column in, the cell says so instead of "NULL".
         let default_hint = matches!(cell, Some(CellValue::Null))
@@ -565,10 +593,28 @@ impl TableDelegate for ResultDelegate {
         } else {
             c
         };
-        let base = if default_hint {
+        let base = if checkbox {
+            let on = matches!(cell, Some(CellValue::Text(s)) if s == "t");
+            let empty = match cell {
+                Some(CellValue::Null) if default_hint => Some("DEFAULT"),
+                Some(CellValue::Null) => Some("NULL"),
+                _ => None,
+            };
+            // Dim, not the NULL grey: only the label tells NULL from false.
+            td_box()
+                .gap_2()
+                .text_color(c.fg_dim)
+                .child(bool_box(self.ws.clone(), tab_id, row_ix, col_ix, on, cx))
+                .children(empty)
+        } else if default_hint {
             td_box().text_color(text.fg_null).child("DEFAULT")
         } else {
-            td_text(cell, text)
+            match cell {
+                Some(CellValue::Text(s)) if boolean => {
+                    td_box().text_color(text.fg).child(bool_text(s))
+                }
+                _ => td_text(cell, text),
+            }
         };
         if editable {
             let weak = self.ws.clone();
@@ -586,24 +632,25 @@ impl TableDelegate for ResultDelegate {
                 // The bar is an ABSOLUTE overlay, not `border_l_2`: a real border
                 // takes part in layout and shifted the cell text 2px right, which
                 // was plainly visible next to unedited rows.
-                // A deleted / added row's tint wins over the per-cell marker.
-                .when_some(tint, |d, (bg, hover)| {
+                // A deleted / added row's tint wins over that marker; a value
+                // the column can't take is red in an added row too.
+                .when_some(tint.filter(|_| mark.is_none()), |d, (bg, hover)| {
                     d.bg(rgba(bg)).hover(move |s| s.bg(rgba(hover)))
                 })
-                .when(edited && tint.is_none(), |d| {
-                    d.bg(rgba(EDITED_BG))
-                        .hover(|s| s.bg(rgba(EDITED_HOVER)))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .bg(rgba(EDITED_BAR)),
-                        )
+                .when_some(mark, |d, (bg, hover, bar)| {
+                    d.bg(rgba(bg)).hover(move |s| s.bg(rgba(hover))).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(rgba(bar)),
+                    )
                 })
-                .when(!edited && tint.is_none(), |d| d.hover(|s| s.bg(c.hover)))
+                .when(mark.is_none() && tint.is_none(), |d| {
+                    d.hover(|s| s.bg(c.hover))
+                })
                 .cursor_pointer()
                 .child(base)
                 .children(cursor)
@@ -615,7 +662,7 @@ impl TableDelegate for ResultDelegate {
                     MouseButton::Left,
                     left_press(&weak, tab_id, row_ix, Some(col_ix)),
                 )
-                // The press selected; a double click edits.
+                // The press selected; a double click edits (not a checkbox).
                 .on_click(move |ev: &ClickEvent, window, app| {
                     let m = ev.modifiers();
                     if ev.click_count() >= 2 && !m.shift && !m.secondary(app) {
@@ -768,6 +815,58 @@ fn cursor_ring() -> gpui::Div {
         .size_full()
         .border_1()
         .border_color(rgba(CURSOR_RING))
+}
+
+/// The checkbox of a boolean cell: a click on it toggles the value (Shift and
+/// Ctrl clicks stay the selection's; the press has moved the cursor here).
+/// Drawn by us — gpui-component's `Checkbox` takes the focus from the grid.
+fn bool_box(
+    ws: WeakEntity<Workspace>,
+    tab_id: u64,
+    row: usize,
+    col: usize,
+    on: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = gpui_component::ActiveTheme::theme(cx);
+    div()
+        .id(SharedString::from(format!("bool-{row}-{col}")))
+        .debug_selector(|| format!("bool-{row}-{col}"))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(BOX_SIZE)
+        .rounded(px(3.))
+        .border_1()
+        .border_color(theme.muted_foreground)
+        .when(on, |d| {
+            d.bg(theme.primary).border_color(theme.primary).child(
+                Icon::empty()
+                    .path("icons/check.svg")
+                    .size(px(11.))
+                    .text_color(theme.primary_foreground),
+            )
+        })
+        .on_click(move |ev: &ClickEvent, _, app| {
+            let m = ev.modifiers();
+            if m.shift || m.secondary(app) {
+                return;
+            }
+            // Every click of a fast double one counts.
+            app.stop_propagation();
+            ws.update(app, |w, cx| w.toggle_bool(tab_id, row, col, cx))
+                .ok();
+        })
+}
+
+/// How a read-only boolean reads: the server prints `t` / `f`.
+fn bool_text(s: &str) -> String {
+    match s {
+        "t" => "true".into(),
+        "f" => "false".into(),
+        other => other.into(),
+    }
 }
 
 fn td_text(cell: Option<&CellValue>, c: Colors) -> gpui::Div {

@@ -23,18 +23,47 @@ pub(super) fn missing_key(tab: &Tab) -> Option<(usize, usize, String)> {
     tab.edits.missing_key(edit_ctx(tab)?)
 }
 
+/// Whether edits may write result column `col`: one of an editable result,
+/// backed by a table column that isn't computed.
+pub(super) fn col_writable(tab: &Tab, col: usize) -> bool {
+    tab.edit_target.as_ref().is_some_and(|target| {
+        tab.edit_cols
+            .get(col)
+            .and_then(|c| c.as_deref())
+            .is_some_and(|name| target.writable(name))
+    })
+}
+
 /// Whether cell `(row, col)` can take a value from an edit or a paste: a row
-/// of an editable result, a column backed by a table column edits may write,
-/// and no run on the tab.
+/// of the result, a column edits may write, and no run on the tab.
 pub(super) fn cell_writable(tab: &Tab, row: usize, col: usize) -> bool {
-    !tab.running
-        && row < tab.edits.rows.len()
-        && tab.edit_target.as_ref().is_some_and(|target| {
-            tab.edit_cols
-                .get(col)
-                .and_then(|c| c.as_deref())
-                .is_some_and(|name| target.writable(name))
-        })
+    !tab.running && row < tab.edits.rows.len() && col_writable(tab, col)
+}
+
+/// Result column `col`'s type (`Other` while it isn't known).
+pub(super) fn col_type(tab: &Tab, col: usize) -> ColumnType {
+    tab.col_types.get(col).copied().unwrap_or_default()
+}
+
+/// Whether result column `col` is a boolean edits may write: its cells are
+/// checkboxes, and never open the text editor.
+pub(super) fn is_checkbox(tab: &Tab, col: usize) -> bool {
+    col_type(tab, col) == ColumnType::Bool && col_writable(tab, col)
+}
+
+/// A boolean cell's value, as the server prints it (so a box ticked back to
+/// what was loaded is no change).
+fn bool_value(on: bool) -> CellValue {
+    CellValue::Text(if on { "t" } else { "f" }.into())
+}
+
+/// The status line for a value column `col` can't take.
+fn invalid_status(tab: &Tab, col: usize) -> String {
+    let name = tab.headers.get(col).map_or("", String::as_str);
+    format!(
+        "\"{name}\" needs a valid {} — fix or undo it before Apply",
+        col_type(tab, col).expected()
+    )
 }
 
 /// The clipboard's text as one cell value: a spreadsheet ends one copied cell
@@ -296,6 +325,10 @@ impl Workspace {
             return;
         }
         self.set_cursor(tab_id, row, col, cx);
+        // A checkbox is toggled (`toggle_bool`), not typed into.
+        if self.tab(tab_id, cx).is_none_or(|t| is_checkbox(t, col)) {
+            return;
+        }
 
         let text = {
             let Some(mut tab) = self.tab_mut(tab_id, cx) else {
@@ -436,8 +469,71 @@ impl Workspace {
             CellSet::Staged => self.status = staged_status(n),
             CellSet::NewRow | CellSet::Added => {}
         }
+        if let Some(tab) = self.tab(tab_id, cx) {
+            if tab.edits.is_invalid(&tab.col_types, row, col) {
+                self.status = invalid_status(tab, col);
+            }
+        }
         self.refresh_table(tab_id, cx);
         cx.notify();
+    }
+
+    /// A click on the box of boolean cell `(row, col)`, or Space / Enter on
+    /// it: flip its value, staged like a typed edit. NULL becomes true.
+    pub(super) fn toggle_bool(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_if_running(tab_id, cx) {
+            return;
+        }
+        let Some((on, step)) = self
+            .tab(tab_id, cx)
+            .filter(|t| is_checkbox(t, col))
+            .and_then(|t| {
+                let on = matches!(t.edits.rows.cell(row, col)?, CellValue::Text(s) if s == "t");
+                Some((on, cell_step(t, "edit of", col)))
+            })
+        else {
+            return;
+        };
+        self.undoable(tab_id, step, cx, |this, cx| {
+            this.set_cell_value(tab_id, row, col, bool_value(!on), cx)
+        });
+    }
+
+    /// Set cell `(row, col)` to NULL, staged like a typed edit — the only way
+    /// back to it for a checkbox. (In an added row that leaves the column to
+    /// its default, as an empty cell there does.)
+    pub(super) fn set_cell_null(
+        &mut self,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_if_running(tab_id, cx) {
+            return;
+        }
+        self.set_cursor(tab_id, row, col, cx);
+        let Some(tab) = self.tab(tab_id, cx) else {
+            return;
+        };
+        if !cell_writable(tab, row, col) {
+            self.status = "This cell can't be edited".into();
+            cx.notify();
+            return;
+        }
+        if tab.edits.rows.cell(row, col) == Some(&CellValue::Null) {
+            return;
+        }
+        let step = cell_step(tab, "NULL in", col);
+        self.undoable(tab_id, step, cx, |this, cx| {
+            this.set_cell_value(tab_id, row, col, CellValue::Null, cx)
+        });
     }
 
     /// Append a blank editable row; cells are filled by double-clicking. One at
@@ -603,11 +699,22 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let mut value = pasted_value(text);
+        if self.tab(tab_id, cx).is_some_and(|t| is_checkbox(t, col)) {
+            if let CellValue::Text(text) = &value {
+                let Some(on) = skimrow_db::parse_bool(text) else {
+                    self.status = "Not pasted — a boolean takes true or false".into();
+                    cx.notify();
+                    return;
+                };
+                value = bool_value(on);
+            }
+        }
         let step = self
             .tab(tab_id, cx)
             .map_or_else(String::new, |t| cell_step(t, "paste into", col));
         self.undoable(tab_id, step, cx, |this, cx| {
-            this.set_cell_value(tab_id, row, col, pasted_value(text), cx)
+            this.set_cell_value(tab_id, row, col, value, cx)
         });
     }
 
@@ -774,6 +881,14 @@ impl Workspace {
         if let Some((row, col, key)) = missing_key(tab) {
             self.set_cursor(tab_id, row, col, cx);
             self.status = format!("Fill \"{key}\" of the added row first — it has no default");
+            cx.notify();
+            return;
+        }
+        // So would a value its column can't hold.
+        if let Some((row, col)) = tab.edits.first_invalid(&tab.col_types) {
+            let status = invalid_status(tab, col);
+            self.set_cursor(tab_id, row, col, cx);
+            self.status = status;
             cx.notify();
             return;
         }
@@ -1975,6 +2090,136 @@ mod tests {
                 assert_eq!(tab.edits.pending().len(), 1);
                 assert!(tab.edits.rows.is_changed(0, 1));
                 assert!(ws.status.starts_with("Apply failed"), "{}", ws.status);
+            })
+            .unwrap();
+    }
+
+    fn paste(
+        ws: &mut Workspace,
+        id: u64,
+        at: (usize, usize),
+        text: &str,
+        cx: &mut Context<Workspace>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+        ws.paste_cell(id, at.0, at.1, cx);
+    }
+
+    /// A checkbox flips true / false (NULL becomes true); back at the loaded
+    /// value nothing is staged; each toggle is one undo step.
+    #[gpui::test]
+    fn toggling_a_boolean(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = typed_tab(ws, window, cx);
+                let text = |s: &str| CellValue::Text(s.into());
+                ws.toggle_bool(id, 0, 1, cx);
+                assert_eq!(cell(ws, id, 0, 1, cx), text("f"));
+                assert_eq!(
+                    ws.pending_statements(id, cx),
+                    [r#"UPDATE "public"."widget" SET "ok" = 'f' WHERE "id" = '0'"#]
+                );
+                ws.toggle_bool(id, 0, 1, cx);
+                assert!(!ws.tab(id, cx).unwrap().edits.has_changes());
+                ws.toggle_bool(id, 2, 1, cx);
+                assert_eq!(cell(ws, id, 2, 1, cx), text("t"));
+
+                ws.undo_edit(id, cx);
+                assert_eq!(cell(ws, id, 2, 1, cx), CellValue::Null);
+                ws.undo_edit(id, cx);
+                assert_eq!(cell(ws, id, 0, 1, cx), text("f"));
+                ws.undo_edit(id, cx);
+                assert_eq!(cell(ws, id, 0, 1, cx), text("t"));
+
+                // Not while a run reloads the rows, nor on a read-only column.
+                ws.tab_mut(id, cx).unwrap().running = true;
+                ws.toggle_bool(id, 0, 1, cx);
+                ws.tab_mut(id, cx).unwrap().running = false;
+                ws.tab_mut(id, cx).unwrap().edit_cols[1] = None;
+                ws.toggle_bool(id, 0, 1, cx);
+                assert!(!ws.tab(id, cx).unwrap().edits.has_changes());
+            })
+            .unwrap();
+    }
+
+    /// The text editor never opens on a checkbox; a paste takes what Postgres
+    /// reads as a boolean, stored as it prints one.
+    #[gpui::test]
+    fn a_checkbox_takes_no_text(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = typed_tab(ws, window, cx);
+                ws.begin_edit(id, 1, 1, window, cx);
+                ws.begin_edit_with(id, 1, 1, Some("x".into()), window, cx);
+                ws.grid_edit_pane(window, cx);
+                let tab = ws.tab(id, cx).unwrap();
+                assert_eq!((tab.editing, tab.cursor), (None, Some((1, 1))));
+                assert!(!tab.edits.has_changes());
+
+                paste(ws, id, (1, 1), " Yes\n", cx);
+                assert_eq!(cell(ws, id, 1, 1, cx), CellValue::Text("t".into()));
+                paste(ws, id, (1, 1), "maybe", cx);
+                assert_eq!(cell(ws, id, 1, 1, cx), CellValue::Text("t".into()));
+                assert!(ws.status.contains("boolean"), "{}", ws.status);
+                paste(ws, id, (1, 1), "off", cx);
+                assert!(!ws.tab(id, cx).unwrap().edits.has_changes(), "as loaded");
+            })
+            .unwrap();
+    }
+
+    /// Set to NULL: one undo step on any cell edits may write, none on one
+    /// that is NULL already or read-only.
+    #[gpui::test]
+    fn a_cell_set_to_null(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = typed_tab(ws, window, cx);
+                for col in [1, 2] {
+                    let was = cell(ws, id, 0, col, cx);
+                    ws.set_cell_null(id, 0, col, cx);
+                    assert_eq!(cell(ws, id, 0, col, cx), CellValue::Null);
+                    ws.set_cell_null(id, 0, col, cx);
+                    ws.undo_edit(id, cx);
+                    assert_eq!(cell(ws, id, 0, col, cx), was);
+                    assert!(!ws.tab(id, cx).unwrap().can_undo());
+                }
+                ws.tab_mut(id, cx).unwrap().edit_cols[2] = None;
+                ws.set_cell_null(id, 0, 2, cx);
+                assert_eq!(ws.status, "This cell can't be edited");
+                assert!(!ws.tab(id, cx).unwrap().edits.has_changes());
+            })
+            .unwrap();
+    }
+
+    /// Apply goes to the first value its column can't take, whether typed or
+    /// pasted, and works again once that is undone or its row removed.
+    #[gpui::test]
+    fn apply_refuses_an_invalid_number(cx: &mut TestAppContext) {
+        let window = new_workspace(cx);
+        window
+            .update(cx, |ws, window, cx| {
+                let id = typed_tab(ws, window, cx);
+                ws.modal = None;
+                ws.toggle_bool(id, 0, 1, cx);
+                paste(ws, id, (3, 2), "99999", cx);
+                ws.begin_edit(id, 1, 2, window, cx);
+                ws.cell_input
+                    .update(cx, |i, cx| i.set_value("abc", window, cx));
+
+                ws.request_apply(id, cx);
+                assert!(ws.modal.is_none(), "refused");
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((1, 2)));
+                assert!(ws.status.contains("\"n\" needs a valid smallint"));
+                ws.undo_edit(id, cx);
+                ws.request_apply(id, cx);
+                assert!(ws.modal.is_none(), "the pasted one is left");
+                assert_eq!(ws.tab(id, cx).unwrap().cursor, Some((3, 2)));
+                ws.delete_current_row(id, cx);
+                ws.request_apply(id, cx);
+                assert!(matches!(ws.modal, Some(Modal::ConfirmApply(_))));
             })
             .unwrap();
     }

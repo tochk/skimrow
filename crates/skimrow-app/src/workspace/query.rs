@@ -572,6 +572,7 @@ impl Workspace {
             tab.sort_state = sort;
             tab.edit_target = None;
             tab.edit_cols.clear();
+            tab.col_types.clear();
             tab.plan = None;
         }
         self.drop_staged(tab_id, cx);
@@ -596,9 +597,9 @@ impl Workspace {
         }
     }
 
-    /// Find out whether `sql`'s rows are editable, as part of the run just
-    /// started (it queues behind that run on the tab's session, and is
-    /// dropped with it).
+    /// Find out the column types of `sql`'s rows and whether they are
+    /// editable, as part of the run just started (it queues behind that run
+    /// on the tab's session, and is dropped with it).
     fn describe_async(&mut self, tab_id: u64, sql: String, cx: &mut Context<Self>) {
         // Several statements (a selection run) are never editable, and the
         // describe's prepare would fail on them — inside a transaction the run
@@ -617,15 +618,18 @@ impl Workspace {
             cx,
             async move { db.describe(session, sql).await },
             move |this, res, cx| {
-                this.with_run(tab_id, gen, cx, |tab| match res {
-                    Ok(Some(d)) => {
-                        tab.edit_target = Some(d.target);
-                        tab.edit_cols = d.columns;
-                    }
-                    _ => {
-                        tab.edit_target = None;
-                        tab.edit_cols.clear();
-                    }
+                let (types, source) = match res {
+                    Ok(Some(d)) => (d.types, d.source),
+                    _ => Default::default(),
+                };
+                // Read-only rows have no `edit_cols`: one there is a cell the
+                // grid lets the user edit.
+                let (target, cols) =
+                    source.map_or((None, Vec::new()), |s| (Some(s.target), s.columns));
+                this.with_run(tab_id, gen, cx, |tab| {
+                    tab.edit_target = target;
+                    tab.edit_cols = cols;
+                    tab.col_types = types;
                 });
             },
         );
@@ -1489,10 +1493,12 @@ mod tests {
                         ..Default::default()
                     });
                     tab.edit_cols = vec![Some("id".into())];
+                    tab.col_types = vec![ColumnType::Int4];
                 }
                 ws.run_new_query(id, "SELECT 1".into(), cx);
                 assert!(ws.tab(id, cx).unwrap().edit_target.is_none());
                 assert!(ws.tab(id, cx).unwrap().edit_cols.is_empty());
+                assert!(ws.tab(id, cx).unwrap().col_types.is_empty());
             })
             .unwrap();
     }
