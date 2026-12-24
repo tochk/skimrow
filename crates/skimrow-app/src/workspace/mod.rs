@@ -30,7 +30,7 @@ use gpui_component::{
 };
 use skimrow_config::{ConnectionEntry, Settings};
 use skimrow_db::{
-    CellValue, ConnId, ConnSetup, ConnectionConfig, DbHandle, ExportFormat, QueryEvent,
+    CellValue, ColumnType, ConnId, ConnSetup, ConnectionConfig, DbHandle, ExportFormat, QueryEvent,
     RelationDetail, RelationKind, RowEdit, SchemaObjects,
 };
 use std::collections::{HashMap, HashSet};

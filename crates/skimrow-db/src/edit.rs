@@ -13,7 +13,7 @@
 //! leave out the UPDATEs of a row that is deleted too.
 
 use crate::quote::{quote_ident, quote_literal};
-use crate::{CellValue, DbError};
+use crate::{CellValue, ColumnType, DbError};
 use std::collections::{HashMap, HashSet};
 
 /// A single-table, known-PK target that result rows can be edited against.
@@ -34,12 +34,22 @@ pub struct EditTarget {
     pub identity_always: Vec<String>,
 }
 
-/// Editability of an executed query: the single source table + PK, plus the
+/// What a query's result is made of: each column's type and, when its rows
+/// can be edited, where they come from.
+#[derive(Debug, Clone)]
+pub struct DescribedResult {
+    /// `types[i]` = the type of result column `i`.
+    pub types: Vec<ColumnType>,
+    /// `None` = read-only.
+    pub source: Option<EditSource>,
+}
+
+/// Editability of a query's result: the single source table + PK, plus the
 /// real table-column name behind each result column (`None` for computed
 /// columns that can't be edited). Lets arbitrary `SELECT`s be edited when they
 /// map to one table.
 #[derive(Debug, Clone)]
-pub struct DescribedResult {
+pub struct EditSource {
     pub target: EditTarget,
     /// `columns[i]` = real table column name for result column `i`.
     pub columns: Vec<Option<String>>,

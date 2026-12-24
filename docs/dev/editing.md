@@ -43,6 +43,30 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   no bottom-panel review pane any more. (Rows don't jump pages after the reload: an empty
   ORDER BY box means primary-key order — see the Table-tab notes in `tabs-and-results.md`.)
 
+- **Column types** (`Tab.col_types`, `skimrow_db::ColumnType`: bool, the integers, the
+  floats, numeric, other) come with the describe that fills `edit_cols`
+  (`query.rs::describe_async`), for read-only results too (`DescribedResult.source` =
+  `None` there, and `edit_cols` stays empty: a filled entry means editable). They arrive
+  just after the rows, so a bool shows `t` / `f` for a moment; several statements run at
+  once have no describe and keep it. A domain counts as its base type.
+- **Booleans are checkboxes** where edits may write them (`edit.rs::is_checkbox`), `true` /
+  `false` anywhere else; copy and export keep Postgres' `t` / `f`. An empty box with a dim
+  `NULL` / `DEFAULT` = no value. `toggle_bool` (a click on the box, Space, Enter / F2)
+  stages `t` / `f`, as the server prints them, so a box ticked back drops its edit; NULL
+  becomes true. The text editor never opens on one (`begin_edit_with` returns); paste takes
+  what Postgres reads as a boolean (`parse_bool`) and refuses the rest. `grid.rs::bool_box`
+  is ours: gpui-component's `Checkbox` takes the focus from the grid.
+- **Set to NULL** (`set_cell_null`: Backspace, row menu, Data menu) works on any writable
+  cell, the cursor's one — for a checkbox the only way back to NULL. In an added row it
+  leaves the column to its default, like any empty cell there.
+- **Invalid numbers are red and stop Apply**: `StagedEdits::is_invalid` checks the changed
+  and added cells against `ColumnType::accepts`, computed from the staged value on every
+  draw (nothing stored, so undo can't leave a stale mark). `request_apply` goes to
+  `first_invalid` and names the type; rows staged for deletion don't count, an unsaved new
+  row does. The check must never be stricter than ANY server version: forms only newer ones
+  read (`0xFF`, `1_000`) pass, numeric precision and NOT NULL are the server's.
+  `skimrow-db/tests/describe.rs` compares it with a real server.
+
 - **Seamless inline cell editor** (`render_td`): `Input::new(state).appearance(false)`
   removes the border/background but STILL applies `input_px/py/h` from the input's
   `Size` (Medium → 12px horizontal padding + a min-height), so the edit text shifted
@@ -93,7 +117,7 @@ The grid widget as we use it, the cell cursor and row selection, and staged edit
   column draws a dim `DEFAULT`. NULL/DEFAULT text on a tinted row uses `fg_dim` (`fg_null`
   vanished on the green).
   **Row menu** (right click on any cell or the gutter; the user's ask): Remove row / Duplicate
-  row act on the WHOLE row, Copy value / Paste value on that row+column. It's the Table
+  row act on the WHOLE row, Copy value / Paste value / Set to NULL on that row+column. It's the Table
   widget's own `TableDelegate::context_menu(row_ix, …)` (row only), so each cell has a
   RIGHT `on_mouse_down` (`grid.rs::right_click_cursor`) that moves our cursor there first —
   a child's handler runs before the row's, and `set_selected_row` clears the widget's

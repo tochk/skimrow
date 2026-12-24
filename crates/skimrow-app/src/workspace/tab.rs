@@ -7,7 +7,7 @@ use gpui_component::{
     input::{EditorState, InputEvent},
     table::TableState,
 };
-use skimrow_db::{DbError, DbHandle, EditTarget, RowEdit, Session};
+use skimrow_db::{ColumnType, DbError, DbHandle, EditTarget, RowEdit, Session};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -204,6 +204,9 @@ pub(crate) struct Tab {
     // Editability (from DbHandle::describe of `base_sql`).
     pub(crate) edit_target: Option<EditTarget>,
     pub(crate) edit_cols: Vec<Option<String>>,
+    /// Each result column's type, from the same describe — also when the
+    /// result is read-only. Empty until it answers.
+    pub(crate) col_types: Vec<ColumnType>,
 
     // Inline editing.
     pub(crate) editing: Option<(usize, usize)>,
@@ -627,6 +630,7 @@ impl Tab {
             sort_state: None,
             edit_target: None,
             edit_cols: Vec::new(),
+            col_types: Vec::new(),
             editing: None,
             editing_multi: false,
             current_row: None,

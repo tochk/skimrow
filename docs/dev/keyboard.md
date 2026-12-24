@@ -6,7 +6,9 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
   `bind_keys` — the app's own, the navigation keys, the menus' — called from `main.rs`
   AFTER `gpui_component::init`; every handler is on the workspace
   root via `view.rs::nav_actions`). Grid: arrows / Home / End / Ctrl+Home/End /
-  PgUp/PgDn move the cell cursor (NOT Tab — see below), Enter / F2 / typing edits, Ctrl+C copies the cell.
+  PgUp/PgDn move the cell cursor (NOT Tab — see below), Enter / F2 / typing edits (on a
+  checkbox Enter / F2 / Space toggle, typing does nothing), Ctrl+C copies the cell, Backspace
+  sets it to NULL.
   Panes: Ctrl+1 tree, Ctrl+2 editor (WHERE on Table tabs), Ctrl+3 grid; Ctrl+Tab /
   Ctrl+Shift+Tab / Ctrl+W tabs; Ctrl+S applies the staged batch. Settings has two
   live checkboxes: "Esc saves cell edit" and "Vim navigation". Mechanics that cost
@@ -33,7 +35,9 @@ How keys reach their handlers, and the bindings' rules. Part of the agent notes 
     (focus tree). Same reason `grid_motion` is a no-op mid-edit: up/down fall out of
     the input into the `"DataTable"` arrows and must not walk off the cell.
   - **Type-to-edit** is an `on_key_down` on the grid wrapper (bindings run first, so
-    it only sees unclaimed keys); it reads `keystroke.key_char`. Off under vim.
+    it only sees unclaimed keys); it reads `keystroke.key_char`. Off under vim. Space is
+    bound (`GridToggleBool`), so its handler `cx.propagate()`s off a checkbox: the key then
+    gets here and starts typing.
   - **Focus after an edit ends**: the inline input unmounts with the edit and focus
     would fall off the grid. The paths without a `&mut Window` (the input's own
     events) call `focus_grid_soon` (it focuses the grid through `with_window`, right
